@@ -295,7 +295,8 @@ pdm run ff-ops db restore <snapshot>
 ```
 
 - **Nothing is deleted.** Delete the replaced volume yourself once everything is checked;
-  Cinder refuses while it has snapshots.
+  Cinder refuses while it has snapshots. Some backends also keep a restored volume dependent
+  on its snapshot, and then refuse to delete that snapshot: never force either deletion.
 - **A failure before the renaming** starts everything again on the same volume. **After it**,
   the services stay stopped: run the same command again, it continues where it stopped.
 - **What is written after the snapshot is lost**, and nothing sends it again: the stream

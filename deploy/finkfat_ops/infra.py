@@ -581,10 +581,12 @@ def apply(
     """
     planned = plan(session, spec)
     changes = describe_changes(planned.changes, creating=planned.existing is None)
+    if planned.outputs and planned.existing is not None:
+        # "no change" is about the resources: untrue when an output changes.
+        changes = [] if planned.changes.is_empty else changes
+        changes.append(f"~ outputs: {', '.join(planned.outputs)}")
     for line in [*describe_adoptions(spec), *changes, *describe_ignored(planned)]:
         session.echo(f"  {line}")
-    if planned.outputs and planned.existing is not None:
-        session.echo(f"  ~ outputs: {', '.join(planned.outputs)}")
     if planned.up_to_date:
         session.echo(f"{spec.name} is up to date")
         return planned.existing

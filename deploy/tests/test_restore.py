@@ -415,18 +415,20 @@ def test_a_second_restore_replaces_the_adopted_volume(cloud: Cloud) -> None:
     spec = infra.build_stack_spec(
         Stack.STORAGE, cloud.deployment, AccessState(), [Adoption(cloud.data, NEW.id)]
     )
+    lines: list[str] = []
     session = infra.InfraSession(
         deployment=cloud.deployment,
         paths=DeployPaths(cloud.machines.dir),
         cli=OpenStackCli("test-cloud", "openstack"),
         runner=cloud,
-        echo=lambda _: None,
+        echo=lines.append,
         confirm=lambda _: True,
     )
     planned = infra.plan(session, spec)
     assert planned.outputs == (cloud.data.output,) and not planned.up_to_date
     infra.apply(session, spec, allow_replace={cloud.data.resource}, assume_yes=True)
     assert cloud.parameters["storage"][cloud.data.parameter] == NEW.id
+    assert f"  ~ outputs: {cloud.data.output}" in lines and "  no change" not in lines
 
 
 def test_the_other_volume_stays_adopted(cloud: Cloud) -> None:
