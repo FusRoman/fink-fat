@@ -137,6 +137,7 @@ mod main_fink_fat_tests {
     fn config_check_needs_at_least_one_file() {
         let parse = |args: &[&str]| FinkFatCli::try_parse_from(args);
         assert!(parse(&["fink-fat", "config", "check"]).is_err());
+        assert!(parse(&["fink-fat", "config", "check", "--json"]).is_err());
         assert!(
             parse(&[
                 "fink-fat", "config", "check", "--engine", "e.yaml", "--stream", "s.yaml",

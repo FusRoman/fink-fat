@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import difflib
 import io
+import json
 import shlex
 import tarfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -491,21 +492,65 @@ def validate_command(config: Path, registry: str, tag: str, files: Mapping[str, 
         'd=$(mktemp -d) && trap \'rm -rf "$d"\' EXIT && chmod 755 "$d" && '
         'base64 -d | tar -xzf - --no-same-owner -C "$d" && '
         f'docker run --rm --network none -v "$d/config:/config:ro" {image} '
-        f"config check {shlex.join(arguments)}"
+        f"config check --json {shlex.join(arguments)}"
     )
     command = ssh_command(config, Role.COMPUTE, (script,), timeout_s=VALIDATION_TIMEOUT_S)
     return replace(command, stdin=deploy.pack_files(files))
 
 
-def validation_finding(tag: str, result: CommandResult) -> Finding:
-    """Turn the result of :func:`validate_command` into a finding (pure)."""
-    if result.ok:
-        return Finding(Level.OK, f"fink-fat {tag} accepts the configuration")
+def validation_findings(tag: str, result: CommandResult) -> list[Finding]:
+    """Turn the result of :func:`validate_command` into findings (pure).
+
+    Returns
+    -------
+    list[Finding]
+        The verdict, then a warning when engine parameters are absent from the file: they
+        take the default of that version, which may not be the value wanted.
+    """
     if UNKNOWN_SUBCOMMAND in result.stderr:
-        return Finding(
-            Level.WARN,
-            f"fink-fat {tag} has no `config check`: the configuration is not validated",
-            "deploy a release that has it, then push again",
-        )
-    detail = (result.stderr or result.stdout).strip() or f"exit status {result.returncode}"
-    return Finding(Level.ERROR, f"fink-fat {tag} refuses the configuration:\n{detail}")
+        return [
+            Finding(
+                Level.WARN,
+                f"fink-fat {tag} has no `config check`: the configuration is not validated",
+                "deploy a release that has it, then push again",
+            )
+        ]
+    reports = parse_reports(result.stdout)
+    if not result.ok:
+        # Without a report, docker or ssh failed before fink-fat could answer.
+        errors = [f"{report['path']}: {report['error']}" for report in reports if report["error"]]
+        detail = "\n".join(errors) or (result.stderr or result.stdout).strip()
+        verdict = "refuses" if errors else "could not check"
+        return [
+            Finding(
+                Level.ERROR,
+                f"fink-fat {tag} {verdict} the configuration:\n"
+                f"{detail or f'exit status {result.returncode}'}",
+            )
+        ]
+    findings = [Finding(Level.OK, f"fink-fat {tag} accepts the configuration")]
+    for report in reports:
+        defaults = report["defaults"]
+        if defaults:
+            values = (f"{key} = {json.dumps(value)}" for key, value in sorted(defaults.items()))
+            findings.append(
+                Finding(
+                    Level.WARN,
+                    f"{len(defaults)} parameter(s) absent from {Path(report['path']).name}, "
+                    "default used",
+                    "\n      ".join(values),
+                )
+            )
+    return findings
+
+
+def parse_reports(text: str) -> list[dict[str, Any]]:
+    """Read the ``files`` of ``fink-fat config check --json`` (pure); empty if unreadable."""
+    try:
+        files = json.loads(text)["files"]
+        return [
+            {"path": str(f["path"]), "error": f["error"], "defaults": dict(f["defaults"])}
+            for f in files
+        ]
+    except (ValueError, KeyError, TypeError):
+        return []

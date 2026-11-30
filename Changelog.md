@@ -9,7 +9,8 @@ and uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 - `fink-fat config check`: validate engine and stream configuration files with
-  the production loaders, without running anything.
+  the production loaders, without running anything, and list the engine
+  parameters that take their default.
 - `fink-fat db status` / `db migrate`: report the applied and pending schema
   migrations, and apply the pending ones explicitly.
 

@@ -779,7 +779,7 @@ def _check_config(app_ctx: AppContext, state: _ConfigState, wanted: Mapping[str,
         result = app_ctx.runner.run(
             fink_config_ops.validate_command(state.ssh_config, registry, tag, wanted), check=False
         )
-        findings.append(fink_config_ops.validation_finding(tag, result))
+        findings += fink_config_ops.validation_findings(tag, result)
     _print_findings(findings)
     return all(f.level != Level.ERROR for f in findings)
 

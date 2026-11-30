@@ -173,7 +173,9 @@ fink-fat db status            # applied and pending migrations (--json for scrip
 fink-fat db migrate           # apply the pending ones now
 ```
 
-`config check` uses the loaders of production and contacts nothing. `db migrate`
+`config check` uses the loaders of production and contacts nothing. It also lists
+the engine parameters absent from the file, with the default they take (`--json`
+for scripts). `db migrate`
 is optional: `stream`, `convert --format sql` and `submit` migrate when they start.
 
 ### Export results

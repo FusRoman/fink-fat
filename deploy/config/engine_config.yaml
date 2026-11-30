@@ -3,6 +3,8 @@
 version: 1
 
 log_level: info
+log_retention_days: 30
+log_targets: {}
 storage_path: /data/storage
 time_binner_width: 0.021
 healpix_depth: 8
@@ -16,6 +18,7 @@ pairs:
   # (candidate_photometric_max_delta_mag). At 1.6 this gate accounted for
   # 587 of the 897 analysed never-touched objects.
   max_mag_difference: 2.0
+  tracklet_residual_sigma: 5.0
 
 kalman_shared_context:
   config:

@@ -14,7 +14,7 @@
 
 use camino::Utf8PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use fink_fat_engine::engine_config::log_level::LogLevel;
 
 #[derive(Parser)]
@@ -160,7 +160,7 @@ pub enum ConfigCommand {
 
 /// Command-line arguments of `fink-fat config check`: at least one file.
 #[derive(Debug, Args)]
-#[group(required = true, multiple = true)]
+#[command(group(ArgGroup::new("files").required(true).multiple(true).args(["engine", "stream"])))]
 pub struct ConfigCheckArgs {
     /// Engine configuration file to check (repeatable)
     #[arg(long, value_name = "ENGINE_CONFIG_FILE")]
@@ -170,6 +170,10 @@ pub struct ConfigCheckArgs {
     /// names (repeatable)
     #[arg(long, value_name = "STREAM_CONFIG_FILE")]
     pub stream: Vec<Utf8PathBuf>,
+
+    /// Print one JSON object instead of text
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// Subcommands of `fink-fat db`.

@@ -235,7 +235,8 @@ run: `engine_config.yaml` goes to the compute and the explorer (always the same 
 2. a change of a *risky* parameter is announced with its consequence;
 3. the deployed engine image runs `fink-fat config check` on the compute, in a container without
    network: an unknown key or an invalid value is refused. An image older than that command
-   only gives a warning.
+   only gives a warning. Engine parameters absent from the file are listed with the default
+   they take, which is how a parameter added by a new version shows up.
 
 | Risky parameters | Consequence |
 | --- | --- |

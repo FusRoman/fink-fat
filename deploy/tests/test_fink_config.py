@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from datetime import UTC, datetime
@@ -45,7 +46,7 @@ from finkfat_ops.fink_config import (
     unified_diff,
     unpack,
     validate_command,
-    validation_finding,
+    validation_findings,
 )
 from finkfat_ops.naming import Role
 from finkfat_ops.runner import CommandResult, FakeRunner
@@ -226,17 +227,35 @@ def test_validation_script_mounts_the_files_and_cleans_up(tmp_path: Path) -> Non
     )
     assert done.returncode == 3  # the exit status of docker, through the cleanup
     assert done.stdout.endswith("es")
-    assert "ghcr.io/o/fink-fat-engine:v1.1.0 config check" in done.stdout
+    assert "ghcr.io/o/fink-fat-engine:v1.1.0 config check --json" in done.stdout
     assert f"--engine /{ENGINE_FILE} --stream /{STREAM_FILE}" in done.stdout
     assert list((tmp_path / "t").iterdir()) == []
 
 
+def _report(error: str | None = None, **defaults: object) -> str:
+    entry = {"path": f"/{ENGINE_FILE}", "valid": not error, "error": error, "defaults": defaults}
+    return json.dumps({"files": [entry]})
+
+
 def test_validation_outcomes() -> None:
-    assert validation_finding("v1", CommandResult()).level == Level.OK
+    (accepted,) = validation_findings("v1", CommandResult(stdout=_report()))
+    assert accepted.level == Level.OK
     old = CommandResult(returncode=2, stderr="error: unrecognized subcommand 'config'")
-    assert validation_finding("v1", old).level == Level.WARN
-    bad = validation_finding("v1", CommandResult(returncode=1, stderr="invalid: x: [boom]"))
-    assert bad.level == Level.ERROR and "[boom]" in bad.message
+    (unchecked,) = validation_findings("v1", old)
+    assert unchecked.level == Level.WARN
+    (bad,) = validation_findings("v1", CommandResult(returncode=1, stdout=_report("x: [boom]")))
+    assert bad.level == Level.ERROR and "refuses" in bad.message and "[boom]" in bad.message
+    (broken,) = validation_findings("v1", CommandResult(returncode=125, stderr="no such image"))
+    assert broken.level == Level.ERROR and "could not check" in broken.message
+    assert "no such image" in broken.message
+
+
+def test_defaulted_parameters_are_a_warning() -> None:
+    text = _report(**{"b.c": 3, "a": None})
+    accepted, warning = validation_findings("v1", CommandResult(stdout=text))
+    assert accepted.level == Level.OK and warning.level == Level.WARN
+    assert warning.message == "2 parameter(s) absent from engine_config.yaml, default used"
+    assert (warning.fix or "").split("\n      ") == ["a = null", "b.c = 3"]
 
 
 def test_a_truncated_archive_is_an_error() -> None:
