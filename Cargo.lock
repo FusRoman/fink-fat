@@ -3019,7 +3019,7 @@ checksum = "d45db016d36b838f563236e9193d0ee6ce38f3f68b6c94e914b4929c96bbb890"
 
 [[package]]
 name = "fink-fat"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "apache-avro",
  "assert_cmd",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "fink-fat-ades"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "hifitime",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "fink-fat-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ahash",
  "approx",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "fink-fat-eval"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "fink-fat-explorer"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -3160,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "fink-fat-sql"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fink-fat-engine",
  "indicatif",
@@ -3176,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "fink-fat-stream"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "apache-avro",
  "camino",
