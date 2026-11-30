@@ -179,6 +179,7 @@ contact nothing (`infra render`, `--dry-run`).
 | `ff-ops images build [targets] [--push]` | available | Troubleshooting only: build the images from this machine, tagged `sha-<commit>`; `--push` publishes them (needs `docker login ghcr.io` with a token allowed to write packages, and a clean working tree). |
 | `ff-ops logs <role> [service] [-f] [--tail N]` | available | Logs of a machine's containers (`docker compose logs`). |
 | `ff-ops tunnel pgadmin [--port]` | available | Forward pgAdmin (loopback of the explorer) to `http://localhost:5050` until Ctrl-C. |
+| `ff-ops db restore <snapshot>` | available | Take the database back to a snapshot: a new volume replaces the one in use (renamed, kept), then the version that suits the schema is started. Refused when rows were written since. |
 | `ff-ops volume extend` | planned | Volume resizing. |
 
 `--dry-run` is a global option: it prints every external command instead of running it.
@@ -375,8 +376,8 @@ back the image. When the target has pending migrations, `ff-ops update`:
 A failure up to step 4 starts the previous version again (see
 [Migrations](DEPLOYMENT.md#migrations)).
 
-Rolling back past a migration is an explicit restore from that snapshot. It is never
-automatic. Migrations must stay compatible with the previous release (expand / contract),
+Rolling back past a migration is an explicit `ff-ops db restore` from that snapshot. It is
+never automatic. Migrations must stay compatible with the previous release (expand / contract),
 since the old explorer briefly runs against the new schema.
 
 ## Security

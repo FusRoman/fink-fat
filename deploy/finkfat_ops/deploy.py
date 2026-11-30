@@ -70,6 +70,9 @@ from finkfat_ops.ssh import RemoteCheck, evaluate_check, ssh_command
 REMOTE_DIR = "/opt/finkfat"
 """Directory of the bundle on every machine."""
 
+DOCKER_DROP_IN = "/etc/systemd/system/docker.service.d/ffat-data-volume.conf"
+"""systemd configuration making Docker wait for the data volume."""
+
 ENV_FILE = ".env"
 """Name of the per-role environment file (read by Docker Compose)."""
 
@@ -678,10 +681,31 @@ def archive_script(directory: str = REMOTE_DIR) -> str:
     )
 
 
+def wait_for_volume_script(mount: str) -> str:
+    """Build the shell line making Docker start only once a data volume is mounted (pure).
+
+    The volume is mounted with ``nofail``, so that a machine without it still boots and can be
+    reached. Without this dependency, Docker could start first, and the containers write to an
+    empty directory of the boot disk: Postgres would create a new database there. A volume
+    that cannot be mounted now keeps Docker stopped.
+
+    Nothing is restarted: systemd reads the dependency again, for the next start of Docker.
+    """
+    content = shlex.quote(f"[Unit]\\nRequiresMountsFor={mount}\\n")
+    folder = DOCKER_DROP_IN.rsplit("/", 1)[0]
+    return (
+        f"sudo install -d {folder} && printf {content} | sudo tee {DOCKER_DROP_IN} > /dev/null "
+        "&& sudo systemctl daemon-reload"
+    )
+
+
 def prepare_command(config: Path, role: Role, infra: InfraConfig) -> Command:
     """Create :data:`REMOTE_DIR`, owned by the SSH user, and set the data owner (pure).
 
     The running deployment is then kept in the history (:func:`archive_script`).
+
+    A machine whose data volume is not mounted is refused, and Docker waits for that volume at
+    the next boots (:func:`wait_for_volume_script`).
 
     On the compute, the data volume is given to the engine image's user
     (:data:`ENGINE_UID`). It is done here rather than at first boot: changing a VM's
@@ -693,6 +717,12 @@ def prepare_command(config: Path, role: Role, infra: InfraConfig) -> Command:
     # nothing if the directory already exists with these rights.
     steps = [f"sudo install -d -o {user} -g {user} -m 755 {REMOTE_DIR}"]
     volume = infra.roles.of(role).volume
+    if volume is not None:
+        mount = shlex.quote(volume.mount)
+        steps.append(
+            f"{{ mountpoint -q {mount} || {{ echo {mount} is not mounted >&2; exit 1; }}; }}"
+        )
+        steps.append(wait_for_volume_script(volume.mount))
     if role == Role.COMPUTE and volume is not None:
         # The stream runs as UID 10001 in its container and writes in /srv/finkfat
         # (mounted on /data): it must own the directory. Idempotent.

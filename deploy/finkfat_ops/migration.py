@@ -18,16 +18,16 @@ Everything is pure except :func:`take_snapshot` and :func:`migrate_database`.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from finkfat_ops import deploy, schema, upgrade, volume
+from finkfat_ops import deploy, insertions, schema, upgrade, volume
 from finkfat_ops.checks import Finding, Level
 from finkfat_ops.naming import Role, premigrate_prefix
 from finkfat_ops.openstack import OpenStackCli, parse_json
-from finkfat_ops.runner import Command, CommandError, Runner
+from finkfat_ops.runner import Command, CommandError, Runner, run_quietly
 from finkfat_ops.ssh import ssh_command
 
 MIGRATE_TIMEOUT_S = 3600.0
@@ -127,8 +127,24 @@ class RestorePoint:
     name: str
 
 
-def take_snapshot(runner: Runner, point: RestorePoint, sleep: Callable[[float], None]) -> str:
+def take_snapshot(
+    runner: Runner,
+    point: RestorePoint,
+    inserted: Mapping[str, int],
+    sleep: Callable[[float], None],
+) -> str:
     """Take a snapshot, wait until it is usable, and return its ID (I/O).
+
+    Parameters
+    ----------
+    runner : Runner
+        Runs the commands.
+    point : RestorePoint
+        The snapshot.
+    inserted : Mapping[str, int]
+        Insertion counters recorded with it (see :mod:`finkfat_ops.insertions`).
+    sleep : Callable[[float], None]
+        Waits (seconds).
 
     Raises
     ------
@@ -137,8 +153,13 @@ def take_snapshot(runner: Runner, point: RestorePoint, sleep: Callable[[float], 
     MigrationError
         It did not become usable within :data:`SNAPSHOT_ATTEMPTS`.
     """
-    description = "taken by ff-ops update before a migration"
-    command = volume.snapshot_command(point.cli, point.volume_id, point.name, description)
+    command = volume.snapshot_command(
+        point.cli,
+        point.volume_id,
+        point.name,
+        "taken by ff-ops update before a migration",
+        insertions.as_properties(inserted),
+    )
     data = parse_json(runner.run(command)) or {}
     snapshot_id, status = str(data.get("id", "")), str(data.get("status", ""))
     if not snapshot_id:
@@ -174,10 +195,14 @@ def migrate_database(
     try:
         context.echo("  stop the stream")
         runner.run(stop_stream_command(config))
+        # Nothing but the explorer writes any more; db restore compares with these.
+        inserted = insertions.read(runner, config) or {}
+        if not inserted:
+            context.echo("  (insertion counters not readable: db restore will not know them)")
         context.echo("  stop Postgres")
         runner.run(stop_postgres_command(config))
         context.echo(f"  snapshot {point.name}")
-        snapshot_id = take_snapshot(runner, point, sleep)
+        snapshot_id = take_snapshot(runner, point, inserted, sleep)
         context.echo(f"  snapshot {snapshot_id} available; start Postgres")
         runner.run(upgrade.start_command(config, Role.DB, infra))
         _require_healthy(context, Role.DB)
@@ -186,7 +211,7 @@ def migrate_database(
     except BaseException as error:  # Ctrl-C too: the services must not stay stopped
         context.echo("  failed: start the previous version again")
         for role in (Role.DB, Role.COMPUTE):  # no effect on what still runs
-            _try(runner, upgrade.start_command(config, role, infra))
+            run_quietly(runner, upgrade.start_command(config, role, infra))
         if isinstance(error, CommandError | ValueError):
             raise MigrationError(f"migration failed: {error}") from error
         raise
@@ -220,11 +245,3 @@ def _require_healthy(context: deploy.DeployContext, role: Role) -> None:
     errors = [f.message for f in deploy.role_findings(context, role) if f.level == Level.ERROR]
     if errors:
         raise MigrationError(f"{role}: {'; '.join(errors)}")
-
-
-def _try(runner: Runner, command: Command) -> None:
-    """Run a command of the recovery: its failure must not hide the first one (I/O)."""
-    try:
-        runner.run(command, check=False)
-    except CommandError:
-        return

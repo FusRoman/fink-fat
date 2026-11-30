@@ -174,7 +174,15 @@ STORAGE_SHOW = CommandResult(
 )
 PGDATA = CommandResult(
     stdout=json.dumps(
-        [{"ID": "v1", "Name": "ffat-prod-vol-pgdata", "Status": "in-use", "Size": 500}]
+        [
+            {
+                "ID": "v1",
+                "Name": "ffat-prod-vol-pgdata",
+                "Status": "in-use",
+                "Size": 500,
+                "Attached to": [{"server_id": "server-1", "device": "/dev/vdb"}],
+            }
+        ]
     )
 )
 
@@ -231,8 +239,7 @@ def _snapshots(*days: int) -> CommandResult:
 def _snapshot_runner(*days: int) -> FakeRunner:
     return (
         _cloud_runner()
-        .on([*OS, "volume", "list", "--name", "ffat-prod-vol-pgdata"], PGDATA)
-        .on([*OS, "volume", "list"], CommandResult(stdout="[]"))
+        .on([*OS, "volume", "list"], PGDATA)
         .on([*OS, "volume", "snapshot", "list"], _snapshots(*days))
         .on([*OS, "volume", "snapshot", "delete"], CommandResult())
     )

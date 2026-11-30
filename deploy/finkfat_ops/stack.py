@@ -358,6 +358,21 @@ def really_changed(
     return changed
 
 
+def changed_outputs(
+    template: dict[str, Any], deployed_parameters: dict[str, str], parameters: dict[str, str]
+) -> tuple[str, ...]:
+    """List the outputs that use a parameter whose value differs (pure).
+
+    They may be all that changes, e.g. when a stack adopts another volume in place of one it
+    had already adopted: no resource is involved, yet the stack has to be updated.
+    """
+    changed = _changed_parameters(deployed_parameters, parameters)
+    outputs = template.get("outputs") or {}
+    return tuple(
+        sorted(name for name, output in outputs.items() if _parameters_used(output) & changed)
+    )
+
+
 def _changed_parameters(deployed: dict[str, str], parameters: dict[str, str]) -> set[str]:
     """Names of the parameters whose value differs from the deployed one."""
     return {name for name, value in parameters.items() if deployed.get(name) != value}
@@ -404,9 +419,11 @@ def in_place_candidates(
     """Find the replacements that may in fact be in-place updates, with their changed properties.
 
     A replacement announced by Heat's preview qualifies when the resource's type and every
-    other key of its definition are unchanged, only literal property values differ, and it
-    uses no changed parameter. Heat's preview can announce such a replacement because of a
-    reference to another resource (``get_resource``), which it compares unresolved.
+    other key of its definition are unchanged, its ``condition`` uses no changed parameter, and
+    only property values differ, literally or through a changed parameter (every such property
+    then has to be updatable in place, see :func:`downgrade_replacements`). Heat's preview can
+    announce such a replacement because of a reference to another resource (``get_resource``),
+    which it compares unresolved.
 
     Parameters
     ----------
@@ -438,13 +455,15 @@ def in_place_candidates(
             k: v for k, v in after.items() if k != "properties"
         }:
             continue
-        if _resource_parameters(after, template) & changed_parameters:
+        # Same definition outside the properties, so only its condition is left here.
+        if _resource_parameters({**after, "properties": {}}, template) & changed_parameters:
             continue
         old_props, new_props = before.get("properties") or {}, after.get("properties") or {}
         differing = {
             prop
             for prop in old_props.keys() | new_props.keys()
             if old_props.get(prop) != new_props.get(prop)
+            or _parameters_used(new_props.get(prop)) & changed_parameters
         }
         if differing:
             candidates[name] = differing

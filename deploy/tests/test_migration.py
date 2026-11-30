@@ -10,6 +10,7 @@ import pytest
 from machines import Machines, uploads
 from typer.testing import CliRunner
 
+from finkfat_ops import insertions
 from finkfat_ops.checks import Level
 from finkfat_ops.cli import AppContext, app
 from finkfat_ops.config import DeployPaths, load_deployment
@@ -84,8 +85,10 @@ def test_snapshot_is_waited_for() -> None:
         .on(SHOW, _json({"status": "creating"}), times=2)
         .on(SHOW, _json({"status": "available"}))
     )
-    assert take_snapshot(runner, POINT, slept.append) == "s1"
+    assert take_snapshot(runner, POINT, {"observations": 5}, slept.append) == "s1"
     assert len(slept) == 3
+    create = runner.calls[0].argv
+    assert create[create.index("--property") + 1] == "ffat_inserted_observations=5"
 
 
 @pytest.mark.parametrize(("status", "reads"), [("error", 1), ("creating", SNAPSHOT_ATTEMPTS)])
@@ -96,13 +99,13 @@ def test_a_snapshot_that_is_not_usable_is_an_error(status: str, reads: int) -> N
         .on(SHOW, _json({"status": status}))
     )
     with pytest.raises(MigrationError, match=status):
-        take_snapshot(runner, POINT, lambda _: None)
+        take_snapshot(runner, POINT, {}, lambda _: None)
     assert len(runner.calls) == 1 + reads
 
 
 def test_a_snapshot_without_id_is_an_error() -> None:
     with pytest.raises(MigrationError, match="no ID"):
-        take_snapshot(FakeRunner().on(CREATE, CommandResult()), POINT, lambda _: None)
+        take_snapshot(FakeRunner().on(CREATE, CommandResult()), POINT, {}, lambda _: None)
 
 
 # ---------------------------------------------------------------------------- migration
@@ -134,6 +137,7 @@ def _steps(deploy_dir: Path, runner: FakeRunner) -> list[str]:
         stop_postgres_command(CONFIG).argv: "stop postgres",
         start_command(CONFIG, Role.DB, infra).argv: "start db",
         start_command(CONFIG, Role.COMPUTE, infra).argv: "start compute",
+        insertions.command(CONFIG).argv: "counters",
         migrate_command(CONFIG, "v2.0.0").argv: "migrate",
         schema_command(CONFIG, "v2.0.0").argv: "read schema",
     }
@@ -148,7 +152,7 @@ def _steps(deploy_dir: Path, runner: FakeRunner) -> list[str]:
     return steps
 
 
-BEFORE = ["stop stream", "stop postgres", "snapshot", "start db", "check db"]
+BEFORE = ["stop stream", "counters", "stop postgres", "snapshot", "start db", "check db"]
 RECOVERY = ["start db", "start compute"]
 
 
@@ -163,8 +167,8 @@ def test_the_snapshot_is_taken_between_the_stop_and_the_migration(deploy_dir: Pa
     ("failing", "done"),
     [
         (stop_stream_command(CONFIG).argv, BEFORE[:1]),
-        (stop_postgres_command(CONFIG).argv, BEFORE[:2]),
-        (CREATE, BEFORE[:3]),
+        (stop_postgres_command(CONFIG).argv, BEFORE[:3]),
+        (CREATE, BEFORE[:4]),
     ],
 )
 def test_a_failure_before_the_migration_starts_everything_again(
@@ -186,7 +190,7 @@ def test_an_interruption_starts_everything_again(deploy_dir: Path) -> None:
 
     with pytest.raises(KeyboardInterrupt):
         migrate_database(_context(deploy_dir, runner), "v2.0.0", POINT, interrupt)
-    assert _steps(deploy_dir, runner) == [*BEFORE[:3], *RECOVERY]
+    assert _steps(deploy_dir, runner) == [*BEFORE[:4], *RECOVERY]
 
 
 @pytest.mark.parametrize(
@@ -301,7 +305,7 @@ def test_the_compute_is_not_undone_after_a_migration(deploy_dir: Path) -> None:
     assert result.exit_code == 1
     assert "v0.9.0 cannot run on this database any more" in output
     assert "no version to go back to" in output
-    assert "ffat-prod-premigrate-v2.0.0-" in result.output.replace("\n", "")
+    assert "db restore ffat-prod-premigrate-v2.0.0-" in output
     sent = [c.argv[7] for c in runner.calls if "tar -xzpf" in c.argv[-1]]
     assert sent == ["ffat-compute"]
 

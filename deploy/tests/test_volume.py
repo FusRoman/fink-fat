@@ -44,10 +44,14 @@ def test_volume_list_parsing() -> None:
          "Attached to": ""},
     ]  # fmt: skip
     assert parse_volume_list(data) == [
-        VolumeInfo("v1", "ffat-prod-vol-pgdata", "in-use", 500, "Attached to s1 on /dev/vdb "),
+        VolumeInfo("v1", "ffat-prod-vol-pgdata", "in-use", 500, "Attached to s1 on /dev/vdb"),
         VolumeInfo("v2", "ffat-prod-vol-engine", "available", 200, ""),
     ]
     assert parse_volume_list(None) == []
+    attachments = [{"server_id": "s1", "device": "/dev/vdb", "volume_id": "v1"}]
+    (attached,) = parse_volume_list([{**data[0], "Attached to": attachments}])
+    assert attached.attached_to == "s1 on /dev/vdb"
+    assert parse_volume_list([{**data[0], "Attached to": []}])[0].attached_to == ""
 
 
 def test_snapshot_name_and_command() -> None:
@@ -111,8 +115,9 @@ def test_only_old_premigrate_snapshots_are_prunable() -> None:
     snapshots = [by_hand, broken, *(_snapshot(day) for day in (2, 6, 3, 5, 4))]
     assert [s.id for s in prunable("prod", snapshots)] == ["s3", "s2"]
     assert prunable("prod", [_snapshot(d) for d in (1, 2, 3)]) == []
-    other = [_snapshot(d, volume="v2") for d in (1, 2, 3)]
-    assert prunable("prod", [*other, *(_snapshot(d) for d in (4, 5, 6))]) == []  # per volume
+    # Those of a volume replaced by a restore count too.
+    other = [_snapshot(d, volume="v2") for d in (1, 2)]
+    assert [s.id for s in prunable("prod", [*other, _snapshot(3), _snapshot(4)])] == ["s1"]
 
 
 def test_snapshots_are_deleted_by_id() -> None:

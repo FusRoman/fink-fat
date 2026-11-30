@@ -63,6 +63,8 @@ def start_command(config: Path, role: Role, infra: InfraConfig) -> Command:
     if volume is not None:
         ready += f" && mountpoint -q {shlex.quote(volume.mount)}"
     script = (
+        # Docker may not have started, if the volume it waits for was late.
+        "sudo systemctl start docker; "
         f"for _ in $(seq 60); do {{ {ready}; }} && ok=1 && break; sleep 2; done; "
         f'test -n "$ok" && {compose_script("up", "-d")}'
     )

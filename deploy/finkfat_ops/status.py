@@ -50,6 +50,12 @@ CERT_WARN_DAYS = 20
 IDLE_WARN_DAYS = 7
 """Days without any alert from which a warning is given even if the stream is caught up."""
 
+BEHIND_WARN_MINUTES = 30.0
+"""Time behind the Kafka stream from which a warning is given (a night has bursts)."""
+
+KAFKA_WARN_MINUTES = 5.0
+"""Age below which a failed connection to a Kafka broker is a current one (retried every 30 s)."""
+
 TRACKING_LINES = 20
 """Last log lines about the Kafka position and the nights that are read on the compute."""
 
@@ -69,10 +75,12 @@ def status_script(role: Role, infra: InfraConfig) -> str:
     """Build the remote shell script printing a role's state in sections (pure).
 
     Sections: ``record`` (``deployed.json``), ``attempt`` (``attempt.json``), ``ps``
-    (``docker compose ps`` as JSON), ``df`` (usage of the data volume, or of ``/``); on the
-    compute ``tracking`` (last log lines about the Kafka position and the nights) and
-    ``schema`` (``fink-fat db status --json``, empty for a version that does not have it); on
-    the db ``sync`` (the ``fink_fat_sync_state`` row, empty before the first nightly sync).
+    (``docker compose ps`` as JSON), ``df`` (usage of the data volume, or of ``/``), ``volume``
+    (whether Docker waits for the data volume); on the compute ``tracking`` (last log lines
+    about the Kafka position and the nights), ``kafka`` (date of the last failed connection to
+    a broker) and ``schema`` (``fink-fat db status --json``, empty for a version that does not
+    have it); on the db ``sync`` (the ``fink_fat_sync_state`` row, empty before the first
+    nightly sync).
     """
     # One ssh call per machine instead of four: each part prints a marker line, then its
     # output; parse_sections splits the whole output back on the markers.
@@ -88,6 +96,11 @@ def status_script(role: Role, infra: InfraConfig) -> str:
         # -P: one line per file system, whatever the device name's length (easy to parse).
         f"echo '{SECTION_MARK}df'; df -P {mount}",
     ]
+    if volume is not None:
+        parts.append(
+            f"echo '{SECTION_MARK}volume'; systemctl show docker --property=RequiresMountsFor "
+            f"--value | grep -qw {shlex.quote(mount)} && echo waits || echo ignores"
+        )
     if role == Role.COMPUTE:
         # The stream's own log files: unlike `docker compose logs`, they outlive the
         # container. One file per day, so the glob is in chronological order.
@@ -95,6 +108,12 @@ def status_script(role: Role, infra: InfraConfig) -> str:
         parts.append(
             f"echo '{SECTION_MARK}tracking'; grep -hE '{pattern}' "
             f"{mount}/storage/fink_fat_stream.*.log 2>/dev/null | tail -n {TRACKING_LINES}"
+        )
+        # Apart: repeated every 30 s, they would hide the lines above. Only their date is
+        # read (cut): they hold the broker's address.
+        parts.append(
+            f"echo '{SECTION_MARK}kafka'; grep -hE 'librdkafka: (FAIL|ERROR|ALLDOWN)' "
+            f"{mount}/storage/fink_fat_stream.*.log 2>/dev/null | tail -n 1 | cut -d' ' -f1"
         )
         # A container of its own: it answers even if the stream refuses to start.
         parts.append(
@@ -185,10 +204,13 @@ class TrackingState:
         It has consumed everything Kafka has.
     open_night : bool
         A night is open (alerts received, not closed yet).
+    since : datetime | None
+        When it caught up or fell behind, if it is known.
     """
 
     caught_up: bool
     open_night: bool
+    since: datetime | None = None
 
     @property
     def idle(self) -> bool:
@@ -199,17 +221,27 @@ class TrackingState:
 def parse_tracking(text: str) -> TrackingState | None:
     """Read the ``tracking`` section (pure); ``None`` when the logs do not tell."""
     caught_up: bool | None = None
+    since: datetime | None = None
     open_night = False
     for line in text.splitlines():
         if "caught up with the Kafka" in line:
-            caught_up = True
+            caught_up, since = True, parse_date(line.partition(" ")[0])
         elif "behind the Kafka" in line:
-            caught_up = False
+            caught_up, since = False, parse_date(line.partition(" ")[0])
         elif "night opened" in line:
             open_night = True
         elif "night closed" in line:
             open_night = False
-    return None if caught_up is None else TrackingState(caught_up, open_night)
+    return None if caught_up is None else TrackingState(caught_up, open_night, since)
+
+
+def parse_date(text: str) -> datetime | None:
+    """Read an ISO date with its time zone (pure); ``None`` if it is not one."""
+    try:
+        date = datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    return date if date.tzinfo is not None else None
 
 
 def parse_sections(text: str) -> dict[str, str]:
@@ -313,6 +345,10 @@ class RoleStatus:
         by an older ff-ops).
     schema : SchemaState | None
         The database schema, as the compute's image sees it (compute only).
+    kafka_failure : datetime | None
+        Last failed connection to a Kafka broker (compute only).
+    ignores_volume : bool
+        Docker does not wait for the machine's data volume.
     """
 
     role: Role
@@ -324,6 +360,8 @@ class RoleStatus:
     tracking: TrackingState | None = None
     attempt: DeployRecord | None = None
     schema: SchemaState | None = None
+    kafka_failure: datetime | None = None
+    ignores_volume: bool = False
 
     @property
     def unfinished(self) -> bool:
@@ -391,6 +429,8 @@ def role_status(role: Role, vm_status: str, output: str | None, error: str | Non
         tracking=parse_tracking(sections.get("tracking", "")),
         attempt=parse_deploy_record(sections.get("attempt", "")),
         schema=parse_schema(sections.get("schema", "")),
+        kafka_failure=parse_date(sections.get("kafka", "")),
+        ignores_volume=sections.get("volume", "") == "ignores",
     )
 
 
@@ -455,6 +495,14 @@ def _role_findings(
                 f"ff-ops update {role}",
             )
         )
+    if status.ignores_volume:
+        findings.append(
+            Finding(
+                Level.WARN,
+                f"{role}: Docker does not wait for the data volume at boot",
+                f"ff-ops deploy {role} (nothing is restarted)",
+            )
+        )
     if status.disk_percent is not None and status.disk_percent >= DISK_WARN_PERCENT:
         findings.append(
             Finding(
@@ -514,14 +562,16 @@ def build_report(
     -------
     StatusReport
         Errors: VM not active, machine unreachable, container down or unhealthy, certificate
-        unreadable. Warnings: never deployed, other tag, configuration drift, disk filling
-        up, certificate close to expiry, no nightly sync for :data:`SYNC_WARN_HOURS` — or for
+        unreadable. Warnings: never deployed, failed deployment, other tag, configuration
+        drift, disk filling up, Kafka broker unreachable or backlog that lasts, certificate
+        close to expiry, no nightly sync for :data:`SYNC_WARN_HOURS` — or for
         :data:`IDLE_WARN_DAYS` when the stream is idle: no alert was published.
     """
     domain = expected.domain
     findings: list[Finding] = []
     for status in statuses:
         findings += _role_findings(status, expected.tag, expected.fingerprints.get(status.role))
+        findings += _kafka_findings(status, now)
     idle = any(
         s.tracking is not None and s.tracking.idle and s.services and all(x.ok for x in s.services)
         for s in statuses
@@ -573,6 +623,24 @@ def _schema_findings(schema: SchemaState) -> list[Finding]:
     return []
 
 
+def _kafka_findings(status: RoleStatus, now: datetime) -> list[Finding]:
+    """Warn about a Kafka broker that does not answer, or a backlog that lasts (pure).
+
+    Warnings only: the stream reconnects on its own and resumes at its offsets. What matters
+    is that they are not consumed later than the retention of the topic.
+    """
+    fix = "ff-ops logs compute stream; if a broker does not answer, tell the Fink team"
+    failure, tracking = status.kafka_failure, status.tracking
+    if failure is not None and (now - failure).total_seconds() < KAFKA_WARN_MINUTES * 60:
+        return [Finding(Level.WARN, "a Kafka broker does not answer the stream", fix)]
+    if tracking is None or tracking.caught_up or tracking.since is None:
+        return []
+    if (now - tracking.since).total_seconds() < BEHIND_WARN_MINUTES * 60:
+        return []
+    age = format_age(now, tracking.since)
+    return [Finding(Level.WARN, f"the stream has been behind Kafka for {age}", fix)]
+
+
 def _sync_findings(sync: SyncState, now: datetime, *, idle: bool) -> list[Finding]:
     """Warn about an old nightly sync, unless there was nothing to sync (pure)."""
     age = now - sync.synced_at
@@ -598,9 +666,22 @@ def _sync_findings(sync: SyncState, now: datetime, *, idle: bool) -> list[Findin
     ]
 
 
+def describe_stream(report: StatusReport, now: datetime) -> str:
+    """Summarise where the stream stands, for the tracking line (pure)."""
+    tracking = next((s.tracking for s in report.roles if s.tracking is not None), None)
+    if tracking is None:
+        return ""
+    if tracking.caught_up:
+        return " — caught up, no alert since" if report.idle else " — caught up, night open"
+    age = f" for {format_age(now, tracking.since)}" if tracking.since else ""
+    return f" — behind Kafka{age}"
+
+
 def format_age(now: datetime, then: datetime) -> str:
-    """Write the time elapsed since ``then`` as ``5 h`` or ``3 d`` (pure)."""
+    """Write the time elapsed since ``then`` as ``40 min``, ``5 h`` or ``3 d`` (pure)."""
     hours = (now - then).total_seconds() / 3600
+    if hours < 1:
+        return f"{hours * 60:.0f} min"
     return f"{hours:.0f} h" if hours < 48 else f"{hours / 24:.0f} d"
 
 

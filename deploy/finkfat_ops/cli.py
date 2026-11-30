@@ -26,9 +26,11 @@ from finkfat_ops import doctor as doctor_ops
 from finkfat_ops import fink_config as fink_config_ops
 from finkfat_ops import images as images_ops
 from finkfat_ops import infra as infra_ops
+from finkfat_ops import insertions as insertions_ops
 from finkfat_ops import migration as migration_ops
 from finkfat_ops import naming
 from finkfat_ops import release as release_ops
+from finkfat_ops import restore as restore_ops
 from finkfat_ops import schema as schema_ops
 from finkfat_ops import ssh as ssh_ops
 from finkfat_ops import status as status_ops
@@ -84,6 +86,8 @@ access_app = typer.Typer(
 app.add_typer(access_app, name="access")
 volume_app = typer.Typer(help="Persistent data volumes and their snapshots.", no_args_is_help=True)
 app.add_typer(volume_app, name="volume")
+db_app = typer.Typer(help="The database: restore it from a snapshot.", no_args_is_help=True)
+app.add_typer(db_app, name="db")
 vm_app = typer.Typer(help="The VMs: list, console log, reboot, stop, start.", no_args_is_help=True)
 app.add_typer(vm_app, name="vm")
 images_app = typer.Typer(
@@ -642,10 +646,18 @@ def volume_snapshot(
 
 
 def _find_snapshots(session: infra_ops.InfraSession) -> list[volume_ops.SnapshotInfo]:
-    """List the snapshots of the instance's data volumes (of no other volume), newest first."""
+    """List the snapshots of the instance's data volumes, newest first.
+
+    Those in use and those replaced by a restore; of no other volume.
+    """
     found = []
+    listing = session.runner.run(volume_ops.list_command(session.cli))
+    existing = volume_ops.parse_volume_list(parse_json(listing))
     for volume in data_volumes(session.deployment.infra):
-        for info in infra_ops.find_volumes(session, volume.name):
+        replaced = volume_ops.replaced_prefix(volume)
+        for info in existing:
+            if info.name != volume.name and not info.name.startswith(replaced):
+                continue
             result = session.runner.run(volume_ops.snapshot_list_command(session.cli, info.id))
             found += volume_ops.parse_snapshot_list(parse_json(result), info.id, volume.role)
     return sorted(found, key=lambda snapshot: snapshot.created_at, reverse=True)
@@ -713,6 +725,174 @@ def volume_snapshots(
         for snapshot in old:
             app_ctx.runner.run(volume_ops.snapshot_delete_command(session.cli, snapshot.id))
             console.print(f"[green]✔[/] {snapshot.name}: deletion requested")
+
+
+# -------------------------------------------------------------------------------- db
+
+
+def _refuse_losses(restore: restore_ops.Restore, *, accepted: bool) -> None:
+    """Refuse to lose rows written since the snapshot, unless the operator accepts it.
+
+    Raises
+    ------
+    RestoreError
+        Rows would be lost, or it cannot be known.
+    """
+    before = insertions_ops.from_properties(restore.snapshot.properties)
+    now = insertions_ops.read(restore.runner, restore.config) or {}
+    lost = insertions_ops.since(before, now)
+    if lost == {}:
+        console.print("[green]✔[/] no row was inserted since the snapshot")
+        return
+    if lost is None:
+        console.print(
+            "[yellow]⚠[/] what was inserted since the snapshot is unknown (no counter recorded "
+            "with it, database unreachable, or Postgres crashed)"
+        )
+    else:
+        console.print("[yellow]⚠[/] inserted since the snapshot, and lost by the restore:")
+        for table, count in lost.items():
+            console.print(f"  {table}: {count} rows")
+        if "observations" in lost:
+            console.print(
+                "  the nightly sync will fail as long as the tracker refers to lost observations"
+            )
+    if not accepted:
+        raise restore_ops.RestoreError(
+            "refused: nothing was touched. Prefer a fixed version; --lose-recent-data restores "
+            "anyway"
+        )
+
+
+def _start_version(app_ctx: AppContext, restore: restore_ops.Restore) -> bool:
+    """Start the last version that suits the restored schema; return whether it is healthy."""
+    context, config, runner = restore.context, restore.config, restore.runner
+    infra = restore.session.deployment.infra
+    current = fink_config_ops.fetch_files(runner, config, Role.COMPUTE)
+    history = fink_config_ops.fetch_history(runner, config, Role.COMPUTE)
+    chosen = restore_ops.suitable_version(runner, config, [current, *history])
+    if chosen is None or chosen.record is None:
+        raise restore_ops.RestoreError(
+            "the database is restored, but no version of the compute's history is known to run "
+            "on it: choose one, then ff-ops update --tag <version>"
+        )
+    tag = chosen.record.tag
+    console.print(f"version that suits the restored database: [bold]{tag}[/]")
+    healthy = True
+    for role in deploy_ops.ordered_roles(infra, None):
+        if role == Role.DB:
+            continue
+        console.print(f"[bold]{role}[/]")
+        running = (
+            current if role == Role.COMPUTE else fink_config_ops.fetch_files(runner, config, role)
+        )
+        entry = chosen
+        if role != Role.COMPUTE:
+            entries = [running, *fink_config_ops.fetch_history(runner, config, role)]
+            matching = [
+                e for e in entries if e.complete and e.record is not None and e.record.tag == tag
+            ]
+            entry = matching[0] if matching else running
+        if entry is running or entry.record is None:
+            runner.run(upgrade_ops.start_command(config, role, infra))
+            findings = deploy_ops.role_findings(context, role)
+        else:
+            own = dataclasses.replace(context, tag=tag)
+            findings = deploy_ops.deploy_role(own, role, entry.files)
+        _print_findings(findings)
+        healthy = healthy and not _any_error(findings)
+    if tag != infra.images.tag:
+        console.print(f"    next: set images.tag to {tag} in infra.yaml", style="dim")
+    return healthy
+
+
+@db_app.command("restore")
+def db_restore(
+    ctx: typer.Context,
+    snapshot: Annotated[
+        str, typer.Argument(help="Name or ID of the snapshot (ff-ops volume snapshots).")
+    ],
+    lose_recent_data: Annotated[
+        bool,
+        typer.Option(
+            "--lose-recent-data", help="Restore even if rows written since would be lost."
+        ),
+    ] = False,
+) -> None:
+    """Take the database back to a snapshot, and start the version that suits it.
+
+    A new volume is created from the snapshot and takes the place of the one in use, which is
+    renamed and kept. The stream, the explorer and Postgres are stopped meanwhile. Refused
+    when rows were written since the snapshot. If it stops midway, run it again: it continues.
+
+    Example: ff-ops db restore ffat-prod-premigrate-v1.2.0-20261201T093000Z
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        _refuse_dry_run(app_ctx)
+        session = _session(app_ctx)
+        deployment = session.deployment
+        config = _ssh_config(app_ctx, refresh=False)
+        volume_config = deployment.infra.roles.db.volume
+        if volume_config is None:
+            raise infra_ops.InfraError("the db machine has no data volume")
+        restore = restore_ops.Restore(
+            session=session,
+            context=_deploy_context(app_ctx, deployment, config, deployment.infra.images.tag),
+            data=infra_ops.volume_of_role(deployment, Role.DB),
+            mount=volume_config.mount,
+            snapshot=restore_ops.choose_snapshot(_find_snapshots(session), snapshot),
+            now=datetime.now(UTC),
+            sleep=app_ctx.sleep,
+        )
+        healthy = _run_restore(app_ctx, restore, accepted=lose_recent_data)
+    if not healthy:
+        raise typer.Exit(code=1)
+
+
+def _run_restore(app_ctx: AppContext, restore: restore_ops.Restore, *, accepted: bool) -> bool:
+    """Check, confirm and run a restore from where it stands; return whether all is healthy."""
+    state = restore_ops.progress(restore)
+    stage, in_use, restored = state.stage, state.in_use, state.restored
+    data, name = restore.data, restore.snapshot.name
+    console.print(f"volume in use: {in_use.name} ({in_use.id})")
+    if stage in (restore_ops.Stage.CREATE, restore_ops.Stage.SWAP) and in_use.name == data.name:
+        _refuse_losses(restore, accepted=accepted)
+    if stage != restore_ops.Stage.CREATE:
+        console.print(f"[yellow]⚠[/] a restore from {name} was started: next, {stage}")
+    console.print("stops the stream, the explorer and Postgres until the end")
+    if app_ctx.prompt(f"type '{name}' to restore the database") != name:
+        raise infra_ops.InfraError("cancelled")
+    if restored is None:
+        console.print("[bold]create the volume[/]")
+        restored = restore_ops.create_volume(restore)
+        restore.context.echo(f"  {restored.id}")
+    if stage in (restore_ops.Stage.CREATE, restore_ops.Stage.SWAP):
+        restore_ops.wait_available(restore, restored.id)
+        restore_ops.preview(restore.session, data, restored.id)
+        console.print("[bold]stop the services[/]")
+        restore_ops.release_volume(restore, in_use)
+    try:
+        if stage in (restore_ops.Stage.CREATE, restore_ops.Stage.SWAP):
+            console.print("[bold]swap the volumes[/]")
+            restore_ops.swap_names(restore, in_use, restored)
+        if stage != restore_ops.Stage.MOUNT:
+            restore_ops.update_stacks(restore.session, data, restored.id)
+        console.print("[bold]start the database[/]")
+        restore_ops.start_database(restore, restored.id)
+    except BaseException:
+        console.print(
+            "[red]✘[/] the restore stopped midway, the services stay stopped; to continue:"
+        )
+        console.print(f"    → ff-ops db restore {name}", style="dim")
+        raise
+    healthy = _start_version(app_ctx, restore)
+    if in_use.id != restored.id:
+        console.print(
+            f"[green]✔[/] database restored from {name}; the replaced volume {in_use.id} is kept "
+            f"({volume_ops.replaced_prefix(data)}…): delete it once everything is checked"
+        )
+    return healthy
 
 
 # ---------------------------------------------------------------------- ssh and init
@@ -1430,9 +1610,10 @@ def update(
             except (CommandError, ValueError):
                 if migrated and point is not None:
                     console.print(
-                        "[yellow]⚠[/] the migration stays applied; the database before it is in "
-                        f"the snapshot {point.name}"
+                        "[yellow]⚠[/] the migration stays applied. Fix the new version, or go "
+                        "back to the database before it:"
                     )
+                    console.print(f"    → ff-ops db restore {point.name}", style="dim")
                 raise
         if chosen != deployment.infra.images.tag:
             console.print(f"    next: set images.tag to {chosen} in infra.yaml", style="dim")
@@ -1747,8 +1928,8 @@ def show_status(
             now = datetime.now(UTC)
             if report.sync:
                 age = status_ops.format_age(now, report.sync.synced_at)
-                idle = " — caught up, no alert since" if report.idle else ""
-                console.print(f"tracking: last synced night {report.sync.night} ({age} ago){idle}")
+                state = status_ops.describe_stream(report, now)
+                console.print(f"tracking: last synced night {report.sync.night} ({age} ago){state}")
             if report.certificate_expiry:
                 days = (report.certificate_expiry - now).days
                 console.print(f"certificate: expires in {days} days")

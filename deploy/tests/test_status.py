@@ -22,12 +22,15 @@ from finkfat_ops.status import (
     TrackingState,
     build_report,
     collect_role,
+    describe_stream,
     parse_certificate_expiry,
+    parse_date,
     parse_disk_percent,
     parse_sections,
     parse_services,
     parse_sync,
     parse_tracking,
+    role_status,
     status_command,
     status_script,
     vm_states,
@@ -173,11 +176,15 @@ BEHIND = "2026-11-28T02:50:06Z  INFO consumer: behind the Kafka stream, consumin
 
 
 def test_tracking_is_read_from_the_last_lines() -> None:
+    def read(text: str) -> tuple[bool, bool] | None:
+        state = parse_tracking(text)
+        return (state.caught_up, state.open_night) if state else None
+
     assert parse_tracking("") is None
     assert parse_tracking(OPENED) is None  # the Kafka position is unknown
-    assert parse_tracking(BEHIND + OPENED + CAUGHT_UP + CLOSED) == TrackingState(True, False)
-    assert parse_tracking(BEHIND + OPENED + CAUGHT_UP) == TrackingState(True, True)
-    assert parse_tracking(CAUGHT_UP + CLOSED + BEHIND) == TrackingState(False, False)
+    assert read(BEHIND + OPENED + CAUGHT_UP + CLOSED) == (True, False)
+    assert read(BEHIND + OPENED + CAUGHT_UP) == (True, True)
+    assert read(CAUGHT_UP + CLOSED + BEHIND) == (False, False)
 
 
 def _sync_messages(tracking: TrackingState | None, days: int, state: str = "running") -> list[str]:
@@ -248,6 +255,44 @@ def test_schema_is_read_on_the_compute_and_reported(deploy_dir: Path) -> None:
         assert [f.level for f in report.findings] == ([level] if level else [])
 
 
+def _kafka_report(**changes: object):
+    return build_report(
+        [replace(_healthy(Role.COMPUTE), **changes)],
+        _expected(compute="abc"),
+        sync=None,
+        certificate_expiry=NOW + timedelta(days=60),
+        now=NOW,
+    )
+
+
+def test_a_kafka_broker_that_does_not_answer_is_reported() -> None:
+    (finding,) = _kafka_report(kafka_failure=NOW - timedelta(minutes=1)).findings
+    assert finding.level == Level.WARN and "Kafka broker" in finding.message
+    assert _kafka_report(kafka_failure=NOW - timedelta(minutes=10)).findings == []  # over
+
+
+def test_a_backlog_is_only_reported_when_it_lasts() -> None:
+    short, long = (
+        TrackingState(caught_up=False, open_night=True, since=NOW - timedelta(minutes=m))
+        for m in (5, 45)
+    )
+    assert _kafka_report(tracking=short).findings == []
+    report = _kafka_report(tracking=long)
+    (finding,) = report.findings
+    assert "behind Kafka for 45 min" in finding.message
+    assert describe_stream(report, NOW) == " — behind Kafka for 45 min"
+    ok = TrackingState(caught_up=True, open_night=False, since=NOW)
+    assert describe_stream(_kafka_report(tracking=ok), NOW) == " — caught up, no alert since"
+
+
+def test_the_dates_come_from_the_logs_without_the_broker_address(deploy_dir: Path) -> None:
+    state = parse_tracking("2026-11-27T11:00:00.5Z  INFO x: behind the Kafka stream, backlog\n")
+    assert state and state.since == datetime(2026, 11, 27, 11, 0, 0, 500000, tzinfo=UTC)
+    assert parse_date("") is None and parse_date("2026-11-27T11:00:00") is None
+    infra = load_deployment(DeployPaths(deploy_dir)).infra
+    assert "tail -n 1 | cut -d' ' -f1" in status_script(Role.COMPUTE, infra)
+
+
 def test_never_deployed_and_missing_certificate() -> None:
     report = build_report(
         [RoleStatus(Role.EXPLORER, "ACTIVE")],
@@ -285,3 +330,14 @@ def test_collect_role(deploy_dir: Path) -> None:
 
     status, _ = collect_role(FakeRunner(), CONFIG, Role.COMPUTE, infra, "SHUTOFF")
     assert status.vm_status == "SHUTOFF"  # no SSH attempted
+
+
+def test_docker_ignoring_the_data_volume_is_reported(deploy_dir: Path) -> None:
+    infra = load_deployment(DeployPaths(deploy_dir)).infra
+    assert "RequiresMountsFor" in status_script(Role.DB, infra)
+    assert "RequiresMountsFor" not in status_script(Role.EXPLORER, infra)
+    for answer, reported in (("waits", 0), ("ignores", 1), ("", 0)):
+        status = role_status(Role.DB, "ACTIVE", _output(record=RECORD, volume=answer), None)
+        assert status.ignores_volume == bool(reported)
+        report = build_report([status], _expected(), sync=None, certificate_expiry=None, now=NOW)
+        assert sum("data volume" in f.message for f in report.findings) == reported

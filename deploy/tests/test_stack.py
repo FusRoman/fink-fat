@@ -241,3 +241,23 @@ def test_unknown_or_structural_changes_are_never_downgraded() -> None:
     candidates = {"subnet": {"unknown_property"}}
     corrected, _ = stack.downgrade_replacements(changes, candidates, {"subnet": {}})
     assert corrected.replaced == ("subnet",)
+
+
+def test_outputs_may_be_all_that_changes() -> None:
+    template = {
+        "outputs": {"a": {"value": {"if": ["c", {"get_param": "p"}, "x"]}}, "b": {"value": "y"}}
+    }
+    assert stack.changed_outputs(template, {"p": "1"}, {"p": "2"}) == ("a",)
+    assert stack.changed_outputs(template, {"p": "1"}, {"p": "1"}) == ()
+
+
+def test_a_property_changed_by_a_parameter_needs_to_be_updatable() -> None:
+    changes = ChangeSet(replaced=("subnet",))
+    template = _with(dns_nameservers=[{"get_param": "dns"}], cidr={"get_param": "range"})
+    allowed = {"subnet": stack.parse_update_allowed(SCHEMA)}
+    for parameter, replaced in (("dns", ()), ("range", ("subnet",))):
+        before = {"dns": "a", "range": "b"}
+        after = {**before, parameter: "changed"}
+        candidates = stack.in_place_candidates(changes, template, template, before, after)
+        corrected, _ = stack.downgrade_replacements(changes, candidates, allowed)
+        assert corrected.replaced == replaced

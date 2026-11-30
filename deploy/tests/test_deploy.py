@@ -30,6 +30,7 @@ from finkfat_ops.deploy import (
     parse_deploy_record,
     parse_meminfo,
     postgres_settings,
+    prepare_command,
     read_files,
     render_caddyfile,
     render_env,
@@ -360,3 +361,14 @@ def test_file_findings_say_how_to_create_each_file(deploy_dir: Path) -> None:
     assert local.message == "config/stream.yaml is missing"
     template = deploy_dir / "config" / "stream.example.yaml"
     assert local.fix == f"cp {template} {stream} && chmod 600 {stream}, then fill it in"
+
+
+def test_docker_waits_for_the_data_volume(deploy_dir: Path) -> None:
+    infra = load_deployment(DeployPaths(deploy_dir)).infra
+    for role, mount in ((Role.DB, "/srv/pgdata"), (Role.COMPUTE, "/srv/finkfat")):
+        script = prepare_command(Path("/c"), role, infra).argv[-1]
+        assert f"[Unit]\\nRequiresMountsFor={mount}\\n" in script
+        # Refused before anything is written on an unmounted directory.
+        assert script.index(f"mountpoint -q {mount}") < script.index("RequiresMountsFor")
+        assert "systemctl daemon-reload" in script and "restart" not in script
+    assert "RequiresMountsFor" not in prepare_command(Path("/c"), Role.EXPLORER, infra).argv[-1]

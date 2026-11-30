@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -68,7 +68,7 @@ def parse_volume_list(data: Any) -> list[VolumeInfo]:
             name=item.get("Name") or "",
             status=item.get("Status") or "",
             size_gb=int(item.get("Size") or 0),
-            attached_to=item.get("Attached to") or "",
+            attached_to=describe_attachments(item.get("Attached to")),
         )
         for item in data or []
     ]
@@ -80,6 +80,20 @@ SNAPSHOT_API_VERSION = "3.66"
 It has to be asked for: left to itself, the client drops ``--force`` as soon as the server
 knows 3.66, but may send its request with an older version, in which ``force`` is required.
 """
+
+
+def describe_attachments(value: Any) -> str:
+    """Write the ``Attached to`` column of ``openstack volume list -f json``.
+
+    A list of attachments, or a text already written by the client (its version decides).
+    """
+    if isinstance(value, list):
+        return ", ".join(
+            f"{item.get('server_id', '?')} on {item.get('device', '?')}"
+            for item in value
+            if isinstance(item, dict)
+        )
+    return str(value or "").strip()
 
 
 def snapshot_name(volume: DataVolume, when: datetime) -> str:
@@ -100,6 +114,7 @@ def snapshot_command(
     volume_id: str,
     name: str,
     description: str = "taken by ff-ops volume snapshot",
+    properties: Mapping[str, str] | None = None,
 ) -> Command:
     """``openstack volume snapshot create``, of a volume that may be in use.
 
@@ -116,7 +131,12 @@ def snapshot_command(
         Snapshot name (see :func:`snapshot_name`).
     description : str
         Why it was taken.
+    properties : Mapping[str, str] | None
+        Metadata to record with it.
     """
+    metadata = []
+    for key, value in sorted((properties or {}).items()):
+        metadata += ["--property", f"{key}={value}"]
     return cli.command(
         "--os-volume-api-version",
         SNAPSHOT_API_VERSION,
@@ -127,6 +147,7 @@ def snapshot_command(
         volume_id,
         "--description",
         description,
+        *metadata,
         name,
     )
 
@@ -141,7 +162,7 @@ def snapshot_show_command(
 # -------------------------------------------------------------------------- snapshots
 
 KEPT_SNAPSHOTS = 3
-"""Pre-migration snapshots of a volume that are never proposed for deletion."""
+"""Pre-migration snapshots of a machine that are never proposed for deletion."""
 
 
 @dataclass(frozen=True)
@@ -164,6 +185,8 @@ class SnapshotInfo:
         Volume it was taken of.
     role : Role
         Machine that volume belongs to.
+    properties : Mapping[str, str]
+        Its metadata.
     """
 
     id: str
@@ -173,6 +196,7 @@ class SnapshotInfo:
     created_at: str
     volume_id: str
     role: Role
+    properties: Mapping[str, str] = field(default_factory=dict)
 
 
 def snapshot_list_command(cli: OpenStackCli, volume_id: str) -> Command:
@@ -202,6 +226,7 @@ def parse_snapshot_list(data: Any, volume_id: str, role: Role) -> list[SnapshotI
             created_at=item.get("Created At") or "",
             volume_id=volume_id,
             role=role,
+            properties={str(k): str(v) for k, v in (item.get("Properties") or {}).items()},
         )
         for item in data or []
         if item.get("Volume") == volume_id
@@ -221,7 +246,7 @@ def premigrate_target(env: str, snapshot: SnapshotInfo) -> str | None:
 def prunable(env: str, snapshots: Iterable[SnapshotInfo]) -> list[SnapshotInfo]:
     """Choose the pre-migration snapshots that may be deleted, newest first.
 
-    Those beyond the :data:`KEPT_SNAPSHOTS` newest *usable* ones of their volume. Snapshots
+    Those beyond the :data:`KEPT_SNAPSHOTS` newest *usable* ones of their machine. Snapshots
     that are not ``available`` are neither counted nor chosen.
     """
     usable = [
@@ -229,11 +254,11 @@ def prunable(env: str, snapshots: Iterable[SnapshotInfo]) -> list[SnapshotInfo]:
         for snapshot in snapshots
         if snapshot.status == "available" and premigrate_target(env, snapshot) is not None
     ]
-    kept: dict[str, int] = {}
+    kept: dict[Role, int] = {}
     old = []
     for snapshot in sorted(usable, key=lambda s: s.created_at, reverse=True):
-        kept[snapshot.volume_id] = kept.get(snapshot.volume_id, 0) + 1
-        if kept[snapshot.volume_id] > KEPT_SNAPSHOTS:
+        kept[snapshot.role] = kept.get(snapshot.role, 0) + 1
+        if kept[snapshot.role] > KEPT_SNAPSHOTS:
             old.append(snapshot)
     return old
 
@@ -241,6 +266,83 @@ def prunable(env: str, snapshots: Iterable[SnapshotInfo]) -> list[SnapshotInfo]:
 def snapshot_delete_command(cli: OpenStackCli, snapshot_id: str) -> Command:
     """``openstack volume snapshot delete <id>``."""
     return cli.command("volume", "snapshot", "delete", snapshot_id, json_output=False)
+
+
+# ---------------------------------------------------------------------------- restore
+
+
+def replaced_prefix(volume: DataVolume) -> str:
+    """Return the start of the names of the volumes replaced by a restore."""
+    return f"{volume.name}-replaced-"
+
+
+def replaced_name(volume: DataVolume, when: datetime) -> str:
+    """Return the name given to a volume that a restore replaces."""
+    return f"{replaced_prefix(volume)}{when:%Y%m%dT%H%M%SZ}"
+
+
+def restoring_name(volume: DataVolume) -> str:
+    """Return the name of a restored volume until it replaces the one in use."""
+    return f"{volume.name}-restoring"
+
+
+def list_command(cli: OpenStackCli) -> Command:
+    """``openstack volume list``: every volume of the (shared) project."""
+    return cli.command("volume", "list")
+
+
+def create_command(
+    cli: OpenStackCli, snapshot_id: str, name: str, volume_type: str, description: str
+) -> Command:
+    """``openstack volume create --snapshot <id>``, of the size of the snapshot's volume."""
+    return cli.command(
+        *("volume", "create", "--snapshot", snapshot_id, "--type", volume_type),
+        *("--description", description, name),
+    )
+
+
+def rename_command(cli: OpenStackCli, volume_id: str, name: str) -> Command:
+    """``openstack volume set --name <name> <id>``."""
+    return cli.command("volume", "set", "--name", name, volume_id, json_output=False)
+
+
+@dataclass(frozen=True)
+class VolumeDetail:
+    """A Cinder volume as shown by ``openstack volume show``.
+
+    Attributes
+    ----------
+    id : str
+        Volume ID.
+    name : str
+        Volume name.
+    status : str
+        Cinder status.
+    snapshot_id : str
+        Snapshot it was created from; empty for none.
+    """
+
+    id: str
+    name: str
+    status: str
+    snapshot_id: str = ""
+
+
+def show_command(cli: OpenStackCli, volume_id: str) -> Command:
+    """``openstack volume show <id>``."""
+    return cli.command("volume", "show", volume_id)
+
+
+def parse_volume_show(data: Any) -> VolumeDetail | None:
+    """Read ``openstack volume show`` (or ``create``) ``-f json``; ``None`` if unreadable."""
+    if not isinstance(data, dict) or not data.get("id"):
+        return None
+    return VolumeDetail(
+        str(data["id"]),
+        str(data.get("name") or ""),
+        str(data.get("status") or ""),
+        str(data.get("snapshot_id") or ""),
+    )
 
 
 # ------------------------------------------------------------------------------ quota

@@ -265,7 +265,7 @@ applies it on its own, behind a restore point, before deploying the new version:
 | up to the migration, Ctrl-C included | Postgres and the previous version are started again; update stopped |
 | the migration itself | nothing is applied; the previous version is started again |
 | the result of the migration is unknown (lost connection) | the schema is read again and decides; if it cannot be read, the previous version is started again, and refuses to run if the migration was applied |
-| the new version of the compute | **not undone**: the previous image refuses the database. The snapshot holds the database before the migration |
+| the new version of the compute | **not undone**: the previous image refuses the database. Fix the new version, or `ff-ops db restore` |
 | the new version of the explorer | goes back to its previous image, which reads the new schema |
 
 Rules:
@@ -275,6 +275,35 @@ Rules:
 - `ff-ops deploy`, `up` and `rollback` refuse an image that would migrate an existing
   database: only `update` takes the snapshot;
 - `ff-ops volume snapshots` lists the restore points; `--prune` offers to delete the oldest.
+
+### Restore the database
+
+```bash
+pdm run ff-ops volume snapshots
+pdm run ff-ops db restore <snapshot>
+```
+
+```
+  refused if rows were inserted since the snapshot (--lose-recent-data to accept it)
+  type the name of the snapshot
+  create a volume from the snapshot; preview both stacks: anything else that changes is refused
+  stop the stream, the explorer and Postgres; unmount the volume
+  rename: the volume in use becomes <name>-replaced-<date>, the new one takes its name
+  storage adopts the new volume; servers attaches it in place of the old one
+  mount it (/etc/fstab follows), start Postgres
+  start the last version of the history whose migrations match the restored schema
+```
+
+- **Nothing is deleted.** Delete the replaced volume yourself once everything is checked;
+  Cinder refuses while it has snapshots.
+- **A failure before the renaming** starts everything again on the same volume. **After it**,
+  the services stay stopped: run the same command again, it continues where it stopped.
+- **What is written after the snapshot is lost**, and nothing sends it again: the stream
+  delivers an observation once, and its nightly sync fails while the tracker refers to a lost
+  one. `fink-fat convert` does not help: it needs a file of raw observations that the stream
+  does not keep. Restore before a night is ingested; after one, fix the new version instead.
+- `ff-ops update` records Postgres' insertion counters with its snapshots, which is how
+  recent rows are detected. A snapshot taken by hand has none: `--lose-recent-data` is needed.
 
 ### Change the fink-fat configuration
 
@@ -377,4 +406,7 @@ own.
 | explorer: HTTPS check fails | DNS record not pointing to the floating IP yet, port 80 closed | `ff-ops logs explorer caddy` |
 | `status`: `⚠ drift` | `deploy/` changed since the last deployment | `ff-ops update <role>` |
 | `status`: `runs X, infra.yaml says Y` | deployed with `--tag`, or `infra.yaml` not deployed yet | align `infra.yaml`, then `ff-ops update` |
+| `status`: `Docker does not wait for the data volume at boot` | deployed by an older ff-ops | `ff-ops deploy <role>`: nothing is restarted |
+| `no container` after a reboot | the data volume was not mounted: Docker stays stopped rather than writing to the boot disk | `ff-ops ssh <role> -- systemctl status docker`, check the volume, then `sudo systemctl start docker` |
+| `status`: `a Kafka broker does not answer the stream`, `behind Kafka for …` | broker stopped, or network | nothing to restart: the stream reconnects and resumes at its offsets. Tell the Fink team, before the retention of the topic is reached |
 | `status`: `the last deployment (X) failed` | a deployment stopped midway | fix the cause, then `ff-ops update <role>` |
