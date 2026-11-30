@@ -7,6 +7,8 @@ Each role receives one *bundle* in ``/opt/finkfat`` on its VM:
 * ``Caddyfile`` — generated from ``explorer_domain`` (explorer);
 * ``.env`` — mode ``600``, only the variables and secrets this role needs;
 * ``history/`` — the last deployments that passed their health checks, without ``.env``;
+* ``attempt.json`` — sent with the bundle: what it was meant to run, so that a deployment
+  that failed midway can be told from one that succeeded;
 * ``deployed.json`` — written last, once the health checks pass: tag, configuration
   fingerprint and date of the running deployment (read by ``ff-ops status``).
 
@@ -87,6 +89,9 @@ POSTGRES_PORT = 5432
 
 PGADMIN_EMAIL = "admin@example.org"
 """pgAdmin login name (only a login: pgAdmin requires the form of an e-mail address)."""
+
+ATTEMPT_FILE = "attempt.json"
+"""What the last bundle sent was meant to run, whether or not its checks passed."""
 
 HISTORY_DIR = "history"
 """Directory of :data:`REMOTE_DIR` holding the earlier deployments, one entry per date."""
@@ -242,6 +247,14 @@ def generated_files(role: Role, deployment: Deployment) -> dict[str, bytes]:
     return {"Caddyfile": render_caddyfile(deployment.local.explorer_domain).encode()}
 
 
+def bundle_files(role: Role, deployment: Deployment, paths: DeployPaths) -> dict[str, bytes]:
+    """Return every file a deployment of ``role`` would send now, ``.env`` apart (reads files)."""
+    return {
+        **read_files(static_files(role, paths)),
+        **generated_files(role, deployment),
+    }
+
+
 def config_fingerprint(files: Mapping[str, bytes]) -> str:
     """Fingerprint the deployed configuration (pure).
 
@@ -268,8 +281,7 @@ def local_fingerprint(role: Role, deployment: Deployment, paths: DeployPaths) ->
     Compared with the fingerprint of ``deployed.json``, it tells whether the machine runs
     the configuration of ``deploy/`` (``ff-ops status``).
     """
-    versioned = read_files(static_files(role, paths))
-    return config_fingerprint({**versioned, **generated_files(role, deployment)})
+    return config_fingerprint(bundle_files(role, deployment, paths))
 
 
 # ------------------------------------------------------------------------- environment
@@ -466,18 +478,28 @@ def build_bundle(
     tag : str
         Image tag to run.
     versioned : Mapping[str, bytes]
-        Content of :func:`static_files`, read by :func:`read_files`.
+        Content of :func:`static_files`, read by :func:`read_files`; a Caddyfile given here
+        replaces the generated one.
     memory_bytes : int | None
         Memory of the db machine (db only).
     """
-    files = {**versioned, **generated_files(role, deployment)}
+    # The Caddyfile is generated, unless the one of an earlier deployment is given.
+    files = {**generated_files(role, deployment), **versioned}
     env = render_env({**role_env(role, deployment, tag, memory_bytes), **content_env(files)})
     return Bundle(role=role, tag=tag, files=files, env=env)
 
 
-def pack(bundle: Bundle) -> str:
-    """Pack a bundle into a base64-encoded ``.tar.gz``, see :func:`pack_files` (pure)."""
-    return pack_files(bundle.files, bundle.env)
+def pack(bundle: Bundle, operation: str = "") -> str:
+    """Pack a bundle and its :data:`ATTEMPT_FILE`, see :func:`pack_files` (pure)."""
+    return pack_files(
+        {**bundle.files, ATTEMPT_FILE: attempt(bundle, operation).encode()}, bundle.env
+    )
+
+
+def attempt(bundle: Bundle, operation: str = "") -> str:
+    """Write the ``attempt.json`` of a bundle (pure; no secret in it)."""
+    data = {"tag": bundle.tag, "config": bundle.fingerprint, "operation": operation}
+    return json.dumps(data, indent=2) + "\n"
 
 
 def pack_files(files: Mapping[str, bytes], env: str | None = None) -> str:
@@ -504,13 +526,14 @@ def pack_files(files: Mapping[str, bytes], env: str | None = None) -> str:
     return base64.b64encode(buffer.getvalue()).decode()
 
 
-def deploy_record(bundle: Bundle, deployed_at: datetime) -> str:
+def deploy_record(bundle: Bundle, deployed_at: datetime, operation: str = "") -> str:
     """Write the ``deployed.json`` of a successful deployment (pure; no secret in it)."""
     record = {
         "role": str(bundle.role),
         "tag": bundle.tag,
         "config": bundle.fingerprint,
         "deployed_at": deployed_at.isoformat(timespec="seconds"),
+        "operation": operation,
     }
     return json.dumps(record, indent=2) + "\n"
 
@@ -527,19 +550,33 @@ class DeployRecord:
         Configuration fingerprint.
     deployed_at : str
         ISO date of the deployment.
+    operation : str
+        ISO date of the ff-ops command it belongs to, shared by the roles that command
+        deployed; empty when written by an older ff-ops.
     """
 
     tag: str
     config: str
     deployed_at: str
+    operation: str = ""
+
+    def same_content(self, other: DeployRecord) -> bool:
+        """Whether both name the same image tag and the same files."""
+        return (self.tag, self.config) == (other.tag, other.config)
 
 
 def parse_deploy_record(text: str) -> DeployRecord | None:
-    """Read a ``deployed.json`` (pure); ``None`` when absent or unreadable."""
+    """Read a ``deployed.json`` or ``attempt.json`` (pure); ``None`` if absent or unreadable."""
     try:
         data = json.loads(text)
-        return DeployRecord(str(data["tag"]), str(data["config"]), str(data["deployed_at"]))
-    except (ValueError, KeyError, TypeError):
+        # attempt.json has no date: it is written before anything is deployed.
+        return DeployRecord(
+            str(data["tag"]),
+            str(data["config"]),
+            str(data.get("deployed_at", "")),
+            str(data.get("operation", "")),
+        )
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
@@ -598,6 +635,22 @@ def logs_command(
     ]
     command = compose_command(config, role, *args, timeout_s=None)
     return replace(command, interactive=True)
+
+
+def restarted_services(output: str) -> tuple[list[str], list[str]]:
+    """Read what ``docker compose up -d`` did from its progress output (pure).
+
+    Returns
+    -------
+    tuple[list[str], list[str]]
+        Services whose container was (re)created or started, and services left as they were.
+    """
+    states: dict[str, set[str]] = {}
+    for match in re.finditer(r"Container (?:\w+-)?(\w+)-\d+\s+(\w+)", output):
+        states.setdefault(match.group(1), set()).add(match.group(2))
+    started = sorted(name for name, seen in states.items() if "Started" in seen)
+    running = sorted(name for name, seen in states.items() if "Running" in seen)
+    return started, [name for name in running if name not in started]
 
 
 def memory_command(config: Path, role: Role) -> Command:
@@ -761,6 +814,8 @@ class DeployContext:
         Progress messages.
     dry_run : bool
         Nothing is really run: the db memory is assumed (:data:`DRY_RUN_MEMORY_BYTES`).
+    operation : str
+        Date of the ff-ops command, see :class:`DeployRecord`.
     """
 
     deployment: Deployment
@@ -771,6 +826,7 @@ class DeployContext:
     now: Callable[[], datetime]
     echo: Callable[[str], None] = print
     dry_run: bool = False
+    operation: str = ""
 
 
 def _run_check(runner: Runner, command: Command) -> CommandResult:
@@ -827,7 +883,10 @@ def deploy_role(
     deployment, config, runner = context.deployment, context.ssh_config, context.runner
 
     # 1. Read the versioned files first: a missing file fails before touching the machine.
-    versioned = {**read_files(static_files(role, context.paths)), **(overrides or {})}
+    given = dict(overrides or {})
+    sources = static_files(role, context.paths)
+    local = read_files({name: path for name, path in sources.items() if name not in given})
+    versioned = {**local, **given}
 
     # 2. /opt/finkfat exists and belongs to the SSH user; compute data owned by UID 10001;
     #    the deployment about to be replaced is kept in history/.
@@ -841,7 +900,7 @@ def deploy_role(
     context.echo(f"  bundle: {', '.join(sorted(bundle.files))}, .env (config {bundle.fingerprint})")
 
     # 5. One ssh call sends the whole bundle on stdin and unpacks it in /opt/finkfat.
-    runner.run(upload_command(config, role, pack(bundle)))
+    runner.run(upload_command(config, role, pack(bundle, context.operation)))
 
     # 6. Private images only. The db runs the public postgres image of Docker Hub: no login.
     token = deployment.secrets.GHCR_READ_TOKEN
@@ -858,26 +917,41 @@ def deploy_role(
     context.echo("  docker compose pull")
     runner.run(compose_command(config, role, "pull", "--quiet", timeout_s=PULL_TIMEOUT_S))
     context.echo("  docker compose up -d")
-    runner.run(
+    up = runner.run(
         compose_command(config, role, "up", "-d", "--remove-orphans", timeout_s=UP_TIMEOUT_S)
     )
+    # Compose writes its progress on stderr.
+    started, unchanged = restarted_services(f"{up.stdout}\n{up.stderr}")
+    if started or unchanged:
+        context.echo(
+            f"  restarted: {', '.join(started) or 'nothing'}"
+            f" · unchanged: {', '.join(unchanged) or 'nothing'}"
+        )
 
     # 8. Health checks, on the machine. check=False (inside _run_check): a failure is a
     #    result to evaluate, not an exception.
-    findings = []
-    for check in health_checks(role):
-        command = ssh_command(config, role, check.command, timeout_s=check.timeout_s)
-        findings.append(evaluate_check(check, _run_check(runner, command)))
-    # Explorer only, and only if Caddy reaches the app: the site seen from outside
-    # (DNS, ports 80/443, Let's Encrypt certificate), as a visitor would.
-    domain = deployment.local.explorer_domain
-    if role == Role.EXPLORER and all(f.level == Level.OK for f in findings):
-        findings.append(_public_check(runner, domain))
+    findings = role_findings(context, role)
 
     # 9. The record says "this tag and this configuration run here": written only if no
     #    check failed (warnings are accepted). ff-ops status compares it with deploy/.
     if all(f.level != Level.ERROR for f in findings):
-        runner.run(record_command(config, role, deploy_record(bundle, context.now())))
+        runner.run(
+            record_command(config, role, deploy_record(bundle, context.now(), context.operation))
+        )
+    return findings
+
+
+def role_findings(context: DeployContext, role: Role) -> list[Finding]:
+    """Run the health checks of a role (I/O); a failure is a finding, never an exception."""
+    runner = context.runner
+    findings = []
+    for check in health_checks(role):
+        command = ssh_command(context.ssh_config, role, check.command, timeout_s=check.timeout_s)
+        findings.append(evaluate_check(check, _run_check(runner, command)))
+    # Explorer only, and only if Caddy reaches the app: the site seen from outside
+    # (DNS, ports 80/443, Let's Encrypt certificate), as a visitor would.
+    if role == Role.EXPLORER and all(f.level == Level.OK for f in findings):
+        findings.append(_public_check(runner, context.deployment.local.explorer_domain))
     return findings
 
 

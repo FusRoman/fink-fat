@@ -22,6 +22,7 @@ from typing import Any
 from finkfat_ops.checks import Finding, Level
 from finkfat_ops.config import InfraConfig
 from finkfat_ops.deploy import (
+    ATTEMPT_FILE,
     POSTGRES_DB,
     POSTGRES_USER,
     RECORD_FILE,
@@ -44,6 +45,12 @@ DISK_WARN_PERCENT = 80
 CERT_WARN_DAYS = 20
 """Certificate lifetime below which a warning is given (Caddy renews at 30 days)."""
 
+IDLE_WARN_DAYS = 7
+"""Days without any alert from which a warning is given even if the stream is caught up."""
+
+TRACKING_LINES = 20
+"""Last log lines about the Kafka position and the nights that are read on the compute."""
+
 SYNC_WARN_HOURS = 36.0
 """Age of the last nightly sync from which a warning is given (one night was missed)."""
 
@@ -56,9 +63,10 @@ STATUS_TIMEOUT_S = 60.0
 def status_script(role: Role, infra: InfraConfig) -> str:
     """Build the remote shell script printing a role's state in sections (pure).
 
-    Sections: ``record`` (``deployed.json``), ``ps`` (``docker compose ps`` as JSON),
-    ``df`` (usage of the data volume, or of ``/``), and on the db ``sync`` (the
-    ``fink_fat_sync_state`` row, empty before the first nightly sync).
+    Sections: ``record`` (``deployed.json``), ``attempt`` (``attempt.json``), ``ps``
+    (``docker compose ps`` as JSON), ``df`` (usage of the data volume, or of ``/``); on the
+    compute ``tracking`` (last log lines about the Kafka position and the nights); on the db
+    ``sync`` (the ``fink_fat_sync_state`` row, empty before the first nightly sync).
     """
     # One ssh call per machine instead of four: each part prints a marker line, then its
     # output; parse_sections splits the whole output back on the markers.
@@ -67,12 +75,21 @@ def status_script(role: Role, infra: InfraConfig) -> str:
     parts = [
         # Nothing (and no error) when the role was never deployed.
         f"echo '{SECTION_MARK}record'; cat {REMOTE_DIR}/{RECORD_FILE} 2>/dev/null",
+        f"echo '{SECTION_MARK}attempt'; cat {REMOTE_DIR}/{ATTEMPT_FILE} 2>/dev/null",
         # --all: stopped and crashed containers too, which are exactly what must be seen.
         f"echo '{SECTION_MARK}ps'; ({compose_script('ps', '--all', '--format', 'json')}) "
         "2>/dev/null",
         # -P: one line per file system, whatever the device name's length (easy to parse).
         f"echo '{SECTION_MARK}df'; df -P {mount}",
     ]
+    if role == Role.COMPUTE:
+        # The stream's own log files: unlike `docker compose logs`, they outlive the
+        # container. One file per day, so the glob is in chronological order.
+        pattern = "caught up with the Kafka|behind the Kafka|night opened|night closed"
+        parts.append(
+            f"echo '{SECTION_MARK}tracking'; grep -hE '{pattern}' "
+            f"{mount}/storage/fink_fat_stream.*.log 2>/dev/null | tail -n {TRACKING_LINES}"
+        )
     if role == Role.DB:
         # psql inside the postgres container: -A unaligned, -t no header, -F "|" field
         # separator, so the row reads "61001|2026-11-27 03:00:00+00". The table is empty
@@ -145,6 +162,43 @@ class SyncState:
 
     night: int
     synced_at: datetime
+
+
+@dataclass(frozen=True)
+class TrackingState:
+    """Where the stream stands, read from its logs.
+
+    Attributes
+    ----------
+    caught_up : bool
+        It has consumed everything Kafka has.
+    open_night : bool
+        A night is open (alerts received, not closed yet).
+    """
+
+    caught_up: bool
+    open_night: bool
+
+    @property
+    def idle(self) -> bool:
+        """Nothing to do: no alert is waiting, no night is open."""
+        return self.caught_up and not self.open_night
+
+
+def parse_tracking(text: str) -> TrackingState | None:
+    """Read the ``tracking`` section (pure); ``None`` when the logs do not tell."""
+    caught_up: bool | None = None
+    open_night = False
+    for line in text.splitlines():
+        if "caught up with the Kafka" in line:
+            caught_up = True
+        elif "behind the Kafka" in line:
+            caught_up = False
+        elif "night opened" in line:
+            open_night = True
+        elif "night closed" in line:
+            open_night = False
+    return None if caught_up is None else TrackingState(caught_up, open_night)
 
 
 def parse_sections(text: str) -> dict[str, str]:
@@ -241,6 +295,11 @@ class RoleStatus:
         Usage of its data volume (``/`` for the explorer).
     error : str | None
         Why the machine could not be read, if it could not.
+    tracking : TrackingState | None
+        Where the stream stands (compute only).
+    attempt : DeployRecord | None
+        Its ``attempt.json``: the last deployment sent, successful or not (``None`` when sent
+        by an older ff-ops).
     """
 
     role: Role
@@ -249,6 +308,15 @@ class RoleStatus:
     record: DeployRecord | None = None
     disk_percent: int | None = None
     error: str | None = None
+    tracking: TrackingState | None = None
+    attempt: DeployRecord | None = None
+
+    @property
+    def unfinished(self) -> bool:
+        """Whether a deployment was sent since the last successful one, and failed."""
+        if self.record is None or self.attempt is None:
+            return False
+        return not self.attempt.same_content(self.record)
 
 
 @dataclass(frozen=True)
@@ -267,6 +335,8 @@ class StatusReport:
         Warnings and errors, each with what to do.
     drifted : list[Role]
         Machines whose configuration differs from ``deploy/``.
+    idle : bool
+        The stream runs, has consumed everything and no night is open.
     """
 
     roles: list[RoleStatus]
@@ -274,6 +344,7 @@ class StatusReport:
     certificate_expiry: datetime | None
     findings: list[Finding]
     drifted: list[Role] = field(default_factory=list)
+    idle: bool = False
 
     @property
     def healthy(self) -> bool:
@@ -300,6 +371,8 @@ def role_status(role: Role, vm_status: str, output: str | None, error: str | Non
         services=parse_services(sections.get("ps", "")),
         record=parse_deploy_record(sections.get("record", "")),
         disk_percent=parse_disk_percent(sections.get("df", "")),
+        tracking=parse_tracking(sections.get("tracking", "")),
+        attempt=parse_deploy_record(sections.get("attempt", "")),
     )
 
 
@@ -339,12 +412,21 @@ def _role_findings(
     ]
     if not status.services:
         findings.append(Finding(Level.ERROR, f"{role}: no container", f"ff-ops deploy {role}"))
+    if status.unfinished and status.attempt is not None:
+        findings.append(
+            Finding(
+                Level.WARN,
+                f"{role}: the last deployment ({status.attempt.tag}) failed: its files are in "
+                "place, not applied",
+                f"ff-ops update {role}",
+            )
+        )
     if role != Role.DB and status.record.tag != expected_tag:
         findings.append(
             Finding(
                 Level.WARN,
                 f"{role}: runs {status.record.tag}, infra.yaml says {expected_tag}",
-                f"ff-ops deploy {role}",
+                f"ff-ops update {role}",
             )
         )
     if has_drift(status, local_fingerprint):
@@ -352,7 +434,7 @@ def _role_findings(
             Finding(
                 Level.WARN,
                 f"{role}: configuration differs from deploy/ (drift)",
-                f"ff-ops deploy {role}",
+                f"ff-ops update {role}",
             )
         )
     if status.disk_percent is not None and status.disk_percent >= DISK_WARN_PERCENT:
@@ -415,26 +497,25 @@ def build_report(
     StatusReport
         Errors: VM not active, machine unreachable, container down or unhealthy, certificate
         unreadable. Warnings: never deployed, other tag, configuration drift, disk filling
-        up, certificate close to expiry, no nightly sync for :data:`SYNC_WARN_HOURS`.
+        up, certificate close to expiry, no nightly sync for :data:`SYNC_WARN_HOURS` — or for
+        :data:`IDLE_WARN_DAYS` when the stream is idle: no alert was published.
     """
     domain = expected.domain
     findings: list[Finding] = []
     for status in statuses:
         findings += _role_findings(status, expected.tag, expected.fingerprints.get(status.role))
+    idle = any(
+        s.tracking is not None and s.tracking.idle and s.services and all(x.ok for x in s.services)
+        for s in statuses
+    )
     db_up = any(s.role == Role.DB and s.services and not s.error for s in statuses)
     if db_up:
         if sync is None:
             findings.append(
                 Finding(Level.WARN, "no nightly sync yet", "ff-ops logs compute stream")
             )
-        elif (now - sync.synced_at).total_seconds() > SYNC_WARN_HOURS * 3600:
-            findings.append(
-                Finding(
-                    Level.WARN,
-                    f"last nightly sync is {format_age(now, sync.synced_at)} old",
-                    "ff-ops logs compute stream",
-                )
-            )
+        else:
+            findings += _sync_findings(sync, now, idle=idle)
     if domain:
         if certificate_expiry is None:
             findings.append(
@@ -453,7 +534,32 @@ def build_report(
                 )
             )
     drifted = [s.role for s in statuses if has_drift(s, expected.fingerprints.get(s.role))]
-    return StatusReport(list(statuses), sync, certificate_expiry, findings, drifted)
+    return StatusReport(list(statuses), sync, certificate_expiry, findings, drifted, idle)
+
+
+def _sync_findings(sync: SyncState, now: datetime, *, idle: bool) -> list[Finding]:
+    """Warn about an old nightly sync, unless there was nothing to sync (pure)."""
+    age = now - sync.synced_at
+    if idle:
+        if age.days < IDLE_WARN_DAYS:
+            return []
+        return [
+            Finding(
+                Level.WARN,
+                f"no alert since the sync {format_age(now, sync.synced_at)} ago, though the "
+                "stream reports it is caught up",
+                "check that Fink publishes alerts; ff-ops logs compute stream",
+            )
+        ]
+    if age.total_seconds() <= SYNC_WARN_HOURS * 3600:
+        return []
+    return [
+        Finding(
+            Level.WARN,
+            f"last nightly sync is {format_age(now, sync.synced_at)} old",
+            "ff-ops logs compute stream",
+        )
+    ]
 
 
 def format_age(now: datetime, then: datetime) -> str:

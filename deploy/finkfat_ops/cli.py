@@ -5,7 +5,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-from collections.abc import Callable, Generator, Mapping
+import time
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -26,8 +27,10 @@ from finkfat_ops import fink_config as fink_config_ops
 from finkfat_ops import images as images_ops
 from finkfat_ops import infra as infra_ops
 from finkfat_ops import naming
+from finkfat_ops import release as release_ops
 from finkfat_ops import ssh as ssh_ops
 from finkfat_ops import status as status_ops
+from finkfat_ops import upgrade as upgrade_ops
 from finkfat_ops import vm as vm_ops
 from finkfat_ops import volume as volume_ops
 from finkfat_ops.checks import Finding, Level, check_sensitive_files
@@ -113,6 +116,8 @@ class AppContext:
         Asks the operator to type a value.
     ask_secret : Callable[[str], str]
         Asks the operator to type a secret, without echoing it.
+    sleep : Callable[[float], None]
+        Waits (seconds).
     """
 
     paths: DeployPaths
@@ -122,6 +127,7 @@ class AppContext:
     confirm: Callable[[str], bool] = lambda question: typer.confirm(question, default=False)
     prompt: Callable[[str], str] = lambda question: typer.prompt(question, default="")
     ask_secret: Callable[[str], str] = lambda question: typer.prompt(question, hide_input=True)
+    sleep: Callable[[float], None] = time.sleep
 
 
 @app.callback()
@@ -207,7 +213,7 @@ def config_check(ctx: typer.Context) -> None:
         enabled = deploy_ops.ordered_roles(deployment.infra, None)
         findings += deploy_ops.file_findings(enabled, app_ctx.paths)
     _print_findings(findings)
-    if failed or any(f.level == Level.ERROR for f in findings):
+    if failed or _any_error(findings):
         raise typer.Exit(code=1)
 
 
@@ -376,17 +382,28 @@ def infra_apply(
         _print_help(ctx)
     app_ctx: AppContext = ctx.obj
     with _fail_nicely():
-        session = _session(app_ctx)
-        spec = _resolved_spec(session, app_ctx, stack)
-        for name in allow_replace or []:
-            if app_ctx.prompt(f"type '{name}' to confirm it may be destroyed") != name:
-                raise infra_ops.InfraError("cancelled")
-        before = infra_ops.get_stack(session, spec.name) if stack == Stack.SERVERS else None
-        final = infra_ops.apply(session, spec, allow_replace=allow_replace or (), assume_yes=yes)
-        if final is not None:
-            console.print(f"[green]✔[/] {final.name}: {final.status}")
-        if stack == Stack.SERVERS and final is not None:
-            _report_ssh_access(infra_ops.write_ssh_access(session, before, final))
+        _apply_stack(app_ctx, _session(app_ctx), stack, allow_replace=allow_replace or [], yes=yes)
+
+
+def _apply_stack(
+    app_ctx: AppContext,
+    session: infra_ops.InfraSession,
+    stack: Stack,
+    *,
+    allow_replace: list[str],
+    yes: bool,
+) -> None:
+    """Create or update one stack; the servers stack also writes the SSH configuration."""
+    spec = _resolved_spec(session, app_ctx, stack)
+    for name in allow_replace:
+        if app_ctx.prompt(f"type '{name}' to confirm it may be destroyed") != name:
+            raise infra_ops.InfraError("cancelled")
+    before = infra_ops.get_stack(session, spec.name) if stack == Stack.SERVERS else None
+    final = infra_ops.apply(session, spec, allow_replace=allow_replace, assume_yes=yes)
+    if final is not None:
+        console.print(f"[green]✔[/] {final.name}: {final.status}")
+    if stack == Stack.SERVERS and final is not None:
+        _report_ssh_access(infra_ops.write_ssh_access(session, before, final))
 
 
 def _report_ssh_access(config: Path | None) -> None:
@@ -681,29 +698,33 @@ def init(
     Example: ff-ops init db
     """
     app_ctx: AppContext = ctx.obj
-    failed = False
     with _fail_nicely():
-        infra = load_deployment(app_ctx.paths).infra
-        config = _ssh_config(app_ctx, refresh=False)
-        wanted = roles or [role for role, cfg in infra.roles.items() if cfg.enabled]
-        ordered = sorted(set(wanted), key=lambda role: role != Role.EXPLORER)
-        for role in ordered:
-            console.print(f"[bold]{role}[/]")
-            for check in ssh_ops.init_checks(infra, role):
-                command = ssh_ops.ssh_command(
-                    config, role, check.command, timeout_s=check.timeout_s
-                )
-                try:
-                    result = app_ctx.runner.run(command, check=False)
-                except CommandError as error:
-                    result = CommandResult(returncode=1, stderr=str(error).splitlines()[0])
-                finding = ssh_ops.evaluate_check(check, result)
-                _print_findings([finding])
-                failed = failed or finding.level == Level.ERROR
-                if finding.level == Level.ERROR:
-                    break
-    if failed:
+        healthy = _run_init(app_ctx, roles)
+    if not healthy:
         raise typer.Exit(code=1)
+
+
+def _run_init(app_ctx: AppContext, roles: list[Role] | None) -> bool:
+    """Run the first-boot checks; return whether none failed."""
+    failed = False
+    infra = load_deployment(app_ctx.paths).infra
+    config = _ssh_config(app_ctx, refresh=False)
+    wanted = roles or [role for role, cfg in infra.roles.items() if cfg.enabled]
+    ordered = sorted(set(wanted), key=lambda role: role != Role.EXPLORER)
+    for role in ordered:
+        console.print(f"[bold]{role}[/]")
+        for check in ssh_ops.init_checks(infra, role):
+            command = ssh_ops.ssh_command(config, role, check.command, timeout_s=check.timeout_s)
+            try:
+                result = app_ctx.runner.run(command, check=False)
+            except CommandError as error:
+                result = CommandResult(returncode=1, stderr=str(error).splitlines()[0])
+            finding = ssh_ops.evaluate_check(check, result)
+            _print_findings([finding])
+            failed = failed or finding.level == Level.ERROR
+            if finding.level == Level.ERROR:
+                break
+    return not failed
 
 
 # ---------------------------------------------------------------------- fink-fat config
@@ -762,24 +783,61 @@ def _print_config_diff(state: _ConfigState, wanted: Mapping[str, bytes]) -> list
     return changed
 
 
-def _check_config(app_ctx: AppContext, state: _ConfigState, wanted: Mapping[str, bytes]) -> bool:
-    """Check a configuration (locally, its risks, then on the compute); print the findings.
+def _validation_findings(
+    app_ctx: AppContext,
+    deployment: Deployment,
+    config: Path,
+    wanted: Mapping[str, bytes],
+    tag: str,
+) -> list[Finding]:
+    """Check a configuration locally, then on the compute with the engine image ``tag``."""
+    findings = fink_config_ops.local_findings(wanted)
+    # No point in asking a machine about files already known to be wrong.
+    if findings:
+        return findings
+    _registry_login(app_ctx, deployment, config, Role.COMPUTE)
+    command = fink_config_ops.validate_command(
+        config, deployment.infra.images.registry, tag, wanted
+    )
+    result = app_ctx.runner.run(command, check=False)
+    return fink_config_ops.validation_findings(tag, result)
+
+
+def _registry_login(app_ctx: AppContext, deployment: Deployment, config: Path, role: Role) -> None:
+    """Log a machine in to the registry, if a token is set (private images)."""
+    token = deployment.secrets.GHCR_READ_TOKEN
+    if token is not None:
+        registry = deployment.infra.images.registry
+        app_ctx.runner.run(
+            deploy_ops.login_command(config, role, registry, token.get_secret_value())
+        )
+
+
+def _check_config(
+    app_ctx: AppContext, state: _ConfigState, wanted: Mapping[str, bytes], tag: str | None = None
+) -> bool:
+    """Check a configuration and its risks; print the findings.
+
+    Parameters
+    ----------
+    app_ctx : AppContext
+        Shared context.
+    state : _ConfigState
+        What the machines have.
+    wanted : Mapping[str, bytes]
+        Configuration to check.
+    tag : str | None
+        Version it must suit; ``None`` for the one deployed on the compute.
 
     Returns
     -------
     bool
         Whether nothing is in error.
     """
-    findings = fink_config_ops.local_findings(wanted)
-    # No point in asking a machine about files already known to be wrong.
-    if not findings:
-        compute = state.deployed[Role.COMPUTE]
-        findings += fink_config_ops.risk_findings(compute.config, wanted)
-        tag, registry = state.tags[Role.COMPUTE], state.deployment.infra.images.registry
-        result = app_ctx.runner.run(
-            fink_config_ops.validate_command(state.ssh_config, registry, tag, wanted), check=False
-        )
-        findings += fink_config_ops.validation_findings(tag, result)
+    risks = fink_config_ops.risk_findings(state.deployed[Role.COMPUTE].config, wanted)
+    findings = risks + _validation_findings(
+        app_ctx, state.deployment, state.ssh_config, wanted, tag or state.tags[Role.COMPUTE]
+    )
     _print_findings(findings)
     return all(f.level != Level.ERROR for f in findings)
 
@@ -831,6 +889,10 @@ def config_edit(
             "--editor", "-e", help="Editor to use, e.g. code (default: $VISUAL, $EDITOR, vi)."
         ),
     ] = None,
+    tag: Annotated[
+        str | None,
+        typer.Option(help="Version the file must suit (default: the deployed one)."),
+    ] = None,
 ) -> None:
     """Open a configuration file in an editor, then check it and show what would change.
 
@@ -847,9 +909,10 @@ def config_edit(
         if not _print_config_diff(state, state.local):
             console.print("[green]✔[/] the machines already have this configuration")
             return
-        if not _check_config(app_ctx, state, state.local):
+        if not _check_config(app_ctx, state, state.local, tag):
             raise ValueError(f"fix it with: ff-ops config edit {file}")
-        console.print("    next: ff-ops config push", style="dim")
+        following = f"ff-ops update --tag {tag}" if tag else "ff-ops config push"
+        console.print(f"    next: {following}", style="dim")
 
 
 @config_app.command("push")
@@ -960,7 +1023,7 @@ def config_rollback(
 def _deploy_context(
     app_ctx: AppContext, deployment: Deployment, config: Path, tag: str
 ) -> deploy_ops.DeployContext:
-    """Build what ``deploy_role`` needs."""
+    """Build what ``deploy_role`` needs; every role it deploys shares one operation date."""
     return deploy_ops.DeployContext(
         deployment=deployment,
         paths=app_ctx.paths,
@@ -970,6 +1033,7 @@ def _deploy_context(
         now=lambda: datetime.now(UTC),
         echo=lambda line: console.print(line, style="dim", markup=False),
         dry_run=app_ctx.dry_run,
+        operation=datetime.now(UTC).isoformat(timespec="seconds"),
     )
 
 
@@ -1002,7 +1066,7 @@ def _deploy_roles(
         _print_findings(findings)
         # A role in error stops here: deploying the compute against a db that does not
         # answer, or the explorer without its database, would only add failures.
-        if any(f.level == Level.ERROR for f in findings):
+        if _any_error(findings):
             console.print(f"[red]✘[/] {role} is unhealthy: deployment stopped")
             return False
     return True
@@ -1029,32 +1093,304 @@ def deploy(
     Examples: ff-ops deploy    ·    ff-ops deploy explorer    ·    ff-ops deploy --tag v1.0.1
     """
     app_ctx: AppContext = ctx.obj
-    failed = False
     # _fail_nicely turns the errors of a deployment step (CommandError, ValueError…) into
     # a red message and exit status 1, instead of a Python traceback.
     with _fail_nicely():
-        # Configuration (infra.yaml + infra.local.yaml + secrets.env), validated.
+        healthy = _run_deploy(app_ctx, roles, tag, yes=yes)
+    if not healthy:
+        raise typer.Exit(code=1)
+
+
+def _run_deploy(
+    app_ctx: AppContext, roles: list[Role] | None, tag: str | None, *, yes: bool
+) -> bool:
+    """Check, confirm and deploy roles; return whether they are all healthy."""
+    # Configuration (infra.yaml + infra.local.yaml + secrets.env), validated.
+    deployment = load_deployment(app_ctx.paths)
+    # The requested roles (all enabled ones by default), always as db → compute →
+    # explorer, whatever the order typed on the command line.
+    ordered = _ready_roles(app_ctx, deployment, roles)
+    chosen = tag or deployment.infra.images.tag
+    config = _ssh_config(app_ctx, refresh=False)
+    console.print(f"deploy {', '.join(ordered)} with images tagged [bold]{chosen}[/]")
+    # A missing image would be discovered once the files are in place.
+    findings = _image_findings(app_ctx, deployment, config, dict.fromkeys(ordered, chosen))
+    # A configuration written for another version would leave the stream restarting in a
+    # loop. The explorer uses the same engine file as the compute.
+    if Role.COMPUTE in ordered and not _any_error(findings):
+        local = fink_config_ops.local_config(app_ctx.paths)
+        findings += _validation_findings(app_ctx, deployment, config, local, chosen)
+    _print_findings(findings)
+    if _any_error(findings):
+        raise ValueError("deployment refused: no machine was touched")
+    # No question in dry-run mode: nothing will really happen.
+    if not yes and not app_ctx.dry_run and not app_ctx.confirm("Proceed?"):
+        raise infra_ops.InfraError("cancelled")
+    # Everything deploy_role needs; app_ctx.runner decides whether the commands are
+    # really run (SubprocessRunner), only printed (--dry-run) or faked (tests).
+    context = _deploy_context(app_ctx, deployment, config, chosen)
+    return _deploy_roles(context, {role: {} for role in ordered})
+
+
+def _ready_roles(
+    app_ctx: AppContext, deployment: Deployment, roles: list[Role] | None
+) -> list[Role]:
+    """Order the roles to deploy, checking that every file they need exists.
+
+    Checked BEFORE the first machine is touched: a missing stream.yaml must not be
+    discovered after the db is redeployed.
+    """
+    ordered = deploy_ops.ordered_roles(deployment.infra, roles)
+    missing = deploy_ops.missing_files(ordered, app_ctx.paths)
+    if missing:
+        raise ValueError(deploy_ops.missing_files_message(missing))
+    return ordered
+
+
+# --------------------------------------------------------------------- update, rollback
+
+
+def _print_plan_diff(plan: release_ops.RolePlan) -> None:
+    """Print one role's plan, with the diff of the files that change."""
+    console.print(plan.describe(), markup=False)
+    wanted = {name: plan.files.get(name, b"") for name in plan.changed_files}
+    before = {name: plan.before.files.get(name, b"") for name in plan.changed_files}
+    _print_diff(fink_config_ops.unified_diff(before, wanted, str(plan.role)))
+
+
+def _schema_findings(app_ctx: AppContext, config: Path, tag: str) -> list[Finding]:
+    """Compare the database schema with the engine image ``tag``."""
+    result = app_ctx.runner.run(release_ops.schema_command(config, tag), check=False)
+    return release_ops.schema_findings(tag, result)
+
+
+def _any_error(findings: Iterable[Finding]) -> bool:
+    """Whether a finding is an error."""
+    return any(finding.level == Level.ERROR for finding in findings)
+
+
+def _image_findings(
+    app_ctx: AppContext, deployment: Deployment, config: Path, tags: Mapping[Role, str]
+) -> list[Finding]:
+    """Pull the fink-fat image of each machine in advance; the db has none."""
+    findings = []
+    registry = deployment.infra.images.registry
+    for role, tag in tags.items():
+        if role in release_ops.ROLE_IMAGES:
+            _registry_login(app_ctx, deployment, config, role)
+            command = release_ops.prefetch_command(config, registry, role, tag)
+            result = app_ctx.runner.run(command, check=False)
+            findings.append(release_ops.prefetch_finding(role, tag, result))
+    return findings
+
+
+def _update_findings(
+    app_ctx: AppContext, deployment: Deployment, config: Path, plans: list[release_ops.RolePlan]
+) -> list[Finding]:
+    """Run the checks of an update; they touch no service."""
+    tags = {plan.role: plan.tag for plan in plans if plan.checks_image}
+    findings = _image_findings(app_ctx, deployment, config, tags)
+    # The next checks run the target image: without it, they would only repeat the error.
+    compute = next((plan for plan in plans if plan.role == Role.COMPUTE), None)
+    if compute is None or _any_error(findings):
+        return findings
+    wanted = fink_config_ops.role_config(Role.COMPUTE, compute.files)
+    findings += fink_config_ops.risk_findings(compute.before.config, wanted)
+    findings += _validation_findings(app_ctx, deployment, config, wanted, compute.tag)
+    if compute.checks_image:
+        findings += _schema_findings(app_ctx, config, compute.tag)
+    return findings
+
+
+def _fetch_deployed(
+    app_ctx: AppContext, config: Path, roles: list[Role]
+) -> dict[Role, fink_config_ops.Deployed]:
+    """Read what each machine runs; every one must have been deployed."""
+    found = {r: fink_config_ops.fetch_files(app_ctx.runner, config, r) for r in roles}
+    missing = [str(role) for role, deployed in found.items() if deployed.record is None]
+    if missing:
+        raise ValueError(f"never deployed: {', '.join(missing)} (run ff-ops deploy first)")
+    return found
+
+
+def _confirmed(app_ctx: AppContext, *, yes: bool) -> None:
+    """Ask the operator to go on, or stop."""
+    if not yes and not app_ctx.confirm("Proceed?"):
+        raise infra_ops.InfraError("cancelled")
+
+
+@app.command("update")
+def update(
+    ctx: typer.Context,
+    roles: Annotated[
+        list[Role] | None, typer.Argument(help="Machines to update (default: every enabled one).")
+    ] = None,
+    tag: Annotated[
+        str | None, typer.Option(help="Image tag to run (default: images.tag of infra.yaml).")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation.")] = False,
+) -> None:
+    """Update the machines to a tag and to the files of deploy/, undoing what fails.
+
+    Plan and diff, checks (images published, configuration valid for the target version,
+    database schema), confirmation, then db, compute, explorer. Only what changed is
+    deployed. A machine that fails its health checks goes back to its previous image and
+    files, and the update stops.
+
+    Examples: ff-ops update --tag v1.1.0    ·    ff-ops update
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        _refuse_dry_run(app_ctx)
         deployment = load_deployment(app_ctx.paths)
-        # The requested roles (all enabled ones by default), always as db → compute →
-        # explorer, whatever the order typed on the command line.
-        ordered = deploy_ops.ordered_roles(deployment.infra, roles)
-        # Every file of every requested role must exist BEFORE the first machine is
-        # touched: a missing stream.yaml must not be discovered after the db is redeployed.
-        missing = deploy_ops.missing_files(ordered, app_ctx.paths)
-        if missing:
-            raise ValueError(deploy_ops.missing_files_message(missing))
+        ordered = _ready_roles(app_ctx, deployment, roles)
         chosen = tag or deployment.infra.images.tag
         config = _ssh_config(app_ctx, refresh=False)
-        console.print(f"deploy {', '.join(ordered)} with images tagged [bold]{chosen}[/]")
-        # No question in dry-run mode: nothing will really happen.
-        if not yes and not app_ctx.dry_run and not app_ctx.confirm("Proceed?"):
-            raise infra_ops.InfraError("cancelled")
-        # Everything deploy_role needs; app_ctx.runner decides whether the commands are
-        # really run (SubprocessRunner), only printed (--dry-run) or faked (tests).
+        deployed = _fetch_deployed(app_ctx, config, ordered)
+        plans = []
+        for role in ordered:
+            files = deploy_ops.bundle_files(role, deployment, app_ctx.paths)
+            plan = release_ops.plan_role(role, deployed[role], chosen, files)
+            _print_plan_diff(plan)
+            plans += [plan] if plan.needed else []
+        if not plans:
+            console.print(f"[green]✔[/] everything already runs {chosen}")
+            return
+        findings = _update_findings(app_ctx, deployment, config, plans)
+        _print_findings(findings)
+        if _any_error(findings):
+            raise ValueError("update refused: no machine was touched")
+        _confirmed(app_ctx, yes=yes)
         context = _deploy_context(app_ctx, deployment, config, chosen)
-        failed = not _deploy_roles(context, {role: {} for role in ordered})
-    if failed:
+        for plan in plans:
+            _apply_plan(context, plan)
+        if chosen != deployment.infra.images.tag:
+            console.print(f"    next: set images.tag to {chosen} in infra.yaml", style="dim")
+
+
+def _apply_plan(context: deploy_ops.DeployContext, plan: release_ops.RolePlan) -> None:
+    """Apply one role's plan, reporting a failure and its undoing; stop on failure."""
+    console.print(f"[bold]{plan.role}[/]")
+    history = fink_config_ops.fetch_history(context.runner, context.ssh_config, plan.role)
+    previous = release_ops.previous_deployment(plan.before, history)
+    outcome = release_ops.apply_role(context, plan, previous)
+    _print_findings(outcome.findings)
+    if outcome.ok:
+        return
+    console.print(outcome.logs, style="dim", markup=False, highlight=False)
+    if outcome.restored_findings is None:
+        raise ValueError(f"{plan.role} is unhealthy and has nothing to go back to: update stopped")
+    console.print(f"back to {outcome.restored} and its files:")
+    _print_findings(outcome.restored_findings)
+    if _any_error(outcome.restored_findings):
+        raise ValueError(f"{plan.role} is still unhealthy after going back: update stopped")
+    raise ValueError(f"{plan.role} failed and went back to {outcome.restored}: update stopped")
+
+
+def _refuse_dry_run(app_ctx: AppContext) -> None:
+    """Stop a command whose plan depends on what the machines answer."""
+    if app_ctx.dry_run:
+        raise ValueError(
+            "--dry-run reads nothing from the machines, so there is no plan to show: run the "
+            "command without it, and answer no"
+        )
+
+
+@app.command("rollback")
+def rollback(
+    ctx: typer.Context,
+    roles: Annotated[
+        list[Role] | None,
+        typer.Argument(help="Machines to take back (default: those of the last change)."),
+    ] = None,
+    to: Annotated[
+        str | None, typer.Option(help="History entry to restore (with a single machine).")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation.")] = False,
+) -> None:
+    """Go back to the deployment before the last change: images and files together.
+
+    By default, only the machines that the last ff-ops command changed. Refused when the
+    earlier image does not know the database's migrations. deploy/ and infra.yaml are left
+    as they are: ff-ops status then shows the difference.
+
+    Examples: ff-ops rollback    ·    ff-ops rollback compute --to 20260102T030405Z
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        _refuse_dry_run(app_ctx)
+        if to is not None and len(roles or []) != 1:
+            raise ValueError("--to names an entry of one machine: give that machine")
+        deployment = load_deployment(app_ctx.paths)
+        ordered = deploy_ops.ordered_roles(deployment.infra, roles)
+        config = _ssh_config(app_ctx, refresh=False)
+        targets = []
+        for role, current in _fetch_deployed(app_ctx, config, ordered).items():
+            history = fink_config_ops.fetch_history(app_ctx.runner, config, role)
+            target = release_ops.rollback_target(role, current, history, to)
+            targets += [target] if target is not None else []
+        chosen = targets if roles else release_ops.last_change(targets)
+        if not chosen:
+            raise ValueError("no earlier, different deployment to go back to")
+        for target in chosen:
+            console.print(f"back to the deployment [bold]{target.name}[/]")
+            _print_plan_diff(target.plan)
+        findings = []
+        for plan in (target.plan for target in chosen):
+            if plan.role == Role.COMPUTE and plan.checks_image:
+                findings += _schema_findings(app_ctx, config, plan.tag)
+        _print_findings(findings)
+        if _any_error(findings):
+            raise ValueError("rollback refused: no machine was touched")
+        _confirmed(app_ctx, yes=yes)
+        context = _deploy_context(app_ctx, deployment, config, deployment.infra.images.tag)
+        healthy = _deploy_roles(
+            context,
+            {target.plan.role: target.plan.files for target in chosen},
+            {target.plan.role: target.plan.tag for target in chosen},
+        )
+        console.print(
+            "[yellow]⚠[/] deploy/ and images.tag are unchanged: align them, or the next "
+            "ff-ops update brings back what was undone"
+        )
+    if not healthy:
         raise typer.Exit(code=1)
+
+
+@app.command("up")
+def up(
+    ctx: typer.Context,
+    tag: Annotated[
+        str | None, typer.Option(help="Image tag to run (default: images.tag of infra.yaml).")
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation.")] = False,
+) -> None:
+    """Build the whole instance: the three stacks, the first-boot checks, then the services.
+
+    Every step is the command of the same name (infra apply, init, deploy), with its own
+    preview and confirmation, and does nothing when it is already done: after a failure, run
+    ff-ops up again.
+
+    Example: ff-ops up --tag v1.0.0
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        # Before anything is created: what the last step needs.
+        _ready_roles(app_ctx, load_deployment(app_ctx.paths), None)
+        session = _session(app_ctx)
+        for number, stack in enumerate(Stack, start=1):
+            console.print(f"[bold]{number}/5 {stack}[/]")
+            _apply_stack(app_ctx, session, stack, allow_replace=[], yes=yes)
+        console.print("[bold]4/5 first boot[/]")
+        if not _run_init(app_ctx, None):
+            raise ValueError("a machine is not ready: fix it, then run ff-ops up again")
+        console.print("[bold]5/5 services[/]")
+        healthy = _run_deploy(app_ctx, None, tag, yes=yes)
+    if not healthy:
+        raise typer.Exit(code=1)
+
+
+# --------------------------------------------------------------------------- logs, tunnel
 
 
 @app.command("logs")
@@ -1214,7 +1550,8 @@ def show_status(
             now = datetime.now(UTC)
             if report.sync:
                 age = status_ops.format_age(now, report.sync.synced_at)
-                console.print(f"tracking: last synced night {report.sync.night} ({age} ago)")
+                idle = " — caught up, no alert since" if report.idle else ""
+                console.print(f"tracking: last synced night {report.sync.night} ({age} ago){idle}")
             if report.certificate_expiry:
                 days = (report.certificate_expiry - now).days
                 console.print(f"certificate: expires in {days} days")
@@ -1278,7 +1615,7 @@ def doctor(ctx: typer.Context) -> None:
     app_ctx: AppContext = ctx.obj
     findings = _doctor_findings(app_ctx)
     _print_findings(findings)
-    if any(f.level == Level.ERROR for f in findings):
+    if _any_error(findings):
         raise typer.Exit(code=1)
 
 
@@ -1354,6 +1691,45 @@ def vm_stop(ctx: typer.Context, role: RoleArgument, yes: YesOption = False) -> N
     Example: ff-ops vm stop compute
     """
     _power(ctx, role, vm_ops.Power.STOP, yes)
+
+
+@vm_app.command("upgrade")
+def vm_upgrade(ctx: typer.Context, role: RoleArgument, yes: YesOption = False) -> None:
+    """Install every package update on a machine, rebooting it if needed.
+
+    Its services are stopped cleanly first, started again afterwards, then checked. The
+    stream resumes where it stopped; the explorer is also the bastion, so no other machine
+    can be reached while it reboots.
+
+    Example: ff-ops vm upgrade compute
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        deployment = load_deployment(app_ctx.paths)
+        config = _ssh_config(app_ctx, refresh=False)
+        _refuse_dry_run(app_ctx)
+        # The services are started again from the files in place: those of a deployment that
+        # failed may name an image that does not exist.
+        if not _fetch_deployed(app_ctx, config, [role])[role].complete:
+            raise ValueError(
+                f"the last deployment of {role} failed: run ff-ops update {role} first, or its "
+                "services may not start again"
+            )
+        console.print(f"stops the services of {role}, upgrades it, reboots it if needed")
+        _confirmed(app_ctx, yes=yes)
+        upgrade_ops.upgrade_role(
+            app_ctx.runner,
+            config,
+            role,
+            deployment.infra,
+            echo=lambda line: console.print(line, style="dim", markup=False),
+            sleep=app_ctx.sleep,
+        )
+        context = _deploy_context(app_ctx, deployment, config, deployment.infra.images.tag)
+        findings = deploy_ops.role_findings(context, role)
+        _print_findings(findings)
+    if _any_error(findings):
+        raise typer.Exit(code=1)
 
 
 @vm_app.command("start")

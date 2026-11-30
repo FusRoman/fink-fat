@@ -96,7 +96,7 @@ holds no secret. `ff-ops status` compares it with the current state of `deploy/`
 | config | the deployed fingerprint equals what `ff-ops deploy` would send now | `⚠ drift` |
 
 A drift means that `deploy/` (or `explorer_domain`, or the local `stream.yaml`) changed since
-the last deployment of that role: `ff-ops deploy <role>` aligns the machine. Since
+the last deployment of that role: `ff-ops update <role>` aligns the machine. Since
 `stream.yaml` is local, two workstations with different copies see each other's deployments
 as a drift.
 
@@ -138,6 +138,8 @@ in the compose files themselves, not by `images.tag`.
 ```
 ff-ops deploy [roles…] [--tag <tag>]
   check that every file of every requested role exists     (before touching any machine)
+  check that the images exist (pulled in advance)
+  validate the configuration with the target engine image (on the compute, if requested)
   "Proceed?"
   for each role, in the order db → compute → explorer:
     1. read the versioned and local files
@@ -152,6 +154,10 @@ ff-ops deploy [roles…] [--tag <tag>]
     9. ssh: write deployed.json (only if no check failed)
   a role in error stops the loop: the next roles are not touched
 ```
+
+The bundle carries `attempt.json`, which names what it was meant to run; compared with
+`deployed.json`, it tells a deployment that failed midway from one that succeeded.
+`deploy` prints which services were restarted and which were left as they were.
 
 `docker compose up -d` recreates only the containers whose image, definition or mounted configuration changed:
 redeploying with nothing changed restarts nothing.
@@ -188,18 +194,50 @@ Once the three stacks are applied and `ff-ops init` is green:
    published as `vX.Y.Z`. Check them with `pdm run ff-ops images list`.
 2. Read the release's changes for **database migrations**
    (`crates/fink-fat-sql/sql/migrations/`): see [Migrations](#migrations) below.
-3. Set `images.tag: vX.Y.Z` in `infra.yaml`.
-4. `pdm run ff-ops deploy` (the db is not affected by the tag: it is left as is).
-5. `pdm run ff-ops status`: `vX.Y.Z` on the compute and the explorer, no warning.
-6. Commit `infra.yaml`.
+3. If configuration keys changed, edit `config/` against the new version
+   (`pdm run ff-ops config edit engine --tag vX.Y.Z`).
+4. `pdm run ff-ops update --tag vX.Y.Z`.
+5. Set `images.tag: vX.Y.Z` in `infra.yaml`; `pdm run ff-ops status` then shows no warning.
+6. Commit `infra.yaml` and `config/`.
+
+```
+ff-ops update [roles…] [--tag <tag>]
+  read what each machine has; show what changes (image, diff of every file)
+  checks, which touch no service:
+    the images exist (pulled in advance)
+    the configuration suits the target version (fink-fat config check)
+    the database schema suits it (fink-fat db status), with no migration pending
+  "Proceed?"
+  for each machine that changes, db → compute → explorer:
+    deploy, health checks
+    on failure: show the logs, go back to the previous image and files, stop
+```
+
+`update` differs from `deploy` in three ways: it only touches the machines that change, it
+checks the database schema, and it undoes a failed deployment. Machines updated before the
+failing one keep the new version: `status` shows it, and `ff-ops rollback` takes them back.
+`deploy` remains for a first deployment, or to send everything again.
 
 Restarting the stream loses nothing: on `SIGTERM` it flushes its SQL outbox, keeps the open
 night in its journal, and resumes from its committed Kafka offsets.
 
 ### Roll back to the previous version
 
-Without a migration in between: `pdm run ff-ops deploy --tag <previous tag>`, then set the
-same tag back in `infra.yaml`.
+```bash
+pdm run ff-ops rollback                          # the machines the last command changed
+pdm run ff-ops rollback compute --to <entry>     # one machine, one entry of its history
+```
+
+The image and the files (compose file, configuration, Caddyfile) come back together: a
+configuration is only valid for the version it was written for. Secrets are not restored, the
+current ones are used. `deploy/` and `images.tag` are left as they are: align them afterwards,
+otherwise the next `update` brings back what was undone.
+
+A rollback is refused when the earlier image does not know a migration of the database. It
+cannot check an image older than `fink-fat db status` and then only warns.
+
+After a rollback, the last change is the rollback itself: running it again returns to the
+version that was left.
 
 ### Migrations
 
@@ -213,8 +251,9 @@ a snapshot of the database volume:
 pdm run ff-ops volume snapshot db
 ```
 
-The full sequence (stop, snapshot, migrate, restore on failure) is planned as
-`ff-ops update`; see [Database migrations](README.md#database-migrations).
+`ff-ops update` refuses a target that migrates the database: take the snapshot, then use
+`ff-ops deploy --tag`. The full sequence (stop, snapshot, migrate, restore on failure) will be
+part of `ff-ops update`; see [Database migrations](README.md#database-migrations).
 
 ### Change the fink-fat configuration
 
@@ -273,6 +312,22 @@ Edit the tag in `compose/<role>.yml`, then `pdm run ff-ops deploy <role>`.
   major version would start an **empty** database next to the old one. A major upgrade needs
   `pg_upgrade` or a dump and restore, prepared as a separate operation.
 
+### Upgrade the system packages
+
+Security updates are installed every night by `dnf-automatic`. For everything else, one
+machine at a time, outside a night of observations for the compute and the db:
+
+```bash
+pdm run ff-ops vm upgrade compute
+```
+
+The services are stopped cleanly (the stream flushes its outbox, Postgres checkpoints), the
+packages upgraded, the machine rebooted if needed, then the services are started and checked.
+While the explorer reboots, no other machine can be reached: it is the bastion.
+
+Refused when the last deployment of the machine failed midway: its services would be started
+from files that never worked. `ff-ops update <role>` completes it first.
+
 ### Change the domain
 
 Set `explorer_domain` in `infra.local.yaml` (after the DNS record of the new name points to the
@@ -283,9 +338,13 @@ own.
 
 - **A file is missing**: `deploy` stops before touching any machine and names the file, with
   how to create it.
+- **An image does not exist, or the configuration does not suit it**: `deploy` and `update`
+  stop before touching any machine.
 - **A step fails** (SSH, `docker compose pull`…): `deploy` stops with the command's error. The
-  role keeps running what it ran before unless `up -d` already replaced its containers.
-- **A health check fails**: the new containers are running (or restarting), `deployed.json` is
+  role keeps running what it ran before unless `up -d` already replaced its containers, but
+  the new files are in place: `ff-ops status` reports it until `ff-ops update <role>`
+  completes the deployment.
+- **A health check fails** (`deploy`; `update` goes back on its own): the new containers are running (or restarting), `deployed.json` is
   not updated, and the next roles are not deployed. `ff-ops status` shows the role in error.
   Read `pdm run ff-ops logs <role>`, then either fix and redeploy, or go back to the previous
   tag (`--tag`), which is safe as long as no migration was applied.
@@ -295,5 +354,6 @@ own.
 | db: `postgres accepts connections` fails | wrong settings, full disk | `ff-ops logs db` |
 | compute: `stream running, no restart` fails | invalid `stream.yaml` or engine configuration, database unreachable | `ff-ops logs compute stream` |
 | explorer: HTTPS check fails | DNS record not pointing to the floating IP yet, port 80 closed | `ff-ops logs explorer caddy` |
-| `status`: `⚠ drift` | `deploy/` changed since the last deployment | `ff-ops deploy <role>` |
-| `status`: `runs X, infra.yaml says Y` | deployed with `--tag`, or `infra.yaml` not deployed yet | align `infra.yaml`, then `ff-ops deploy` |
+| `status`: `⚠ drift` | `deploy/` changed since the last deployment | `ff-ops update <role>` |
+| `status`: `runs X, infra.yaml says Y` | deployed with `--tag`, or `infra.yaml` not deployed yet | align `infra.yaml`, then `ff-ops update` |
+| `status`: `the last deployment (X) failed` | a deployment stopped midway | fix the cause, then `ff-ops update <role>` |

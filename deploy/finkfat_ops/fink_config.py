@@ -300,7 +300,8 @@ def fetch_command(config: Path, role: Role, directory: str = deploy.REMOTE_DIR) 
     """
     script = (
         f"cd {shlex.quote(directory)} 2>/dev/null || exit 0; "
-        f"tar -czf - $(ls -d {deploy.ARCHIVED_FILES} 2>/dev/null) 2>/dev/null | base64"
+        f"tar -czf - $(ls -d {deploy.ARCHIVED_FILES} {deploy.ATTEMPT_FILE} 2>/dev/null) "
+        "2>/dev/null | base64"
     )
     return ssh_command(config, role, (script,), timeout_s=120.0)
 
@@ -348,18 +349,31 @@ class Deployed:
         Its ``deployed.json``.
     name : str
         Name of the history entry; empty for the current deployment.
+    attempt : deploy.DeployRecord | None
+        Its ``attempt.json``: what the files in place were meant to run (``None`` for a
+        history entry, and when sent by an older ff-ops).
     """
 
     files: dict[str, bytes]
     record: deploy.DeployRecord | None = None
     name: str = ""
+    attempt: deploy.DeployRecord | None = None
 
     @classmethod
     def of(cls, files: Mapping[str, bytes], name: str = "") -> Deployed:
-        """Separate the record from the other files (pure)."""
+        """Separate the record and the attempt from the other files (pure)."""
         content = dict(files)
-        record = content.pop(deploy.RECORD_FILE, b"").decode(errors="replace")
-        return cls(content, deploy.parse_deploy_record(record), name)
+        record, attempt = (
+            deploy.parse_deploy_record(content.pop(file, b"").decode(errors="replace"))
+            for file in (deploy.RECORD_FILE, deploy.ATTEMPT_FILE)
+        )
+        return cls(content, record, name, attempt)
+
+    @property
+    def tag(self) -> str | None:
+        """Image tag of the files in place (even if their deployment failed)."""
+        known = self.attempt or self.record
+        return known.tag if known else None
 
     @property
     def complete(self) -> bool:
@@ -368,9 +382,9 @@ class Deployed:
         False after a deployment that failed once its files were sent: the containers may
         not have read them.
         """
-        return self.record is not None and self.record.config == deploy.config_fingerprint(
-            self.files
-        )
+        if self.record is None or self.record.config != deploy.config_fingerprint(self.files):
+            return False
+        return self.attempt is None or self.attempt.same_content(self.record)
 
     @property
     def config(self) -> dict[str, bytes]:

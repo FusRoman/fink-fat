@@ -5,25 +5,19 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from typer.testing import CliRunner
+from machines import Machines, uploads
 
 from finkfat_ops.checks import Level
-from finkfat_ops.cli import AppContext, app
-from finkfat_ops.config import DeployPaths, load_deployment
+from finkfat_ops.config import DeployPaths
 from finkfat_ops.deploy import (
     HISTORY_LENGTH,
     archive_script,
-    build_bundle,
     content_env,
-    deploy_record,
     health_checks,
     pack_files,
-    read_files,
-    static_files,
 )
 from finkfat_ops.fink_config import (
     ENGINE_FILE,
@@ -52,7 +46,6 @@ from finkfat_ops.naming import Role
 from finkfat_ops.runner import CommandResult, FakeRunner
 
 CONFIG = Path("/d/.state/ssh_config")
-NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 # ------------------------------------------------------------------------- local files
@@ -305,74 +298,6 @@ def test_content_env_follows_the_mounted_files_only() -> None:
 # ------------------------------------------------------------------------ the commands
 
 
-class Machines:
-    """A compute and an explorer, deployed from the files of ``deploy_dir``."""
-
-    def __init__(self, deploy_dir: Path, tag: str = "v0.9.0") -> None:
-        self.dir = deploy_dir
-        (deploy_dir / ".state").mkdir()
-        self.config = deploy_dir / ".state" / "ssh_config"
-        self.config.write_text("Host x\n", encoding="utf-8")
-        paths = DeployPaths(deploy_dir)
-        self.files = {}
-        for role in (Role.COMPUTE, Role.EXPLORER):
-            bundle = build_bundle(
-                role, load_deployment(paths), tag, read_files(static_files(role, paths))
-            )
-            self.files[role] = {
-                **bundle.files,
-                "deployed.json": deploy_record(bundle, NOW).encode(),
-            }
-
-    def _ssh(self, role: Role, *script: str) -> list[str]:
-        return [
-            *["ssh", "-F", str(self.config), "-o", "BatchMode=yes", "-o", "LogLevel=ERROR"],
-            f"ffat-{role}",
-            *script,
-        ]
-
-    def runner(
-        self, *, validation: CommandResult | None = None, history: dict[str, bytes] | None = None
-    ) -> FakeRunner:
-        runner = FakeRunner()
-        files = local_config(DeployPaths(self.dir))
-        for role, found in self.files.items():
-            fetch = fetch_command(self.config, role).argv
-            runner.on(fetch, CommandResult(stdout=pack_files(found)))
-        if history is not None:
-            archive = pack_files(history)
-            files = {n.partition("/")[2]: c for n, c in history.items()}
-            runner.on(
-                history_command(self.config, Role.COMPUTE).argv, CommandResult(stdout=archive)
-            )
-        check = validate_command(
-            self.config,
-            load_deployment(DeployPaths(self.dir)).infra.images.registry,
-            "v0.9.0",
-            {n: files[n] for n in (ENGINE_FILE, STREAM_FILE)},
-        )
-        runner.on(check.argv, validation or CommandResult())
-        return (
-            runner.on(["ssh"], CommandResult())
-            .on(["curl"], CommandResult())
-            .on(["true"], CommandResult())
-        )
-
-    def run(self, runner: FakeRunner, *args: str, accept: bool = True):
-        context = AppContext(paths=DeployPaths(self.dir), runner=runner, confirm=lambda _: accept)
-        return CliRunner().invoke(app, ["config", *args], obj=context)
-
-    def change(self, old: str, new: str, name: str = ENGINE_FILE) -> None:
-        path = self.dir / name
-        text = path.read_text(encoding="utf-8")
-        assert old in text
-        path.write_text(text.replace(old, new), encoding="utf-8")
-
-
-def _uploads(runner: FakeRunner) -> dict[str, dict[str, bytes]]:
-    return {c.argv[7]: unpack(c.stdin or "") for c in runner.calls if "tar -xzpf" in c.argv[-1]}
-
-
 def test_diff_without_change(deploy_dir: Path) -> None:
     machines = Machines(deploy_dir)
     result = machines.run(machines.runner(), "diff")
@@ -396,9 +321,9 @@ def test_push_of_the_engine_file_reaches_both_machines_with_their_tag(deploy_dir
     assert result.exit_code == 0, result.output
     assert "+  branch_cap: 5" in result.output
     assert "risky change of advance_params.branch_cap" in result.output
-    uploads = _uploads(runner)
-    assert list(uploads) == ["ffat-compute", "ffat-explorer"]
-    for files in uploads.values():
+    sent = uploads(runner)
+    assert list(sent) == ["ffat-compute", "ffat-explorer"]
+    for files in sent.values():
         assert b"branch_cap: 5" in files[ENGINE_FILE]
         assert b"FFAT_TAG='v0.9.0'" in files[".env"]  # not images.tag
 
@@ -408,7 +333,7 @@ def test_push_of_the_stream_file_only_touches_the_compute(deploy_dir: Path) -> N
     machines.change('"3 min"', '"4 min"', STREAM_FILE)
     runner = machines.runner()
     assert machines.run(runner, "push").exit_code == 0
-    assert list(_uploads(runner)) == ["ffat-compute"]
+    assert list(uploads(runner)) == ["ffat-compute"]
 
 
 def test_push_refused_by_fink_fat_or_the_operator_sends_nothing(deploy_dir: Path) -> None:
@@ -417,10 +342,10 @@ def test_push_refused_by_fink_fat_or_the_operator_sends_nothing(deploy_dir: Path
     runner = machines.runner(validation=CommandResult(returncode=1, stderr="must be positive"))
     result = machines.run(runner, "push")
     assert result.exit_code == 1 and "must be positive" in result.output
-    assert _uploads(runner) == {}
+    assert uploads(runner) == {}
     runner = machines.runner()
     assert machines.run(runner, "push", accept=False).exit_code == 1
-    assert _uploads(runner) == {}
+    assert uploads(runner) == {}
 
 
 def test_push_with_an_image_that_cannot_validate_only_warns(deploy_dir: Path) -> None:
@@ -448,7 +373,7 @@ def test_push_completes_a_deployment_that_failed_midway(deploy_dir: Path) -> Non
     machines.files[Role.COMPUTE][ENGINE_FILE] = (deploy_dir / ENGINE_FILE).read_bytes()
     runner = machines.runner()
     assert machines.run(runner, "push").exit_code == 0
-    assert list(_uploads(runner)) == ["ffat-compute", "ffat-explorer"]
+    assert list(uploads(runner)) == ["ffat-compute", "ffat-explorer"]
 
 
 def test_unhealthy_push_stops_and_points_to_the_rollback(deploy_dir: Path) -> None:
@@ -457,12 +382,12 @@ def test_unhealthy_push_stops_and_points_to_the_rollback(deploy_dir: Path) -> No
     (stable,) = health_checks(Role.COMPUTE)
     runner = machines.runner()
     failing = FakeRunner().on(
-        machines._ssh(Role.COMPUTE, *stable.command), CommandResult(returncode=1)
+        machines.ssh(Role.COMPUTE, *stable.command), CommandResult(returncode=1)
     )
     runner.responses[:0] = failing.responses
     result = machines.run(runner, "push")
     assert result.exit_code == 1 and "ff-ops config rollback" in result.output
-    assert list(_uploads(runner)) == ["ffat-compute"]
+    assert list(uploads(runner)) == ["ffat-compute"]
 
 
 def test_push_on_a_machine_never_deployed_is_refused(deploy_dir: Path) -> None:
@@ -482,9 +407,9 @@ def test_rollback_restores_the_machines_and_leaves_deploy_alone(deploy_dir: Path
     result = machines.run(runner, "rollback")
     assert result.exit_code == 0, result.output
     assert "20260102T030405Z" in result.output
-    uploads = _uploads(runner)
-    assert list(uploads) == ["ffat-compute", "ffat-explorer"]
-    assert all(b"branch_cap: 7" in files[ENGINE_FILE] for files in uploads.values())
+    sent = uploads(runner)
+    assert list(sent) == ["ffat-compute", "ffat-explorer"]
+    assert all(b"branch_cap: 7" in files[ENGINE_FILE] for files in sent.values())
     assert (deploy_dir / ENGINE_FILE).read_bytes() == before
     assert "differs from what now runs" in result.output
 
@@ -541,7 +466,7 @@ def test_edit_opens_the_editor_and_never_sends(
     assert result.exit_code == 0, result.output
     assert runner.calls[0].argv == ("true", str(deploy_dir / ENGINE_FILE))
     assert "next: ff-ops config push" in result.output
-    assert _uploads(runner) == {}
+    assert uploads(runner) == {}
 
 
 def test_edit_with_another_editor(deploy_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

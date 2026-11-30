@@ -33,6 +33,7 @@ from finkfat_ops.deploy import (
     read_files,
     render_caddyfile,
     render_env,
+    restarted_services,
     role_env,
     static_files,
 )
@@ -158,7 +159,9 @@ def test_env_values_are_literal() -> None:
 def test_archive_holds_the_files_and_a_private_env(deploy_dir: Path) -> None:
     bundle = _bundle(deploy_dir, Role.EXPLORER)
     files = _unpack(pack(bundle))
-    assert set(files) == {"Caddyfile", "compose.yml", "config/engine_config.yaml", ".env"}
+    sent = {"Caddyfile", "compose.yml", "config/engine_config.yaml", ".env", "attempt.json"}
+    assert set(files) == sent
+    assert b"v1.0.0" in files["attempt.json"][0]
     assert files[".env"][1] == 0o600
     assert files["compose.yml"][1] == 0o644
     assert SECRETS[1].encode() in files[".env"][0]
@@ -305,6 +308,24 @@ def test_private_images_log_in_with_the_token_on_stdin(deploy_dir: Path) -> None
     assert len(login) == 1
     assert login[0].argv[-1] == "docker login ghcr.io -u fusroman --password-stdin"
     assert login[0].stdin == "ghp_readonly_token"
+
+
+def test_restarted_services_are_read_from_the_compose_progress() -> None:
+    output = (
+        " Container finkfat-caddy-1 Running \n"
+        " Container finkfat-app-1 Recreate \n"
+        " Container finkfat-app-1 Recreated \n"
+        " Container finkfat-app-1 Starting \n"
+        " Container finkfat-app-1 Started \n"
+    )
+    assert restarted_services(output) == (["app"], ["caddy"])
+    assert restarted_services(" Network finkfat_default Created\n") == ([], [])
+
+
+def test_an_older_record_has_no_operation() -> None:
+    record = parse_deploy_record('{"tag": "v1", "config": "c", "deployed_at": "d"}')
+    assert record is not None and record.operation == ""
+    assert parse_deploy_record("[]") is None
 
 
 def test_logs_command() -> None:

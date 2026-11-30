@@ -41,7 +41,9 @@ def local_data() -> dict[str, Any]:
 @pytest.fixture
 def deploy_dir(tmp_path: Path, infra_data: dict[str, Any], local_data: dict[str, Any]) -> Path:
     """A temporary deploy/ directory: valid configuration files, the real compose/ and config/."""
-    (tmp_path / "infra.yaml").write_text(yaml.safe_dump(infra_data), encoding="utf-8")
+    # A fixed tag: the version in production changes with every release.
+    infra = {**infra_data, "images": {**infra_data["images"], "tag": "v1.0.0"}}
+    (tmp_path / "infra.yaml").write_text(yaml.safe_dump(infra), encoding="utf-8")
     (tmp_path / "infra.local.yaml").write_text(yaml.safe_dump(local_data), encoding="utf-8")
     secrets = tmp_path / "secrets.env"
     secrets.write_text(VALID_SECRETS_TEXT, encoding="utf-8")

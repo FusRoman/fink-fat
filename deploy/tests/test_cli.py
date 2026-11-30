@@ -420,6 +420,12 @@ def _state(deploy_dir: Path) -> Path:
     return config
 
 
+def _ssh(deploy_dir: Path, role: str) -> list[str]:
+    """Start of every ssh command to a machine."""
+    config = str(deploy_dir / ".state" / "ssh_config")
+    return ["ssh", "-F", config, "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", f"ffat-{role}"]
+
+
 MEMINFO = CommandResult(stdout="MemTotal:       32763204 kB\n")
 
 
@@ -446,7 +452,9 @@ def test_deploy_runs_the_roles_in_order(deploy_dir: Path) -> None:
     )
     result = _run(deploy_dir, runner, "deploy", "explorer", "db")
     assert result.exit_code == 0, result.output
-    hosts = [c.argv[7] for c in runner.calls if c.argv[0] == "ssh"]
+    ssh = [c.argv for c in runner.calls if c.argv[0] == "ssh"]
+    assert "docker pull" in ssh[0][-1]  # the only check before the first machine
+    hosts = [argv[7] for argv in ssh[1:]]
     assert hosts.index("ffat-explorer") > max(i for i, h in enumerate(hosts) if h == "ffat-db")
     assert "ffat-compute" not in hosts
     assert "with images tagged v1.0.0" in result.output
@@ -454,10 +462,49 @@ def test_deploy_runs_the_roles_in_order(deploy_dir: Path) -> None:
 
 def test_deploy_stops_at_the_first_unhealthy_role(deploy_dir: Path) -> None:
     _state(deploy_dir)
-    runner = FakeRunner().on(["ssh"], CommandResult(returncode=1, stdout="MemTotal: 1 kB"))
-    result = _run(deploy_dir, runner, "deploy", "--tag", "v9.9.9")
+    pull = "docker pull --quiet ghcr.io/fusroman/fink-fat-explorer:v1.0.0"
+    runner = (
+        FakeRunner()
+        .on([*_ssh(deploy_dir, "explorer"), pull], CommandResult())
+        .on(["ssh"], CommandResult(returncode=1, stdout="MemTotal: 1 kB"))
+    )
+    result = _run(deploy_dir, runner, "deploy", "db", "explorer")
     assert result.exit_code == 1
-    assert all(c.argv[7] == "ffat-db" for c in runner.calls)
+    assert len(runner.calls) > 1
+    assert all(c.argv[7] == "ffat-db" for c in runner.calls[1:])
+
+
+def test_deploy_refuses_a_configuration_the_target_version_refuses(deploy_dir: Path) -> None:
+    _state(deploy_dir)
+    report = {"path": "/config/engine_config.yaml", "valid": False, "error": "typo", "defaults": {}}
+    refused = CommandResult(returncode=1, stdout=json.dumps({"files": [report]}))
+    runner = FakeRunner()
+    for role, image in (("compute", "engine"), ("explorer", "explorer")):
+        pull = f"docker pull --quiet ghcr.io/fusroman/fink-fat-{image}:v9.9.9"
+        runner.on([*_ssh(deploy_dir, role), pull], CommandResult())
+    runner.on(["ssh"], refused)
+    result = _run(deploy_dir, runner, "deploy", "--tag", "v9.9.9")
+    assert result.exit_code == 1 and "no machine was touched" in result.output
+    assert "typo" in result.output
+    assert len(runner.calls) == 3
+    assert "fink-fat-engine:v9.9.9 config check" in runner.calls[-1].argv[-1]
+
+
+@pytest.mark.parametrize("roles", [["explorer"], []])
+def test_deploy_of_an_unpublished_tag_sends_nothing(deploy_dir: Path, roles: list[str]) -> None:
+    _state(deploy_dir)
+    script = "docker pull --quiet ghcr.io/fusroman/fink-fat-explorer:v9.9.9"
+    runner = (
+        FakeRunner()
+        .on(
+            [*_ssh(deploy_dir, "explorer"), script],
+            CommandResult(returncode=1, stderr="manifest unknown"),
+        )
+        .on(["ssh"], CommandResult())
+    )
+    result = _run(deploy_dir, runner, "deploy", *roles, "--tag", "v9.9.9")
+    assert result.exit_code == 1 and "manifest unknown" in result.output
+    assert all("docker pull" in call.argv[-1] for call in runner.calls)
 
 
 def test_deploy_unhealthy_db_stops_before_compute(deploy_dir: Path) -> None:
@@ -473,7 +520,9 @@ def test_deploy_unhealthy_db_stops_before_compute(deploy_dir: Path) -> None:
     result = _run(deploy_dir, runner, "deploy")
     assert result.exit_code == 1
     assert "db is unhealthy: deployment stopped" in result.output
-    assert {c.argv[7] for c in runner.calls} == {"ffat-db"}
+    on_compute = [c.argv[-1] for c in runner.calls if c.argv[7] != "ffat-db"]
+    checks = ("docker pull", "config check")  # change nothing
+    assert on_compute and all(any(check in script for check in checks) for script in on_compute)
     assert not any("cat > /opt/finkfat/deployed.json" in c.argv[-1] for c in runner.calls)
 
 

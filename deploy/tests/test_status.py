@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from finkfat_ops.status import (
     RoleStatus,
     ServiceState,
     SyncState,
+    TrackingState,
     build_report,
     collect_role,
     parse_certificate_expiry,
@@ -24,6 +26,7 @@ from finkfat_ops.status import (
     parse_sections,
     parse_services,
     parse_sync,
+    parse_tracking,
     status_command,
     status_script,
     vm_states,
@@ -159,6 +162,67 @@ def test_container_down_disk_full_and_old_sync() -> None:
     assert "last nightly sync is 3 d old" in messages
 
 
+OPENED = "2026-11-28T02:48:03Z  INFO stream: night opened night_id=61371\n"
+CLOSED = "2026-11-28T09:04:36Z  INFO stream: night closed night_id=61371 trigger=MorningTwilight\n"
+CAUGHT_UP = "2026-11-28T02:50:17Z  INFO consumer: caught up with the Kafka stream stats=…\n"
+BEHIND = "2026-11-28T02:50:06Z  INFO consumer: behind the Kafka stream, consuming a backlog\n"
+
+
+def test_tracking_is_read_from_the_last_lines() -> None:
+    assert parse_tracking("") is None
+    assert parse_tracking(OPENED) is None  # the Kafka position is unknown
+    assert parse_tracking(BEHIND + OPENED + CAUGHT_UP + CLOSED) == TrackingState(True, False)
+    assert parse_tracking(BEHIND + OPENED + CAUGHT_UP) == TrackingState(True, True)
+    assert parse_tracking(CAUGHT_UP + CLOSED + BEHIND) == TrackingState(False, False)
+
+
+def _sync_messages(tracking: TrackingState | None, days: int, state: str = "running") -> list[str]:
+    compute = RoleStatus(
+        Role.COMPUTE,
+        "ACTIVE",
+        services=[ServiceState("stream", state)],
+        record=DeployRecord("v1.0.0", "abc", "x"),
+        tracking=tracking,
+    )
+    report = build_report(
+        [_healthy(Role.DB), compute],
+        Expected("v1.0.0", {}, None),
+        sync=SyncState(61371, NOW - timedelta(days=days)),
+        certificate_expiry=None,
+        now=NOW,
+    )
+    return [f.message for f in report.findings if "sync" in f.message]
+
+
+def test_an_old_sync_is_fine_while_there_is_no_alert() -> None:
+    idle = TrackingState(caught_up=True, open_night=False)
+    assert _sync_messages(idle, 3) == []
+    (silent,) = _sync_messages(idle, 8)
+    assert "no alert since the sync 8 d ago" in silent
+    for busy in (None, TrackingState(False, False), TrackingState(True, True)):
+        assert _sync_messages(busy, 3) == ["last nightly sync is 3 d old"]
+    # A stopped stream reports nothing: its last line says nothing about now.
+    assert _sync_messages(idle, 3, state="exited") == ["last nightly sync is 3 d old"]
+
+
+def test_a_deployment_that_failed_midway_is_reported() -> None:
+    for tag, config, reported in (
+        ("v1.0.0", "abc", False),
+        ("v9.9.9", "abc", True),
+        ("v1.0.0", "new", True),
+    ):
+        status = replace(_healthy(Role.EXPLORER), attempt=DeployRecord(tag, config, ""))
+        report = build_report(
+            [status],
+            _expected(explorer="abc"),
+            sync=None,
+            certificate_expiry=NOW + timedelta(days=60),
+            now=NOW,
+        )
+        fixes = [f.fix for f in report.findings if f"last deployment ({tag}) failed" in f.message]
+        assert fixes == (["ff-ops update explorer"] if reported else [])
+
+
 def test_never_deployed_and_missing_certificate() -> None:
     report = build_report(
         [RoleStatus(Role.EXPLORER, "ACTIVE")],
@@ -175,10 +239,11 @@ def test_never_deployed_and_missing_certificate() -> None:
 def test_collect_role(deploy_dir: Path) -> None:
     infra = load_deployment(DeployPaths(deploy_dir)).infra
     command = status_command(CONFIG, Role.COMPUTE, infra)
-    output = _output(record=RECORD, ps=PS_LINES, df=DF)
+    output = _output(record=RECORD, attempt=RECORD, ps=PS_LINES, df=DF)
     runner = FakeRunner().on(command.argv, CommandResult(stdout=output))
     status, raw = collect_role(runner, CONFIG, Role.COMPUTE, infra, "ACTIVE")
     assert status.record and status.record.tag == "v1.0.0"
+    assert status.attempt == status.record and not status.unfinished
     assert status.disk_percent == 43 and raw == output
 
     failing = FakeRunner().on(command.argv, CommandResult(returncode=255, stderr="timed out\n"))

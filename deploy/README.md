@@ -69,6 +69,8 @@ spread over three machines:
 | [`finkfat_ops/access.py`](finkfat_ops/access.py) | Source ranges allowed to SSH into the bastion (stable and dynamic). |
 | [`finkfat_ops/deploy.py`](finkfat_ops/deploy.py) | Per-role bundles (compose file, configuration, Caddyfile, `.env`), their upload, `docker compose pull/up`, health checks, deployment record. |
 | [`finkfat_ops/fink_config.py`](finkfat_ops/fink_config.py) | Changes of the fink-fat configuration: diff with the machines, risky parameters, validation by the engine image, history and rollback. |
+| [`finkfat_ops/release.py`](finkfat_ops/release.py) | Updates and rollbacks: plan, checks (images, configuration, database schema), application with undoing. |
+| [`finkfat_ops/upgrade.py`](finkfat_ops/upgrade.py) | System packages: clean stop, upgrade, reboot, restart. |
 | [`finkfat_ops/status.py`](finkfat_ops/status.py) | State of the instance: collection over SSH, parsing, warnings. |
 | [`finkfat_ops/doctor.py`](finkfat_ops/doctor.py) | Workstation diagnosis: tools, files, cloud endpoints, SSH key, public IP. |
 | [`finkfat_ops/cli.py`](finkfat_ops/cli.py) | Typer command-line interface (wiring only). |
@@ -162,10 +164,12 @@ contact nothing (`infra render`, `--dry-run`).
 | `ff-ops doctor` | available | Check the workstation (CLI, Heat plugin, `ssh`, `gh`, configuration files and their modes, cloud profile, project, endpoint reachability, SSH key, allowed IP) and print the fix for each problem. |
 | `ff-ops infra render / plan / apply / show / destroy` | available | Generate the Heat templates, preview the changes (`stack update --dry-run`), apply them. A replacement guard refuses any change that would replace or delete a protected resource (network, volumes, `db` and `compute` VMs and their data attachments, floating IP) unless it is named with `--allow-replace` and retyped. `destroy` requires retyping the stack name. `plan` without a stack previews the three stacks in order; `apply` and `render` without a stack only print their help. |
 | `ff-ops access list / allow-me / revoke` | available | Manage the source ranges allowed to SSH into the bastion (see below). |
-| `ff-ops up` | planned | First deployment: `net` → `storage` → `servers` → first-boot checks → services. Idempotent. |
+| `ff-ops up [--tag]` | available | Build the whole instance: `net` → `storage` → `servers` → first-boot checks → services, each step with its preview and confirmation. Run it again after a failure. |
 | `ff-ops deploy [roles…] [--tag]` | available | Send each role its compose file, configuration and `.env`, pull the images and start the containers, in the order db → compute → explorer, checking each role before the next one (see "Deploying the services"). |
-| `ff-ops status [--json]` | available | One table: VMs, containers, deployed version, configuration drift, disk usage; then the last nightly sync and the certificate expiry. Exit status 1 when something is in error. The schema version comes with `update`. |
-| `ff-ops update / rollback` | planned | Deploy an image tag or changed configuration in the safe order `db` → `compute` → `explorer`, with health checks and automatic rollback. |
+| `ff-ops status [--json]` | available | One table: VMs, containers, deployed version, configuration drift, disk usage; then the last nightly sync (an old one is only a warning if alerts were waiting, or after a week) and the certificate expiry. Exit status 1 when something is in error. |
+| `ff-ops update [roles…] [--tag]` | available | Update to an image tag and to the files of `deploy/`: plan and diff, checks, then `db` → `compute` → `explorer`. A machine that fails its health checks goes back to its previous image and files. Refused when the target migrates the database. |
+| `ff-ops rollback [roles…] [--to]` | available | Go back to the deployment before the last change, image and files together. |
+| `ff-ops vm upgrade <role>` | available | Stop the services, install every package update, reboot if needed, start and check the services. |
 | `ff-ops config edit / diff / push / history / rollback` | available | Change the production fink-fat configuration: diff with the machines, risky parameters announced, validation by the deployed engine image, then deployment of the machines that differ. |
 | `ff-ops volume list / snapshot` | available | List the data volumes (size, status, attachment, created or adopted by the storage stack, or orphan); take a Cinder snapshot of a role's data volume, even while attached. |
 | `ff-ops ssh <role> [-- command]` | available | Open a shell on a machine through the bastion, or run a command. `--refresh` rewrites `.state/ssh_config` from the servers stack. |
@@ -360,7 +364,7 @@ The Postgres schema is migrated by refinery (see the
 [`fink-fat-sql` README](../crates/fink-fat-sql/README.md)). The migrations are
 compiled into the `fink-fat` binary, and a binary refuses to run against a database that
 holds a migration it does not know. A migration therefore cannot be undone by rolling
-back the image. When an update carries pending migrations, `ff-ops update` will:
+back the image. `ff-ops update` refuses a target with pending migrations for now. It will:
 
 1. announce them in its plan;
 2. stop the stream and Postgres cleanly;
