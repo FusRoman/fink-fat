@@ -41,6 +41,7 @@
 //! | [`build`] | Pure functions turning a [`BranchCollection`] into those rows (unit-tested) |
 //! | [`family`] | Dynamical-family classification stored in `dynamic_family` columns |
 //! | [`schema`] | DDL, backed by the `.sql` files of the crate's `sql/` directory |
+//! | [`mod@connect`] | [`connect()`]: opening a connection |
 //! | [`copy`] | `COPY ... FROM STDIN BINARY` loaders, one per table |
 //! | [`load`] | Bulk loads: [`write_bulk_tables`], [`load_trajectory_tables`] |
 //! | [`incremental`] | Idempotent inserts into `observations` / `archived_trajectories` |
@@ -50,8 +51,8 @@
 //! # Conventions
 //!
 //! `u64`/`usize` fields are cast to `i64` throughout — Postgres has no
-//! unsigned integer type. No TLS: `Client::connect` is called with
-//! `NoTls`, suitable for a local/trusted Postgres instance. Add TLS
+//! unsigned integer type. No TLS: [`connect()`] uses `NoTls`,
+//! suitable for a local/trusted Postgres instance. Add TLS
 //! support before talking to a non-local database.
 //!
 //! Bulk loads drop the secondary indexes / foreign keys of the tables they
@@ -65,6 +66,7 @@
 #![warn(missing_docs)]
 
 pub mod build;
+pub mod connect;
 pub mod copy;
 pub mod error;
 pub mod family;
@@ -74,5 +76,6 @@ pub mod night_sync;
 pub mod rows;
 pub mod schema;
 
+pub use connect::connect;
 pub use error::SqlError;
 pub use load::{load_trajectory_tables, write_bulk_tables};

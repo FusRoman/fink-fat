@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 This project follows the principles of [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `fink-fat config check`: validate engine and stream configuration files with
+  the production loaders, without running anything.
+- `fink-fat db status` / `db migrate`: report the applied and pending schema
+  migrations, and apply the pending ones explicitly.
+
 ## [1.0.0] - Unreleased
 
 Version 1.0 is a complete rewrite of Fink-FAT in Rust. It replaces the Python

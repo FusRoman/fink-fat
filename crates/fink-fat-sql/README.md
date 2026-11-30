@@ -172,6 +172,7 @@ The schema of the persistent tables is versioned with
 - the streaming sink, through `schema::prepare_schema`, at each new
   connection;
 - `fink-fat submit`, at start-up;
+- `fink-fat db migrate`, explicitly;
 - `examples/create_schema.rs`, through `prepare_schema`.
 
 You never run a migration by hand: starting any of these is enough. With
@@ -194,6 +195,12 @@ nothing pending, it costs two short queries. Behaviour:
   `tracing` ("applied schema migration").
 
 ### Checking a database
+
+`fink-fat db status` (`schema::schema_status`) compares the database with the
+migrations compiled into the binary, without changing anything: it lists the
+applied and pending migrations, and the conflicts that would make `migrate`
+refuse to run. `--json` prints the same as one object (`version`, `applied`,
+`pending`, `conflicts`). The history table itself:
 
 ```sql
 SELECT version, name, applied_on, checksum

@@ -15,6 +15,7 @@
 //!   unreachable server keeps everything in the outbox; a restart with the
 //!   server back publishes all of it.
 //! * [`incremental_inserts_are_idempotent`].
+//! * [`db_status_and_migrate_report_the_schema`]: the `fink-fat db` commands.
 
 mod common;
 
@@ -324,4 +325,62 @@ fn incremental_inserts_are_idempotent() {
         .expect("count")
         .get(0);
     assert_eq!(total, 3);
+}
+
+/// `fink-fat db <args…>` on the test database: its standard output.
+fn fink_fat_db(args: &[&str]) -> String {
+    let output = assert_cmd::Command::cargo_bin("fink-fat")
+        .unwrap()
+        .arg("db")
+        .args(args)
+        .env("FINK_FAT_DATABASE_URL", database_url())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn db_status_and_migrate_report_the_schema() {
+    let _guard = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut client = connect();
+    reset_database(&mut client);
+    let status = || -> serde_json::Value {
+        serde_json::from_str(&fink_fat_db(&["status", "--json"])).unwrap()
+    };
+
+    // Nothing applied, and reading the status changes nothing.
+    let before = status();
+    assert!(before["version"].is_null(), "{before}");
+    assert_eq!(before["pending"][0], "V1__baseline");
+    let history_exists: bool = client
+        .query_one(
+            "SELECT to_regclass('refinery_schema_history') IS NOT NULL",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(!history_exists);
+
+    assert!(fink_fat_db(&["migrate"]).contains("applied: V1__baseline"));
+    assert!(fink_fat_db(&["migrate"]).contains("nothing to apply"));
+    let after = status();
+    assert_eq!(after["pending"].as_array().map(Vec::len), Some(0));
+    assert_eq!(after["applied"], before["pending"]);
+
+    // A database migrated by a newer binary.
+    client
+        .execute(
+            "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+             VALUES (9999, 'future', '2026-01-01T00:00:00Z', '1')",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        status()["conflicts"][0],
+        "V9999__future is applied but unknown to this binary"
+    );
+    reset_database(&mut client);
 }

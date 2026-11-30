@@ -163,6 +163,19 @@ guarantees are described in the
 chain on one machine, see
 [Local end-to-end test](#local-end-to-end-test-kafka--postgres--explorer).
 
+### Check a configuration, inspect the database schema
+
+```bash
+fink-fat config check --engine config/engine_config.yaml --stream stream.yaml
+
+export FINK_FAT_DATABASE_URL=postgres://finkfat:finkfat@localhost:5432/finkfat_test
+fink-fat db status            # applied and pending migrations (--json for scripts); read-only
+fink-fat db migrate           # apply the pending ones now
+```
+
+`config check` uses the loaders of production and contacts nothing. `db migrate`
+is optional: `stream`, `convert --format sql` and `submit` migrate when they start.
+
 ### Export results
 
 ```bash

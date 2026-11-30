@@ -58,7 +58,7 @@ use fink_fat_sql::{
     rows::ObservationRow,
     schema,
 };
-use postgres::{Client, NoTls};
+use postgres::Client;
 use thiserror::Error;
 
 pub use backoff::Backoff;
@@ -315,9 +315,7 @@ fn connect_if_needed<'c>(
     config: &DatabaseConfig,
 ) -> std::result::Result<&'c mut Client, SinkFailure> {
     if client.is_none() {
-        let mut pg_config: postgres::Config = url.parse()?;
-        pg_config.connect_timeout(config.connect_timeout());
-        let mut fresh = pg_config.connect(NoTls)?;
+        let mut fresh = fink_fat_sql::connect(url, Some(config.connect_timeout()))?;
         schema::prepare_schema(&mut fresh)?;
         *client = Some(fresh);
     }

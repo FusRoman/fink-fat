@@ -14,7 +14,7 @@
 
 use camino::Utf8PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use fink_fat_engine::engine_config::log_level::LogLevel;
 
 #[derive(Parser)]
@@ -59,6 +59,14 @@ pub enum FinkFatCommands {
     /// stream, or the replay of a Parquet alert dump with a simulated clock.
     /// See `crates/fink-fat-stream/README.md`.
     Stream(StreamCliArgs),
+
+    /// Validate configuration files
+    #[command(subcommand)]
+    Config(ConfigCommand),
+
+    /// Inspect or migrate the schema of the Postgres database
+    #[command(subcommand)]
+    Db(DbCommand),
 
     /// Convert the binary output of fink-fat into the requested format
     Convert {
@@ -139,6 +147,51 @@ pub enum FinkFatCommands {
         /// Minimum log level recorded. Only meaningful with `--logs`.
         #[arg(long, value_name = "LEVEL", default_value = "info")]
         log_level: LogLevel,
+    },
+}
+
+/// Subcommands of `fink-fat config`.
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Check configuration files with the loaders used in production; nothing
+    /// is run or contacted. Fails if any file is invalid.
+    Check(ConfigCheckArgs),
+}
+
+/// Command-line arguments of `fink-fat config check`: at least one file.
+#[derive(Debug, Args)]
+#[group(required = true, multiple = true)]
+pub struct ConfigCheckArgs {
+    /// Engine configuration file to check (repeatable)
+    #[arg(long, value_name = "ENGINE_CONFIG_FILE")]
+    pub engine: Vec<Utf8PathBuf>,
+
+    /// Stream configuration file to check, with the engine configuration it
+    /// names (repeatable)
+    #[arg(long, value_name = "STREAM_CONFIG_FILE")]
+    pub stream: Vec<Utf8PathBuf>,
+}
+
+/// Subcommands of `fink-fat db`.
+#[derive(Debug, Subcommand)]
+pub enum DbCommand {
+    /// Show the migrations applied to the database and those pending for this
+    /// binary, without changing anything
+    Status {
+        /// Postgres connection string; `$FINK_FAT_DATABASE_URL` by default
+        #[arg(long, value_name = "DATABASE_URL")]
+        database_url: Option<String>,
+
+        /// Print one JSON object instead of text
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Apply the pending migrations
+    Migrate {
+        /// Postgres connection string; `$FINK_FAT_DATABASE_URL` by default
+        #[arg(long, value_name = "DATABASE_URL")]
+        database_url: Option<String>,
     },
 }
 
