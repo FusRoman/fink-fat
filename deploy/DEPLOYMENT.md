@@ -207,11 +207,12 @@ ff-ops update [roles…] [--tag <tag>]
   checks, which touch no service:
     the images exist (pulled in advance)
     the configuration suits the target version (fink-fat config check)
-    the database schema suits it (fink-fat db status), with no migration pending
+    the database schema suits it (fink-fat db status); a pending migration is announced
   "Proceed?"
   for each machine that changes, db → compute → explorer:
     deploy, health checks
     on failure: show the logs, go back to the previous image and files, stop
+  with a migration, more steps come before the compute: see Migrations below
 ```
 
 `update` differs from `deploy` in three ways: it only touches the machines that change, it
@@ -245,17 +246,35 @@ version that was left.
 The migrations are compiled into the engine image and applied by the stream when it starts.
 A binary refuses to run against a database holding a migration it does not know, so **once a
 new version has migrated the database, the previous image no longer starts**: rolling back
-then means restoring the database. Before deploying a release that carries a migration, take
-a snapshot of the database volume:
+then means restoring the database. `ff-ops update` announces the migration in its plan, and
+applies it on its own, behind a restore point, before deploying the new version:
 
-```bash
-pdm run ff-ops volume snapshot db
-pdm run ff-ops volume snapshots       # wait until its status is "available"
+```
+  checks, which touch no service: quota of the (shared) project, a working version to go back to
+  "Proceed?"
+  db files, if they change
+  stop the stream, then Postgres (cleanly: otherwise its UNLOGGED tables are lost)
+  snapshot of the database volume: ffat-<env>-premigrate-<tag>-<date>, waited for
+  start Postgres
+  fink-fat db migrate, with the new image (all or nothing, one transaction)
+  compute, then explorer
 ```
 
-`ff-ops update` refuses a target that migrates the database: take the snapshot, then use
-`ff-ops deploy --tag`. The full sequence (stop, snapshot, migrate, restore on failure) will be
-part of `ff-ops update`; see [Database migrations](README.md#database-migrations).
+| Failure | What happens |
+| --- | --- |
+| up to the migration, Ctrl-C included | Postgres and the previous version are started again; update stopped |
+| the migration itself | nothing is applied; the previous version is started again |
+| the result of the migration is unknown (lost connection) | the schema is read again and decides; if it cannot be read, the previous version is started again, and refuses to run if the migration was applied |
+| the new version of the compute | **not undone**: the previous image refuses the database. The snapshot holds the database before the migration |
+| the new version of the explorer | goes back to its previous image, which reads the new schema |
+
+Rules:
+
+- migrate in the daytime and check the result before the night: what is written after the
+  snapshot is not in it;
+- `ff-ops deploy`, `up` and `rollback` refuse an image that would migrate an existing
+  database: only `update` takes the snapshot;
+- `ff-ops volume snapshots` lists the restore points; `--prune` offers to delete the oldest.
 
 ### Change the fink-fat configuration
 

@@ -26,6 +26,7 @@ from finkfat_ops import doctor as doctor_ops
 from finkfat_ops import fink_config as fink_config_ops
 from finkfat_ops import images as images_ops
 from finkfat_ops import infra as infra_ops
+from finkfat_ops import migration as migration_ops
 from finkfat_ops import naming
 from finkfat_ops import release as release_ops
 from finkfat_ops import schema as schema_ops
@@ -600,6 +601,18 @@ def volume_list(ctx: typer.Context) -> None:
             )
 
 
+def _single_volume(
+    app_ctx: AppContext, session: infra_ops.InfraSession, name: str
+) -> volume_ops.VolumeInfo:
+    """Find the only volume called ``name`` (a placeholder in dry-run mode)."""
+    found = infra_ops.find_volumes(session, name)
+    if app_ctx.dry_run and not found:
+        return volume_ops.VolumeInfo(f"<{name} id>", name, "", 0)
+    if len(found) != 1:
+        raise infra_ops.InfraError(f"expected exactly one volume named {name}, found {len(found)}")
+    return found[0]
+
+
 @volume_app.command("snapshot")
 def volume_snapshot(
     ctx: typer.Context,
@@ -616,15 +629,9 @@ def volume_snapshot(
     with _fail_nicely():
         session = _session(app_ctx)
         volume = infra_ops.volume_of_role(session.deployment, role)
-        found = infra_ops.find_volumes(session, volume.name)
-        if app_ctx.dry_run and not found:
-            found = [volume_ops.VolumeInfo(f"<{volume.name} id>", volume.name, "", 0)]
-        if len(found) != 1:
-            raise infra_ops.InfraError(
-                f"expected exactly one volume named {volume.name}, found {len(found)}"
-            )
+        info = _single_volume(app_ctx, session, volume.name)
         name = volume_ops.snapshot_name(volume, datetime.now(UTC))
-        result = app_ctx.runner.run(volume_ops.snapshot_command(session.cli, found[0].id, name))
+        result = app_ctx.runner.run(volume_ops.snapshot_command(session.cli, info.id, name))
         snapshot = parse_json(result) or {}
         console.print(
             f"[green]✔[/] snapshot {name} requested ({snapshot.get('id', 'dry-run')}, "
@@ -652,6 +659,7 @@ def _snapshot_table(env: str, snapshots: list[volume_ops.SnapshotInfo]) -> Table
     table.add_column("snapshot", no_wrap=True)
     for column in ("taken", "size", "status", "created (UTC)"):
         table.add_column(column)
+    table.add_column("ID", no_wrap=True)
     for snapshot in snapshots:
         target = volume_ops.premigrate_target(env, snapshot)
         table.add_row(
@@ -661,6 +669,7 @@ def _snapshot_table(env: str, snapshots: list[volume_ops.SnapshotInfo]) -> Table
             f"{snapshot.size_gb} GB",
             snapshot.status,
             snapshot.created_at[:19].replace("T", " "),
+            snapshot.id,
         )
     return table
 
@@ -1193,6 +1202,8 @@ def _run_deploy(
     if Role.COMPUTE in ordered and not _any_error(findings):
         local = fink_config_ops.local_config(app_ctx.paths)
         findings += _validation_findings(app_ctx, deployment, config, local, chosen)
+        if not _any_error(findings):
+            findings += _deploy_schema_findings(app_ctx, config, chosen)
     _print_findings(findings)
     if _any_error(findings):
         raise ValueError("deployment refused: no machine was touched")
@@ -1237,6 +1248,19 @@ def _schema_findings(app_ctx: AppContext, config: Path, tag: str) -> list[Findin
     return schema_ops.schema_findings(tag, result)
 
 
+def _deploy_schema_findings(app_ctx: AppContext, config: Path, tag: str) -> list[Finding]:
+    """Refuse to deploy an image that would migrate the database without a snapshot.
+
+    An unreadable schema says nothing: a first deployment has neither database nor compose
+    project yet.
+    """
+    result = app_ctx.runner.run(schema_ops.schema_command(config, tag), check=False)
+    state = schema_ops.parse_schema(result.stdout) if result.ok else None
+    if state is None or not (state.migrates or state.conflicts):
+        return []
+    return schema_ops.schema_findings(tag, result)
+
+
 def _any_error(findings: Iterable[Finding]) -> bool:
     """Whether a finding is an error."""
     return any(finding.level == Level.ERROR for finding in findings)
@@ -1259,20 +1283,71 @@ def _image_findings(
 
 def _update_findings(
     app_ctx: AppContext, deployment: Deployment, config: Path, plans: list[release_ops.RolePlan]
-) -> list[Finding]:
-    """Run the checks of an update; they touch no service."""
+) -> tuple[list[Finding], schema_ops.SchemaState | None]:
+    """Run the checks of an update; they touch no service.
+
+    Returns
+    -------
+    tuple[list[Finding], schema_ops.SchemaState | None]
+        The findings, and the database schema seen by the target engine image (``None`` when
+        it was not read).
+    """
     tags = {plan.role: plan.tag for plan in plans if plan.checks_image}
     findings = _image_findings(app_ctx, deployment, config, tags)
     # The next checks run the target image: without it, they would only repeat the error.
     compute = next((plan for plan in plans if plan.role == Role.COMPUTE), None)
     if compute is None or _any_error(findings):
-        return findings
+        return findings, None
     wanted = fink_config_ops.role_config(Role.COMPUTE, compute.files)
     findings += fink_config_ops.risk_findings(compute.before.config, wanted)
     findings += _validation_findings(app_ctx, deployment, config, wanted, compute.tag)
-    if compute.checks_image:
-        findings += _schema_findings(app_ctx, config, compute.tag)
-    return findings
+    if not compute.checks_image:
+        return findings, None
+    result = app_ctx.runner.run(schema_ops.schema_command(config, compute.tag), check=False)
+    findings += schema_ops.schema_findings(compute.tag, result, migrating=True)
+    state = schema_ops.parse_schema(result.stdout) if result.ok else None
+    if state is not None and state.migrates and not compute.before.complete:
+        # The failed migration would start its files again, not those of a working version.
+        findings.append(
+            Finding(
+                Level.ERROR,
+                "the last deployment of compute failed: there is no working version to go back "
+                "to if the migration fails",
+                "ff-ops update compute --tag <the previous version>",
+            )
+        )
+    return findings, state
+
+
+def _restore_point(
+    app_ctx: AppContext, tag: str
+) -> tuple[migration_ops.RestorePoint, list[Finding]]:
+    """Prepare the snapshot taken before a migration; nothing is created yet."""
+    session = _session(app_ctx)
+    volume = infra_ops.volume_of_role(session.deployment, Role.DB)
+    info = _single_volume(app_ctx, session, volume.name)
+    quotas = parse_json(app_ctx.runner.run(volume_ops.quota_command(session.cli)))
+    findings = migration_ops.quota_findings(volume_ops.parse_quotas(quotas), info.size_gb)
+    env = session.deployment.infra.env
+    name = migration_ops.premigrate_name(env, tag, datetime.now(UTC))
+    return migration_ops.RestorePoint(session.cli, info.id, name), findings
+
+
+def _migrate(
+    app_ctx: AppContext,
+    context: deploy_ops.DeployContext,
+    tag: str,
+    point: migration_ops.RestorePoint,
+) -> None:
+    """Migrate the database; on failure, show the state of what was started again."""
+    console.print("[bold]database migration[/]")
+    try:
+        migration_ops.migrate_database(context, tag, point, app_ctx.sleep)
+    except migration_ops.MigrationError as error:
+        console.print(str(error), style="red", markup=False, highlight=False)
+        for role in (Role.DB, Role.COMPUTE):
+            _print_findings(deploy_ops.role_findings(context, role))
+        raise ValueError("migration failed: update stopped, see ff-ops status") from error
 
 
 def _fetch_deployed(
@@ -1310,6 +1385,10 @@ def update(
     deployed. A machine that fails its health checks goes back to its previous image and
     files, and the update stops.
 
+    When the target migrates the database: the stream and Postgres are stopped and a snapshot
+    of the database volume is taken first. Once the migration is applied, the compute cannot
+    go back to its previous image.
+
     Examples: ff-ops update --tag v1.1.0    ·    ff-ops update
     """
     app_ctx: AppContext = ctx.obj
@@ -1329,14 +1408,32 @@ def update(
         if not plans:
             console.print(f"[green]✔[/] everything already runs {chosen}")
             return
-        findings = _update_findings(app_ctx, deployment, config, plans)
+        findings, schema = _update_findings(app_ctx, deployment, config, plans)
         _print_findings(findings)
         if _any_error(findings):
             raise ValueError("update refused: no machine was touched")
+        point = None
+        if schema is not None and schema.migrates:
+            point, findings = _restore_point(app_ctx, chosen)
+            _print_findings(findings)
+            if _any_error(findings):
+                raise ValueError("update refused: no machine was touched")
         _confirmed(app_ctx, yes=yes)
         context = _deploy_context(app_ctx, deployment, config, chosen)
+        migrated = False
         for plan in plans:
-            _apply_plan(context, plan)
+            if plan.role == Role.COMPUTE and point is not None:
+                _migrate(app_ctx, context, chosen, point)
+                migrated = True
+            try:
+                _apply_plan(context, plan)
+            except (CommandError, ValueError):
+                if migrated and point is not None:
+                    console.print(
+                        "[yellow]⚠[/] the migration stays applied; the database before it is in "
+                        f"the snapshot {point.name}"
+                    )
+                raise
         if chosen != deployment.infra.images.tag:
             console.print(f"    next: set images.tag to {chosen} in infra.yaml", style="dim")
 
@@ -1346,18 +1443,42 @@ def _apply_plan(context: deploy_ops.DeployContext, plan: release_ops.RolePlan) -
     console.print(f"[bold]{plan.role}[/]")
     history = fink_config_ops.fetch_history(context.runner, context.ssh_config, plan.role)
     previous = release_ops.previous_deployment(plan.before, history)
+    if previous is not None and _refuses_database(context, plan, previous):
+        previous = None
     outcome = release_ops.apply_role(context, plan, previous)
     _print_findings(outcome.findings)
     if outcome.ok:
         return
     console.print(outcome.logs, style="dim", markup=False, highlight=False)
     if outcome.restored_findings is None:
-        raise ValueError(f"{plan.role} is unhealthy and has nothing to go back to: update stopped")
+        raise ValueError(
+            f"{plan.role} is unhealthy and has no version to go back to: update stopped"
+        )
     console.print(f"back to {outcome.restored} and its files:")
     _print_findings(outcome.restored_findings)
     if _any_error(outcome.restored_findings):
         raise ValueError(f"{plan.role} is still unhealthy after going back: update stopped")
     raise ValueError(f"{plan.role} failed and went back to {outcome.restored}: update stopped")
+
+
+def _refuses_database(
+    context: deploy_ops.DeployContext,
+    plan: release_ops.RolePlan,
+    previous: fink_config_ops.Deployed,
+) -> bool:
+    """Whether the engine image of ``previous`` is known not to run on the database any more."""
+    record = previous.record
+    if plan.role != Role.COMPUTE or record is None or record.tag == plan.tag:
+        return False
+    command = schema_ops.schema_command(context.ssh_config, record.tag)
+    state = schema_ops.parse_schema(context.runner.run(command, check=False).stdout)
+    if state is None or not state.conflicts:
+        return False
+    console.print(
+        f"[yellow]⚠[/] fink-fat {record.tag} cannot run on this database any more: "
+        "a failure will not be undone"
+    )
+    return True
 
 
 def _refuse_dry_run(app_ctx: AppContext) -> None:

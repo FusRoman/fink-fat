@@ -51,3 +51,15 @@ def test_schema_state_is_described() -> None:
 def test_the_image_of_the_machine_is_asked_by_default() -> None:
     assert "FFAT_TAG" not in schema_script()
     assert "docker compose run --rm -T --no-deps stream db status --json" in schema_script()
+
+
+def test_a_migration_is_announced_to_the_caller_that_handles_it() -> None:
+    pending = {"version": 1, "pending": ["V2__b"], "conflicts": []}
+    result = CommandResult(stdout=json.dumps(pending))
+    (refused,) = schema_findings("v2", result)
+    assert refused.level == Level.ERROR and refused.fix == "ff-ops update"
+    (announced,) = schema_findings("v2", result, migrating=True)
+    assert announced.level == Level.WARN and "V2__b" in announced.message
+    # An empty database is created, not migrated: nothing to protect.
+    empty = CommandResult(stdout=json.dumps({**pending, "version": None}))
+    assert schema_findings("v2", empty)[0].level == Level.OK

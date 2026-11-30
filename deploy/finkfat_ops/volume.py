@@ -95,7 +95,12 @@ def snapshot_name(volume: DataVolume, when: datetime) -> str:
     return f"{volume.name}-{when:%Y%m%dT%H%M%SZ}"
 
 
-def snapshot_command(cli: OpenStackCli, volume_id: str, name: str) -> Command:
+def snapshot_command(
+    cli: OpenStackCli,
+    volume_id: str,
+    name: str,
+    description: str = "taken by ff-ops volume snapshot",
+) -> Command:
     """``openstack volume snapshot create``, of a volume that may be in use.
 
     The result is then crash-consistent, which Postgres recovers from (its WAL lives on the
@@ -109,6 +114,8 @@ def snapshot_command(cli: OpenStackCli, volume_id: str, name: str) -> Command:
         Volume to snapshot.
     name : str
         Snapshot name (see :func:`snapshot_name`).
+    description : str
+        Why it was taken.
     """
     return cli.command(
         "--os-volume-api-version",
@@ -119,14 +126,16 @@ def snapshot_command(cli: OpenStackCli, volume_id: str, name: str) -> Command:
         "--volume",
         volume_id,
         "--description",
-        "taken by ff-ops volume snapshot",
+        description,
         name,
     )
 
 
-def snapshot_show_command(cli: OpenStackCli, name: str) -> Command:
-    """``openstack volume snapshot show <name>`` (status of a snapshot)."""
-    return cli.command("volume", "snapshot", "show", name, json_output=False)
+def snapshot_show_command(
+    cli: OpenStackCli, name_or_id: str, *, json_output: bool = False
+) -> Command:
+    """``openstack volume snapshot show <name or ID>`` (status of a snapshot)."""
+    return cli.command("volume", "snapshot", "show", name_or_id, json_output=json_output)
 
 
 # -------------------------------------------------------------------------- snapshots
@@ -232,6 +241,49 @@ def prunable(env: str, snapshots: Iterable[SnapshotInfo]) -> list[SnapshotInfo]:
 def snapshot_delete_command(cli: OpenStackCli, snapshot_id: str) -> Command:
     """``openstack volume snapshot delete <id>``."""
     return cli.command("volume", "snapshot", "delete", snapshot_id, json_output=False)
+
+
+# ------------------------------------------------------------------------------ quota
+
+
+@dataclass(frozen=True)
+class Quota:
+    """A quota of the project.
+
+    Attributes
+    ----------
+    resource : str
+        Name, e.g. ``snapshots``.
+    limit : int
+        Maximum; ``-1`` without limit.
+    used : int
+        In use or reserved, by anyone in the project.
+    """
+
+    resource: str
+    limit: int
+    used: int
+
+    def has_room(self, amount: int) -> bool:
+        """Whether ``amount`` more fits."""
+        return self.limit < 0 or self.used + amount <= self.limit
+
+
+def quota_command(cli: OpenStackCli) -> Command:
+    """``openstack quota show --volume --usage`` (of the profile's project)."""
+    return cli.command("quota", "show", "--volume", "--usage")
+
+
+def parse_quotas(data: Any) -> list[Quota]:
+    """Read ``openstack quota show --usage -f json``; unreadable rows are dropped."""
+    quotas = []
+    for item in data or []:
+        try:
+            used = int(item["In Use"]) + int(item["Reserved"])
+            quotas.append(Quota(str(item["Resource"]), int(item["Limit"]), used))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return quotas
 
 
 # ------------------------------------------------------------------------- management

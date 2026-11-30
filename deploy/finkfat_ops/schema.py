@@ -45,6 +45,11 @@ class SchemaState:
     conflicts: Sequence[str] = ()
 
     @property
+    def migrates(self) -> bool:
+        """Whether existing data would be migrated (an empty database only gets created)."""
+        return bool(self.pending) and self.version is not None
+
+    @property
     def name(self) -> str:
         """Write the version, e.g. ``V1``."""
         return "empty" if self.version is None else f"V{self.version}"
@@ -60,20 +65,27 @@ class SchemaState:
         return f"schema {self.name} ({verdict})"
 
 
-def schema_script(tag: str | None = None) -> str:
-    """Build the remote shell line running ``fink-fat db status --json`` on the compute.
+def engine_script(*args: str, tag: str | None = None) -> str:
+    """Build the remote shell line running ``fink-fat <args>`` in a throwaway container.
 
     Parameters
     ----------
+    *args : str
+        Subcommand and its arguments.
     tag : str | None
-        Engine image asked; ``None`` for the one of the machine's ``.env``.
+        Engine image; ``None`` for the one of the machine's ``.env``.
     """
     # The variable of the shell wins over the one of .env: same project, other image.
     image = f"FFAT_TAG={shlex.quote(tag)} " if tag is not None else ""
     return (
         f"cd {REMOTE_DIR} && {image}docker compose run --rm -T --no-deps "
-        "stream db status --json < /dev/null"
+        f"stream {shlex.join(args)} < /dev/null"
     )
+
+
+def schema_script(tag: str | None = None) -> str:
+    """Build the remote shell line running ``fink-fat db status --json`` on the compute."""
+    return engine_script("db", "status", "--json", tag=tag)
 
 
 def schema_command(config: Path, tag: str) -> Command:
@@ -95,8 +107,17 @@ def parse_schema(text: str) -> SchemaState | None:
         return None
 
 
-def schema_findings(tag: str, result: CommandResult) -> list[Finding]:
+def schema_findings(tag: str, result: CommandResult, *, migrating: bool = False) -> list[Finding]:
     """Decide whether the engine image ``tag`` may run on the database.
+
+    Parameters
+    ----------
+    tag : str
+        The image.
+    result : CommandResult
+        Result of :func:`schema_command`.
+    migrating : bool
+        The caller takes care of pending migrations: they are announced, not refused.
 
     Returns
     -------
@@ -118,15 +139,12 @@ def schema_findings(tag: str, result: CommandResult) -> list[Finding]:
         return [Finding(Level.ERROR, f"cannot read the database schema:\n{detail}")]
     if state.conflicts:
         return [conflict_finding(f"fink-fat {tag}", state)]
-    if state.pending:
-        return [
-            Finding(
-                Level.ERROR,
-                f"fink-fat {tag} migrates the database ({', '.join(state.pending)}), "
-                "which no rollback undoes",
-                "follow the Migrations procedure of DEPLOYMENT.md (snapshot, then deploy)",
-            )
-        ]
+    if state.migrates:
+        migrates = f"fink-fat {tag} migrates the database ({', '.join(state.pending)})"
+        if migrating:
+            steps = "stops the stream and Postgres, takes a snapshot, then migrates"
+            return [Finding(Level.WARN, f"{migrates}: no rollback undoes it", steps)]
+        return [Finding(Level.ERROR, f"{migrates}, which needs a snapshot first", "ff-ops update")]
     return [Finding(Level.OK, f"database schema {state.name}, no migration pending")]
 
 

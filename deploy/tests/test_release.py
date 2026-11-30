@@ -185,18 +185,12 @@ def test_update_only_deploys_what_changed(deploy_dir: Path) -> None:
     assert not any("db status" in call.argv[-1] for call in runner.calls)  # same image
 
 
-@pytest.mark.parametrize(
-    ("status", "message"),
-    [
-        ({"version": 1, "pending": ["V2__b"], "conflicts": []}, "migrates the database"),
-        ({"version": 2, "pending": [], "conflicts": ["V2__b"]}, "cannot run on this database"),
-    ],
-)
-def test_update_refuses_a_schema_change(deploy_dir: Path, status: dict, message: str) -> None:
+def test_update_refuses_a_database_ahead_of_the_target(deploy_dir: Path) -> None:
     machines = Machines(deploy_dir)
-    runner = _runner(machines, schema=json.dumps(status))
+    ahead = {"version": 2, "pending": [], "conflicts": ["V2__b"]}
+    runner = _runner(machines, schema=json.dumps(ahead))
     result = machines.ff_ops(runner, "update", "compute", "explorer", "--tag", "v2.0.0")
-    assert result.exit_code == 1 and message in result.output
+    assert result.exit_code == 1 and "cannot run on this database" in result.output
     assert _tags(runner) == []
 
 

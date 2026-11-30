@@ -167,7 +167,7 @@ contact nothing (`infra render`, `--dry-run`).
 | `ff-ops up [--tag]` | available | Build the whole instance: `net` → `storage` → `servers` → first-boot checks → services, each step with its preview and confirmation. Run it again after a failure. |
 | `ff-ops deploy [roles…] [--tag]` | available | Send each role its compose file, configuration and `.env`, pull the images and start the containers, in the order db → compute → explorer, checking each role before the next one (see "Deploying the services"). |
 | `ff-ops status [--json]` | available | One table: VMs, containers, deployed version (on the db, the schema), configuration drift, disk usage; then the last nightly sync (an old one is only a warning if alerts were waiting, or after a week) and the certificate expiry. Exit status 1 when something is in error. |
-| `ff-ops update [roles…] [--tag]` | available | Update to an image tag and to the files of `deploy/`: plan and diff, checks, then `db` → `compute` → `explorer`. A machine that fails its health checks goes back to its previous image and files. Refused when the target migrates the database. |
+| `ff-ops update [roles…] [--tag]` | available | Update to an image tag and to the files of `deploy/`: plan and diff, checks, then `db` → `compute` → `explorer`. A machine that fails its health checks goes back to its previous image and files. When the target migrates the database, a snapshot of its volume is taken first (see "Database migrations"). |
 | `ff-ops rollback [roles…] [--to]` | available | Go back to the deployment before the last change, image and files together. |
 | `ff-ops vm upgrade <role>` | available | Stop the services, install every package update, reboot if needed, start and check the services. |
 | `ff-ops config edit / diff / push / history / rollback` | available | Change the production fink-fat configuration: diff with the machines, risky parameters announced, validation by the deployed engine image, then deployment of the machines that differ. |
@@ -364,13 +364,16 @@ The Postgres schema is migrated by refinery (see the
 [`fink-fat-sql` README](../crates/fink-fat-sql/README.md)). The migrations are
 compiled into the `fink-fat` binary, and a binary refuses to run against a database that
 holds a migration it does not know. A migration therefore cannot be undone by rolling
-back the image. `ff-ops update` refuses a target with pending migrations for now. It will:
+back the image. When the target has pending migrations, `ff-ops update`:
 
-1. announce them in its plan;
-2. stop the stream and Postgres cleanly;
-3. take a Cinder snapshot of the database volume;
-4. migrate;
-5. restart the services.
+1. announces them in its plan;
+2. stops the stream and Postgres cleanly;
+3. takes a Cinder snapshot of the database volume;
+4. starts Postgres and migrates, with the new image;
+5. deploys the new version.
+
+A failure up to step 4 starts the previous version again (see
+[Migrations](DEPLOYMENT.md#migrations)).
 
 Rolling back past a migration is an explicit restore from that snapshot. It is never
 automatic. Migrations must stay compatible with the previous release (expand / contract),

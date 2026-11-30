@@ -581,7 +581,7 @@ def test_deploy_unhealthy_db_stops_before_compute(deploy_dir: Path) -> None:
     assert result.exit_code == 1
     assert "db is unhealthy: deployment stopped" in result.output
     on_compute = [c.argv[-1] for c in runner.calls if c.argv[7] != "ffat-db"]
-    checks = ("docker pull", "config check")  # change nothing
+    checks = ("docker pull", "config check", "db status")  # change nothing
     assert on_compute and all(any(check in script for check in checks) for script in on_compute)
     assert not any("cat > /opt/finkfat/deployed.json" in c.argv[-1] for c in runner.calls)
 

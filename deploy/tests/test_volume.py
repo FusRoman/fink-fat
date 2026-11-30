@@ -9,10 +9,12 @@ from finkfat_ops.naming import Role
 from finkfat_ops.openstack import OpenStackCli
 from finkfat_ops.volume import (
     ORPHAN,
+    Quota,
     SnapshotInfo,
     VolumeInfo,
     list_by_name_command,
     management,
+    parse_quotas,
     parse_snapshot_list,
     parse_volume_list,
     premigrate_target,
@@ -116,3 +118,16 @@ def test_only_old_premigrate_snapshots_are_prunable() -> None:
 def test_snapshots_are_deleted_by_id() -> None:
     argv = snapshot_delete_command(CLI, "s1").argv
     assert argv[3:] == ("volume", "snapshot", "delete", "s1")
+
+
+def test_quotas_are_read_and_compared() -> None:
+    rows = [
+        {"Resource": "snapshots", "Limit": 20, "In Use": 18, "Reserved": 1},
+        {"Resource": "gigabytes", "Limit": -1, "In Use": 5, "Reserved": 0},
+        {"Resource": "odd", "Limit": None, "In Use": "N/A", "Reserved": 0},
+    ]
+    snapshots, gigabytes = parse_quotas(rows)
+    assert snapshots == Quota("snapshots", 20, 19)
+    assert snapshots.has_room(1) and not snapshots.has_room(2)
+    assert gigabytes.has_room(10**9)
+    assert parse_quotas(None) == []
