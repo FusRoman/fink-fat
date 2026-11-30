@@ -113,12 +113,12 @@ def test_meminfo_and_postgres_settings() -> None:
 
 
 def test_every_compose_variable_is_provided(deploy_dir: Path) -> None:
-    deployment = _deployment(deploy_dir)
     for role in Role:
         text = (deploy_dir / "compose" / f"{role}.yml").read_text(encoding="utf-8")
         compose = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
         used = set(re.findall(r"(?<!\$)\$\{([A-Z_]+)\}", compose))
-        provided = set(role_env(role, deployment, "v1.0.0", 32 * 1024**3))
+        bundle = _bundle(deploy_dir, role)
+        provided = set(re.findall(r"^([A-Z_]+)=", bundle.env, re.MULTILINE))
         assert used <= provided, f"{role}: {used - provided} missing from its .env"
 
 
@@ -281,7 +281,7 @@ def test_failed_check_writes_no_record(deploy_dir: Path) -> None:
     findings = deploy_role(_context(deploy_dir, runner), Role.COMPUTE)
     assert findings[0].level == Level.ERROR
     assert findings[0].fix == "ff-ops logs compute"
-    assert not any("deployed.json" in call.argv[-1] for call in runner.calls)
+    assert not any("cat > /opt/finkfat/deployed.json" in c.argv[-1] for c in runner.calls)
 
 
 def test_explorer_is_checked_from_outside(deploy_dir: Path) -> None:

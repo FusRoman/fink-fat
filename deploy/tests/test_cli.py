@@ -474,7 +474,7 @@ def test_deploy_unhealthy_db_stops_before_compute(deploy_dir: Path) -> None:
     assert result.exit_code == 1
     assert "db is unhealthy: deployment stopped" in result.output
     assert {c.argv[7] for c in runner.calls} == {"ffat-db"}
-    assert not any("deployed.json" in c.argv[-1] for c in runner.calls)
+    assert not any("cat > /opt/finkfat/deployed.json" in c.argv[-1] for c in runner.calls)
 
 
 def test_logs_and_tunnel_are_interactive(deploy_dir: Path) -> None:

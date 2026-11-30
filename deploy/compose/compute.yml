@@ -10,6 +10,9 @@ services:
     # resumes from its Kafka offsets on the next start.
     stop_signal: SIGTERM
     stop_grace_period: 10m
+    # Fingerprint of config/: a changed configuration recreates the container.
+    labels:
+      finkfat.config: ${FFAT_CONFIG}
     environment:
       FINK_FAT_DATABASE_URL: ${FINK_FAT_DATABASE_URL}
       FINK_FAT_KAFKA_PASSWORD: ${FINK_FAT_KAFKA_PASSWORD}

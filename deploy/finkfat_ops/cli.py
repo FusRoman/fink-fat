@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -16,11 +16,13 @@ from typing import Annotated, NoReturn
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from finkfat_ops import access as access_ops
 from finkfat_ops import deploy as deploy_ops
 from finkfat_ops import doctor as doctor_ops
+from finkfat_ops import fink_config as fink_config_ops
 from finkfat_ops import images as images_ops
 from finkfat_ops import infra as infra_ops
 from finkfat_ops import naming
@@ -63,7 +65,8 @@ app = typer.Typer(
     add_completion=False,
 )
 config_app = typer.Typer(
-    help="Validate and inspect the deployment configuration.", no_args_is_help=True
+    help="Deployment configuration: check. fink-fat's: edit, diff, push, history, rollback.",
+    no_args_is_help=True,
 )
 app.add_typer(config_app, name="config")
 infra_app = typer.Typer(
@@ -150,9 +153,9 @@ _LEVEL_STYLE = {Level.OK: "[green]✔[/]", Level.WARN: "[yellow]⚠[/]", Level.E
 def _print_findings(findings: list[Finding]) -> None:
     """Print findings, each followed by its fix when there is one."""
     for finding in findings:
-        console.print(f"{_LEVEL_STYLE[finding.level]} {finding.message}")
+        console.print(f"{_LEVEL_STYLE[finding.level]} {escape(finding.message)}")
         if finding.fix and finding.level != Level.OK:
-            console.print(f"    → {finding.fix}", style="dim")
+            console.print(f"    → {escape(finding.fix)}", style="dim")
 
 
 def _deployment_table(deployment: Deployment) -> Table:
@@ -703,7 +706,306 @@ def init(
         raise typer.Exit(code=1)
 
 
+# ---------------------------------------------------------------------- fink-fat config
+
+
+@dataclass(frozen=True)
+class _ConfigState:
+    """What the ``config`` commands compare: ``deploy/`` and the machines."""
+
+    deployment: Deployment
+    ssh_config: Path
+    local: dict[str, bytes]
+    deployed: dict[Role, fink_config_ops.Deployed]
+
+    @property
+    def tags(self) -> dict[Role, str]:
+        """Image tag running on each machine (``images.tag`` if never deployed)."""
+        default = self.deployment.infra.images.tag
+        return {r: d.record.tag if d.record else default for r, d in self.deployed.items()}
+
+
+def _config_state(app_ctx: AppContext) -> _ConfigState:
+    """Read the local configuration files, and those of the machines (one ssh call each)."""
+    deployment = load_deployment(app_ctx.paths)
+    local = fink_config_ops.local_config(app_ctx.paths)
+    config = _ssh_config(app_ctx, refresh=False)
+    roles = [
+        role
+        for role in deploy_ops.ordered_roles(deployment.infra, None)
+        if role in fink_config_ops.CONFIG_ROLES
+    ]
+    if Role.COMPUTE not in roles:
+        raise ValueError("the compute is disabled in infra.yaml: it holds the configuration")
+    deployed = {r: fink_config_ops.fetch_files(app_ctx.runner, config, r) for r in roles}
+    missing = [str(role) for role, found in deployed.items() if found.record is None]
+    if missing and not app_ctx.dry_run:
+        raise ValueError(f"never deployed: {', '.join(missing)} (run ff-ops deploy first)")
+    return _ConfigState(deployment, config, local, deployed)
+
+
+def _print_diff(lines: list[str]) -> None:
+    """Print diff lines, coloured."""
+    for line in lines:
+        style = {"+": "green", "-": "red", "@": "cyan"}.get(line[:1], "")
+        console.print(line, style=style, markup=False, highlight=False)
+
+
+def _print_config_diff(state: _ConfigState, wanted: Mapping[str, bytes]) -> list[Role]:
+    """Print the configuration diff of every machine; return those that differ."""
+    changed = fink_config_ops.changed_roles(wanted, state.deployed, state.deployed)
+    for role in changed:
+        wanted_files = fink_config_ops.role_config(role, wanted)
+        _print_diff(
+            fink_config_ops.unified_diff(state.deployed[role].config, wanted_files, str(role))
+        )
+    return changed
+
+
+def _check_config(app_ctx: AppContext, state: _ConfigState, wanted: Mapping[str, bytes]) -> bool:
+    """Check a configuration (locally, its risks, then on the compute); print the findings.
+
+    Returns
+    -------
+    bool
+        Whether nothing is in error.
+    """
+    findings = fink_config_ops.local_findings(wanted)
+    # No point in asking a machine about files already known to be wrong.
+    if not findings:
+        compute = state.deployed[Role.COMPUTE]
+        findings += fink_config_ops.risk_findings(compute.config, wanted)
+        tag, registry = state.tags[Role.COMPUTE], state.deployment.infra.images.registry
+        result = app_ctx.runner.run(
+            fink_config_ops.validate_command(state.ssh_config, registry, tag, wanted), check=False
+        )
+        findings.append(fink_config_ops.validation_finding(tag, result))
+    _print_findings(findings)
+    return all(f.level != Level.ERROR for f in findings)
+
+
+def _apply_config(
+    app_ctx: AppContext, state: _ConfigState, wanted: Mapping[str, bytes], *, yes: bool
+) -> None:
+    """Show, check, confirm and deploy a configuration, on the machines that differ only."""
+    changed = _print_config_diff(state, wanted)
+    if not changed:
+        console.print("[green]✔[/] every machine already has this configuration")
+        return
+    if not _check_config(app_ctx, state, wanted):
+        raise ValueError("invalid configuration: nothing was sent")
+    console.print(f"restarts fink-fat on: {', '.join(changed)} (images unchanged)")
+    if not yes and not app_ctx.dry_run and not app_ctx.confirm("Proceed?"):
+        raise infra_ops.InfraError("cancelled")
+    context = _deploy_context(
+        app_ctx, state.deployment, state.ssh_config, state.deployment.infra.images.tag
+    )
+    overrides = {role: fink_config_ops.role_config(role, wanted) for role in changed}
+    if not _deploy_roles(context, overrides, state.tags):
+        console.print("    → ff-ops config rollback", style="dim")
+        raise typer.Exit(code=1)
+
+
+@config_app.command("diff")
+def config_diff(ctx: typer.Context) -> None:
+    """Compare the fink-fat configuration of deploy/ with what the machines have.
+
+    Example: ff-ops config diff
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        state = _config_state(app_ctx)
+        if not _print_config_diff(state, state.local):
+            console.print("[green]✔[/] the machines have the configuration of deploy/")
+
+
+@config_app.command("edit")
+def config_edit(
+    ctx: typer.Context,
+    file: Annotated[
+        fink_config_ops.ConfigFile, typer.Argument(help="Which file (engine, stream).")
+    ],
+    editor: Annotated[
+        str | None,
+        typer.Option(
+            "--editor", "-e", help="Editor to use, e.g. code (default: $VISUAL, $EDITOR, vi)."
+        ),
+    ] = None,
+) -> None:
+    """Open a configuration file in an editor, then check it and show what would change.
+
+    The checks start once the file is closed in the editor. Nothing is sent to the machines:
+    ff-ops config push does it.
+
+    Examples: ff-ops config edit engine    ·    ff-ops config edit engine -e code
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        path = file.local_path(app_ctx.paths)
+        app_ctx.runner.run(fink_config_ops.editor_command(path, os.environ, editor))
+        state = _config_state(app_ctx)
+        if not _print_config_diff(state, state.local):
+            console.print("[green]✔[/] the machines already have this configuration")
+            return
+        if not _check_config(app_ctx, state, state.local):
+            raise ValueError(f"fix it with: ff-ops config edit {file}")
+        console.print("    next: ff-ops config push", style="dim")
+
+
+@config_app.command("push")
+def config_push(
+    ctx: typer.Context,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation.")] = False,
+) -> None:
+    """Send the fink-fat configuration of deploy/ to the machines that have another one.
+
+    Shown as a diff, checked (YAML, risky parameters, `fink-fat config check`) and confirmed
+    first. The image tags do not change; a new compose file of deploy/ is sent along.
+
+    Example: ff-ops config push
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        state = _config_state(app_ctx)
+        _apply_config(app_ctx, state, state.local, yes=yes)
+
+
+def _history_table(entries: list[fink_config_ops.Deployed]) -> Table:
+    """Render deployments, newest first, each with what it changed from the one before."""
+    table = Table(title="configuration deployed on the compute")
+    # An entry is named after its date (UTC): it must stay whole, to be copied.
+    table.add_column("entry (UTC date)", no_wrap=True)
+    table.add_column("images")
+    table.add_column("changed parameters", overflow="fold")
+    for index, entry in enumerate(entries):
+        if index + 1 < len(entries):
+            changes = fink_config_ops.config_changes(entries[index + 1].config, entry.config)
+            changed = "\n".join(changes) or "—"
+        else:
+            changed = "(oldest kept)"
+        record = entry.record
+        table.add_row(
+            entry.name or "running",
+            record.tag if record else "—",
+            escape(changed),
+        )
+    return table
+
+
+@config_app.command("history")
+def config_history(
+    ctx: typer.Context,
+    entry: Annotated[
+        str | None,
+        typer.Argument(help="Show the diff from this entry to what runs now."),
+    ] = None,
+) -> None:
+    """List the deployments kept on the compute, with the parameters each one changed.
+
+    With an entry: the full diff from that entry to what runs now.
+
+    Examples: ff-ops config history    ·    ff-ops config history 20260102T030405Z
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        config = _ssh_config(app_ctx, refresh=False)
+        running = fink_config_ops.fetch_files(app_ctx.runner, config, Role.COMPUTE)
+        history = fink_config_ops.fetch_history(app_ctx.runner, config, Role.COMPUTE)
+        if entry is None:
+            # Until the next deployment, the running one has no copy in the history; after a
+            # failed deployment it has one, which then differs from the files in place.
+            console.print(_history_table([running, *history]))
+            return
+        chosen = fink_config_ops.find_entry(history, entry)
+        lines = fink_config_ops.unified_diff(chosen.config, running.config, entry)
+        _print_diff(lines)
+        if not lines:
+            console.print("[green]✔[/] same configuration as what runs now")
+
+
+@config_app.command("rollback")
+def config_rollback(
+    ctx: typer.Context,
+    to: Annotated[
+        str | None,
+        typer.Option(help="History entry to restore (default: the last different one)."),
+    ] = None,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation.")] = False,
+) -> None:
+    """Restore an earlier fink-fat configuration on the machines (images unchanged).
+
+    The files of deploy/ are left as they are: ff-ops status then shows a drift, until they
+    are fixed and pushed. A rollback does not undo what the tracker did in between.
+
+    Examples: ff-ops config rollback    ·    ff-ops config rollback --to 20260102T030405Z
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        state = _config_state(app_ctx)
+        history = fink_config_ops.fetch_history(app_ctx.runner, state.ssh_config, Role.COMPUTE)
+        current = state.deployed[Role.COMPUTE].config
+        target = fink_config_ops.rollback_target(history, current, to)
+        console.print(f"configuration of the deployment [bold]{target.name}[/]")
+        _apply_config(app_ctx, state, target.config, yes=yes)
+        if target.config != state.local:
+            console.print(
+                "[yellow]⚠[/] deploy/config differs from what now runs: fix it, then "
+                "ff-ops config push"
+            )
+
+
 # ------------------------------------------------------------------- deploy, logs, tunnel
+
+
+def _deploy_context(
+    app_ctx: AppContext, deployment: Deployment, config: Path, tag: str
+) -> deploy_ops.DeployContext:
+    """Build what ``deploy_role`` needs."""
+    return deploy_ops.DeployContext(
+        deployment=deployment,
+        paths=app_ctx.paths,
+        ssh_config=config,
+        runner=app_ctx.runner,
+        tag=tag,
+        now=lambda: datetime.now(UTC),
+        echo=lambda line: console.print(line, style="dim", markup=False),
+        dry_run=app_ctx.dry_run,
+    )
+
+
+def _deploy_roles(
+    context: deploy_ops.DeployContext,
+    overrides: Mapping[Role, Mapping[str, bytes]],
+    tags: Mapping[Role, str] | None = None,
+) -> bool:
+    """Deploy roles in the given order, stopping at the first unhealthy one.
+
+    Parameters
+    ----------
+    context : deploy_ops.DeployContext
+        Configuration, runner and options.
+    overrides : Mapping[Role, Mapping[str, bytes]]
+        Roles to deploy, in order, with the file contents replacing those of ``deploy/``.
+    tags : Mapping[Role, str] | None
+        Image tag of each role, when it is not the context's.
+
+    Returns
+    -------
+    bool
+        Whether every role is healthy.
+    """
+    for role, files in overrides.items():
+        console.print(f"[bold]{role}[/]")
+        # The 9 steps of one role (see the module docstring of deploy.py).
+        own = dataclasses.replace(context, tag=(tags or {}).get(role, context.tag))
+        findings = deploy_ops.deploy_role(own, role, files)
+        _print_findings(findings)
+        # A role in error stops here: deploying the compute against a db that does not
+        # answer, or the explorer without its database, would only add failures.
+        if any(f.level == Level.ERROR for f in findings):
+            console.print(f"[red]✘[/] {role} is unhealthy: deployment stopped")
+            return False
+    return True
 
 
 @app.command("deploy")
@@ -749,27 +1051,8 @@ def deploy(
             raise infra_ops.InfraError("cancelled")
         # Everything deploy_role needs; app_ctx.runner decides whether the commands are
         # really run (SubprocessRunner), only printed (--dry-run) or faked (tests).
-        context = deploy_ops.DeployContext(
-            deployment=deployment,
-            paths=app_ctx.paths,
-            ssh_config=config,
-            runner=app_ctx.runner,
-            tag=chosen,
-            now=lambda: datetime.now(UTC),
-            echo=lambda line: console.print(line, style="dim", markup=False),
-            dry_run=app_ctx.dry_run,
-        )
-        for role in ordered:
-            console.print(f"[bold]{role}[/]")
-            # The 9 steps of one role (see the module docstring of deploy.py).
-            findings = deploy_ops.deploy_role(context, role)
-            _print_findings(findings)
-            # A role in error stops here: deploying the compute against a db that does not
-            # answer, or the explorer without its database, would only add failures.
-            if any(f.level == Level.ERROR for f in findings):
-                failed = True
-                console.print(f"[red]✘[/] {role} is unhealthy: deployment stopped")
-                break
+        context = _deploy_context(app_ctx, deployment, config, chosen)
+        failed = not _deploy_roles(context, {role: {} for role in ordered})
     if failed:
         raise typer.Exit(code=1)
 

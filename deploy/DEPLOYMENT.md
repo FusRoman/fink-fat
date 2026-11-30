@@ -33,7 +33,8 @@ A *bundle* is everything a role needs to run, gathered on the workstation and se
 | `config/engine_config.yaml` | | ✔ | ✔ | `deploy/config/engine_config.yaml` (versioned) |
 | `config/stream.yaml` | | ✔ | | `deploy/config/stream.yaml` (**local**, gitignored) |
 | `Caddyfile` | | | ✔ | generated from `explorer_domain` (`infra.local.yaml`) |
-| `.env` | ✔ | ✔ | ✔ | generated from `infra.yaml` and `secrets.env` |
+| `.env` | ✔ | ✔ | ✔ | generated from `infra.yaml`, `secrets.env` and the content of the mounted files |
+| `history/` | ✔ | ✔ | ✔ | the last 10 deployments that passed their checks, without `.env` |
 | `deployed.json` | ✔ | ✔ | ✔ | written after a successful deployment |
 
 ### Versioned, local and generated files
@@ -62,8 +63,12 @@ Each role gets only the variables its containers need:
 | Role | Variables |
 | --- | --- |
 | db | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_BIND_IP`, `PG_*` (Postgres settings sized from the VM's memory) |
-| compute | `FFAT_REGISTRY`, `FFAT_TAG`, `FINK_FAT_DATABASE_URL`, `FINK_FAT_KAFKA_PASSWORD` |
-| explorer | `FFAT_REGISTRY`, `FFAT_TAG`, `DATABASE_URL`, `PGADMIN_EMAIL`, `PGADMIN_PASSWORD` |
+| compute | `FFAT_REGISTRY`, `FFAT_TAG`, `FFAT_CONFIG`, `FINK_FAT_DATABASE_URL`, `FINK_FAT_KAFKA_PASSWORD` |
+| explorer | `FFAT_REGISTRY`, `FFAT_TAG`, `FFAT_CONFIG`, `FFAT_CADDYFILE`, `DATABASE_URL`, `PGADMIN_EMAIL`, `PGADMIN_PASSWORD` |
+
+`FFAT_CONFIG` and `FFAT_CADDYFILE` are fingerprints of the mounted files, set as labels of the
+containers that read them. Docker Compose compares definitions, not the content of mounted
+files: without these labels, a new configuration would not restart anything.
 
 Docker Compose reads the `.env` next to `compose.yml` and replaces every `${VARIABLE}` of the
 compose file with its value. Values are single-quoted, so Compose takes them literally (a `$`
@@ -136,7 +141,8 @@ ff-ops deploy [roles…] [--tag <tag>]
   "Proceed?"
   for each role, in the order db → compute → explorer:
     1. read the versioned and local files
-    2. ssh: create /opt/finkfat; on the compute, give /srv/finkfat to UID 10001
+    2. ssh: create /opt/finkfat; on the compute, give /srv/finkfat to UID 10001;
+       copy the running deployment to history/
     3. ssh: read the memory (db only, to size Postgres)
     4. build the bundle and its .env, in memory
     5. ssh: unpack the bundle (archive on stdin)
@@ -147,7 +153,7 @@ ff-ops deploy [roles…] [--tag <tag>]
   a role in error stops the loop: the next roles are not touched
 ```
 
-`docker compose up -d` recreates only the containers whose image or configuration changed:
+`docker compose up -d` recreates only the containers whose image, definition or mounted configuration changed:
 redeploying with nothing changed restarts nothing.
 
 | Role | Health check |
@@ -212,15 +218,46 @@ The full sequence (stop, snapshot, migrate, restore on failure) is planned as
 
 ### Change the fink-fat configuration
 
-| File | Then |
-| --- | --- |
-| `config/engine_config.yaml` | `pdm run ff-ops deploy compute explorer` (both must use the same file) |
-| `config/stream.yaml` (local) | `pdm run ff-ops deploy compute` |
+```bash
+pdm run ff-ops config edit engine     # or stream: opens $EDITOR (-e code: VS Code), then checks, diff
+pdm run ff-ops config diff            # deploy/config compared with the machines
+pdm run ff-ops config push            # diff, checks, confirmation, then deployment
+pdm run ff-ops config history         # last deployments and the parameters each one changed
+pdm run ff-ops config history <entry> # full diff from that deployment to what runs now
+pdm run ff-ops config rollback        # back to the last different configuration
+```
 
+`push` deploys the machines that have another configuration, with the image tag they already
+run: `engine_config.yaml` goes to the compute and the explorer (always the same file on both),
+`stream.yaml` to the compute. Before anything is sent:
+
+1. the files must be valid YAML, and keep the paths set by the containers' mounts;
+2. a change of a *risky* parameter is announced with its consequence;
+3. the deployed engine image runs `fink-fat config check` on the compute, in a container without
+   network: an unknown key or an invalid value is refused. An image older than that command
+   only gives a warning.
+
+| Risky parameters | Consequence |
+| --- | --- |
+| `kalman_shared_context` | The saved states were propagated with the previous dynamical model. |
+| `kfbank_config.slope_parameter_g` | The saved absolute magnitudes used the previous value. |
+| `kfbank_config`: `cap_schedule`, `weight_floor`, `min_hypotheses`, `merge_position_au`, `likelihood_window` | Applied to every live lineage: pruned hypotheses cannot be recovered. |
+| `advance_params`: `max_lineage_lifetime_nights`, `stale_llr_floor`, `hard_stale_nights`, `archive_min_real_updates`, `branch_cap`, `n_scan` | Applied to every live lineage: purged or pruned branches cannot be recovered. |
+| `source.group_id`, `source.topics`, `source.bootstrap_servers` (stream) | The committed offsets no longer apply: the stream restarts from the oldest alert retained, and drops alerts of closed nights. |
+| `ingest`, `clock` (stream) | The open night is replayed, or closed, with the new settings. |
+| `source.kind`, `database` (stream) | Another source, or another use of Postgres. |
+
+`rollback` reads the history of the compute (`--to <entry>` picks one) and leaves the files of
+`deploy/config` as they are: `status` reports a drift until they are fixed and pushed. It
+restores a configuration, not the tracking state: what the tracker pruned or closed in between
+stays so.
+
+Restarting the stream during a night is safe, but the open night is then replayed from its
+journal with the new configuration.
+
+- `config push` sends the whole bundle, so a modified compose file is deployed with it.
 - Keep `storage_path: /data/storage` in `config/engine_config.yaml`: it is where the compute's
   data volume is mounted.
-- Some engine parameters change the meaning of the existing snapshot (for instance the
-  geometry of the buckets). Review such a change before deploying it.
 - A new `group_id` in `stream.yaml` starts a new consumer group, which begins at the oldest
   alert still retained by Fink.
 

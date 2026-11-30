@@ -68,6 +68,7 @@ spread over three machines:
 | [`finkfat_ops/infra.py`](finkfat_ops/infra.py) | Stack orchestration: render, preview, guard, confirmation, apply. |
 | [`finkfat_ops/access.py`](finkfat_ops/access.py) | Source ranges allowed to SSH into the bastion (stable and dynamic). |
 | [`finkfat_ops/deploy.py`](finkfat_ops/deploy.py) | Per-role bundles (compose file, configuration, Caddyfile, `.env`), their upload, `docker compose pull/up`, health checks, deployment record. |
+| [`finkfat_ops/fink_config.py`](finkfat_ops/fink_config.py) | Changes of the fink-fat configuration: diff with the machines, risky parameters, validation by the engine image, history and rollback. |
 | [`finkfat_ops/status.py`](finkfat_ops/status.py) | State of the instance: collection over SSH, parsing, warnings. |
 | [`finkfat_ops/doctor.py`](finkfat_ops/doctor.py) | Workstation diagnosis: tools, files, cloud endpoints, SSH key, public IP. |
 | [`finkfat_ops/cli.py`](finkfat_ops/cli.py) | Typer command-line interface (wiring only). |
@@ -165,7 +166,7 @@ contact nothing (`infra render`, `--dry-run`).
 | `ff-ops deploy [roles…] [--tag]` | available | Send each role its compose file, configuration and `.env`, pull the images and start the containers, in the order db → compute → explorer, checking each role before the next one (see "Deploying the services"). |
 | `ff-ops status [--json]` | available | One table: VMs, containers, deployed version, configuration drift, disk usage; then the last nightly sync and the certificate expiry. Exit status 1 when something is in error. The schema version comes with `update`. |
 | `ff-ops update / rollback` | planned | Deploy an image tag or changed configuration in the safe order `db` → `compute` → `explorer`, with health checks and automatic rollback. |
-| `ff-ops config edit / diff / push` | planned | Change the production fink-fat configuration files, validated by `fink-fat config check` from the target image before anything is deployed. |
+| `ff-ops config edit / diff / push / history / rollback` | available | Change the production fink-fat configuration: diff with the machines, risky parameters announced, validation by the deployed engine image, then deployment of the machines that differ. |
 | `ff-ops volume list / snapshot` | available | List the data volumes (size, status, attachment, created or adopted by the storage stack, or orphan); take a Cinder snapshot of a role's data volume, even while attached. |
 | `ff-ops ssh <role> [-- command]` | available | Open a shell on a machine through the bastion, or run a command. `--refresh` rewrites `.state/ssh_config` from the servers stack. |
 | `ff-ops init [roles…]` | available | Wait for cloud-init on each machine (bastion first), then check Docker, the data volume mount and the clock synchronisation. |

@@ -6,6 +6,7 @@ Each role receives one *bundle* in ``/opt/finkfat`` on its VM:
 * ``config/`` — the production fink-fat configuration (compute and explorer);
 * ``Caddyfile`` — generated from ``explorer_domain`` (explorer);
 * ``.env`` — mode ``600``, only the variables and secrets this role needs;
+* ``history/`` — the last deployments that passed their health checks, without ``.env``;
 * ``deployed.json`` — written last, once the health checks pass: tag, configuration
   fingerprint and date of the running deployment (read by ``ff-ops status``).
 
@@ -25,7 +26,8 @@ How one ``ff-ops deploy`` unfolds (``cli.deploy`` → :func:`deploy_role` per ro
       for each role:
         deploy_role
           1. read deploy/compose/<role>.yml and deploy/config/*      (static_files, read_files)
-          2. ssh: create /opt/finkfat (+ chown of the compute data)  (prepare_command)
+          2. ssh: create /opt/finkfat (+ chown of the compute data),
+             keep a copy of the running deployment in history/       (prepare_command)
           3. ssh: read /proc/meminfo — db only                       (memory_command)
           4. build the bundle and its .env, pack it                  (build_bundle, pack)
           5. ssh: unpack the archive received on stdin               (upload_command)
@@ -85,6 +87,18 @@ POSTGRES_PORT = 5432
 
 PGADMIN_EMAIL = "admin@example.org"
 """pgAdmin login name (only a login: pgAdmin requires the form of an e-mail address)."""
+
+HISTORY_DIR = "history"
+"""Directory of :data:`REMOTE_DIR` holding the earlier deployments, one entry per date."""
+
+HISTORY_LENGTH = 10
+"""Earlier deployments kept on every machine."""
+
+PARTIAL_SUFFIX = ".tmp"
+"""Suffix of a history entry being written."""
+
+ARCHIVED_FILES = f"compose.yml config Caddyfile {RECORD_FILE}"
+"""Bundle files kept in the history, as a shell word list: never the ``.env``."""
 
 DEPLOYMENT_ORDER = (Role.DB, Role.COMPUTE, Role.EXPLORER)
 """Safe order: the database first, then its writer, then its reader."""
@@ -366,6 +380,25 @@ def role_env(
     }
 
 
+def content_env(files: Mapping[str, bytes]) -> dict[str, str]:
+    """List the ``.env`` variables identifying the content of the mounted files (pure).
+
+    Docker Compose recreates a container when its definition changes, never when only the
+    content of a mounted file does: a new configuration would stay unread. The compose files
+    therefore carry these fingerprints as labels, so that a new content is a new definition.
+
+    Returns
+    -------
+    dict[str, str]
+        ``FFAT_CONFIG`` (files of ``config/``) and ``FFAT_CADDYFILE``, each only when the
+        bundle has such files.
+    """
+    config = {name: content for name, content in files.items() if name.startswith("config/")}
+    caddyfile = {name: content for name, content in files.items() if name == "Caddyfile"}
+    variables = {"FFAT_CONFIG": config, "FFAT_CADDYFILE": caddyfile}
+    return {key: config_fingerprint(group) for key, group in variables.items() if group}
+
+
 def render_env(values: Mapping[str, str]) -> str:
     """Write ``.env`` text for Docker Compose (pure).
 
@@ -438,20 +471,26 @@ def build_bundle(
         Memory of the db machine (db only).
     """
     files = {**versioned, **generated_files(role, deployment)}
-    env = render_env(role_env(role, deployment, tag, memory_bytes))
+    env = render_env({**role_env(role, deployment, tag, memory_bytes), **content_env(files)})
     return Bundle(role=role, tag=tag, files=files, env=env)
 
 
 def pack(bundle: Bundle) -> str:
-    """Pack a bundle into a base64-encoded ``.tar.gz`` (pure and reproducible).
+    """Pack a bundle into a base64-encoded ``.tar.gz``, see :func:`pack_files` (pure)."""
+    return pack_files(bundle.files, bundle.env)
+
+
+def pack_files(files: Mapping[str, bytes], env: str | None = None) -> str:
+    """Pack files, and a ``.env`` if given, into a base64 ``.tar.gz`` (pure, reproducible).
 
     Files get mode ``644``, the ``.env`` mode ``600``; dates and owners are zeroed, so the
-    same bundle always gives the same archive.
+    same content always gives the same archive.
     """
     # (path in /opt/finkfat, content, mode). Sorted, so the archive does not depend on the
     # order the files were collected in.
-    entries = [(name, content, 0o644) for name, content in sorted(bundle.files.items())]
-    entries.append((ENV_FILE, bundle.env.encode(), 0o600))  # secrets: owner only
+    entries = [(name, content, 0o644) for name, content in sorted(files.items())]
+    if env is not None:
+        entries.append((ENV_FILE, env.encode(), 0o600))  # secrets: owner only
     # The archive is built in memory: nothing is written on the workstation, so the
     # secrets of the .env never land in a local file.
     buffer = io.BytesIO()
@@ -566,8 +605,30 @@ def memory_command(config: Path, role: Role) -> Command:
     return _remote(config, role, "cat /proc/meminfo")
 
 
+def archive_script(directory: str = REMOTE_DIR) -> str:
+    """Return the shell script keeping a copy of the running deployment (pure).
+
+    Run before a bundle is replaced: the deployment described by ``deployed.json`` (hence one
+    that passed its health checks) is copied to ``history/<date of deployed.json>``, unless
+    it is already there. After a failed deployment the copy exists already, so the files of
+    the failed one never overwrite it. Only :data:`HISTORY_LENGTH` entries are kept.
+    """
+    return (
+        f"cd {shlex.quote(directory)} && if [ -f {RECORD_FILE} ]; then "
+        f"d={HISTORY_DIR}/$(date -u -r {RECORD_FILE} +%Y%m%dT%H%M%SZ); "
+        f'if [ ! -d "$d" ]; then install -d -m 700 {HISTORY_DIR} && '
+        f'rm -rf "$d{PARTIAL_SUFFIX}" && mkdir "$d{PARTIAL_SUFFIX}" && '
+        f'cp -rp $(ls -d {ARCHIVED_FILES} 2>/dev/null) "$d{PARTIAL_SUFFIX}"/ && '
+        # Renamed once complete: an interrupted copy is never taken for an entry.
+        f'mv "$d{PARTIAL_SUFFIX}" "$d"; fi && '
+        f"(cd {HISTORY_DIR} && ls -1 | sort | head -n -{HISTORY_LENGTH} | xargs -r rm -rf); fi"
+    )
+
+
 def prepare_command(config: Path, role: Role, infra: InfraConfig) -> Command:
     """Create :data:`REMOTE_DIR`, owned by the SSH user, and set the data owner (pure).
+
+    The running deployment is then kept in the history (:func:`archive_script`).
 
     On the compute, the data volume is given to the engine image's user
     (:data:`ENGINE_UID`). It is done here rather than at first boot: changing a VM's
@@ -583,6 +644,7 @@ def prepare_command(config: Path, role: Role, infra: InfraConfig) -> Command:
         # The stream runs as UID 10001 in its container and writes in /srv/finkfat
         # (mounted on /data): it must own the directory. Idempotent.
         steps.append(f"sudo chown {ENGINE_UID}:{ENGINE_UID} {shlex.quote(volume.mount)}")
+    steps.append(archive_script())
     return _remote(config, role, " && ".join(steps))
 
 
@@ -729,7 +791,9 @@ def _memory_bytes(context: DeployContext, role: Role) -> int | None:
     return DRY_RUN_MEMORY_BYTES if context.dry_run else parse_meminfo(result.stdout)
 
 
-def deploy_role(context: DeployContext, role: Role) -> list[Finding]:
+def deploy_role(
+    context: DeployContext, role: Role, overrides: Mapping[str, bytes] | None = None
+) -> list[Finding]:
     """Deploy one role: send its bundle, pull and start its services, check them.
 
     The deployment record is written only when every check passes, so ``ff-ops status``
@@ -741,6 +805,9 @@ def deploy_role(context: DeployContext, role: Role) -> list[Finding]:
         Configuration, runner and options.
     role : Role
         The machine.
+    overrides : Mapping[str, bytes] | None
+        Contents sent in place of the files of ``deploy/``, by bundle path
+        (``config rollback``).
 
     Returns
     -------
@@ -760,9 +827,10 @@ def deploy_role(context: DeployContext, role: Role) -> list[Finding]:
     deployment, config, runner = context.deployment, context.ssh_config, context.runner
 
     # 1. Read the versioned files first: a missing file fails before touching the machine.
-    versioned = read_files(static_files(role, context.paths))
+    versioned = {**read_files(static_files(role, context.paths)), **(overrides or {})}
 
-    # 2. /opt/finkfat exists and belongs to the SSH user; compute data owned by UID 10001.
+    # 2. /opt/finkfat exists and belongs to the SSH user; compute data owned by UID 10001;
+    #    the deployment about to be replaced is kept in history/.
     runner.run(prepare_command(config, role, deployment.infra))
 
     # 3. Postgres is sized from the db machine's memory (None for the other roles).
@@ -783,7 +851,8 @@ def deploy_role(context: DeployContext, role: Role) -> list[Finding]:
         )
 
     # 7. pull downloads the images named in compose.yml (tag from .env); up -d then
-    #    (re)creates only the containers whose image or configuration changed, so a
+    #    (re)creates only the containers whose image, definition or mounted configuration
+    #    changed (content_env), so a
     #    redeployment with nothing new restarts nothing. --remove-orphans drops containers
     #    of services removed from compose.yml.
     context.echo("  docker compose pull")
