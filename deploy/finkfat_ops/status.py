@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -33,6 +34,7 @@ from finkfat_ops.deploy import (
 )
 from finkfat_ops.naming import Role, server_name
 from finkfat_ops.runner import Command, CommandError, Runner
+from finkfat_ops.schema import SchemaState, conflict_finding, parse_schema, schema_script
 from finkfat_ops.ssh import ssh_command
 from finkfat_ops.vm import ServerInfo
 
@@ -54,6 +56,9 @@ TRACKING_LINES = 20
 SYNC_WARN_HOURS = 36.0
 """Age of the last nightly sync from which a warning is given (one night was missed)."""
 
+SCHEMA_TIMEOUT_S = 20
+"""Longest read of the database schema: an unreachable db must not hide the rest."""
+
 STATUS_TIMEOUT_S = 60.0
 
 
@@ -65,8 +70,9 @@ def status_script(role: Role, infra: InfraConfig) -> str:
 
     Sections: ``record`` (``deployed.json``), ``attempt`` (``attempt.json``), ``ps``
     (``docker compose ps`` as JSON), ``df`` (usage of the data volume, or of ``/``); on the
-    compute ``tracking`` (last log lines about the Kafka position and the nights); on the db
-    ``sync`` (the ``fink_fat_sync_state`` row, empty before the first nightly sync).
+    compute ``tracking`` (last log lines about the Kafka position and the nights) and
+    ``schema`` (``fink-fat db status --json``, empty for a version that does not have it); on
+    the db ``sync`` (the ``fink_fat_sync_state`` row, empty before the first nightly sync).
     """
     # One ssh call per machine instead of four: each part prints a marker line, then its
     # output; parse_sections splits the whole output back on the markers.
@@ -89,6 +95,11 @@ def status_script(role: Role, infra: InfraConfig) -> str:
         parts.append(
             f"echo '{SECTION_MARK}tracking'; grep -hE '{pattern}' "
             f"{mount}/storage/fink_fat_stream.*.log 2>/dev/null | tail -n {TRACKING_LINES}"
+        )
+        # A container of its own: it answers even if the stream refuses to start.
+        parts.append(
+            f"echo '{SECTION_MARK}schema'; "
+            f"(timeout {SCHEMA_TIMEOUT_S} sh -c {shlex.quote(schema_script())}) 2>/dev/null"
         )
     if role == Role.DB:
         # psql inside the postgres container: -A unaligned, -t no header, -F "|" field
@@ -300,6 +311,8 @@ class RoleStatus:
     attempt : DeployRecord | None
         Its ``attempt.json``: the last deployment sent, successful or not (``None`` when sent
         by an older ff-ops).
+    schema : SchemaState | None
+        The database schema, as the compute's image sees it (compute only).
     """
 
     role: Role
@@ -310,6 +323,7 @@ class RoleStatus:
     error: str | None = None
     tracking: TrackingState | None = None
     attempt: DeployRecord | None = None
+    schema: SchemaState | None = None
 
     @property
     def unfinished(self) -> bool:
@@ -337,6 +351,8 @@ class StatusReport:
         Machines whose configuration differs from ``deploy/``.
     idle : bool
         The stream runs, has consumed everything and no night is open.
+    schema : SchemaState | None
+        The database schema, when the compute could tell.
     """
 
     roles: list[RoleStatus]
@@ -345,6 +361,7 @@ class StatusReport:
     findings: list[Finding]
     drifted: list[Role] = field(default_factory=list)
     idle: bool = False
+    schema: SchemaState | None = None
 
     @property
     def healthy(self) -> bool:
@@ -373,6 +390,7 @@ def role_status(role: Role, vm_status: str, output: str | None, error: str | Non
         disk_percent=parse_disk_percent(sections.get("df", "")),
         tracking=parse_tracking(sections.get("tracking", "")),
         attempt=parse_deploy_record(sections.get("attempt", "")),
+        schema=parse_schema(sections.get("schema", "")),
     )
 
 
@@ -534,7 +552,25 @@ def build_report(
                 )
             )
     drifted = [s.role for s in statuses if has_drift(s, expected.fingerprints.get(s.role))]
-    return StatusReport(list(statuses), sync, certificate_expiry, findings, drifted, idle)
+    schema = next((s.schema for s in statuses if s.schema is not None), None)
+    if schema is not None:
+        findings += _schema_findings(schema)
+    return StatusReport(list(statuses), sync, certificate_expiry, findings, drifted, idle, schema)
+
+
+def _schema_findings(schema: SchemaState) -> list[Finding]:
+    """Report a schema that does not suit the version of the compute (pure)."""
+    if schema.conflicts:
+        return [conflict_finding("the compute's fink-fat", schema)]
+    if schema.pending:
+        return [
+            Finding(
+                Level.WARN,
+                f"the compute's fink-fat has migrations to apply: {', '.join(schema.pending)}",
+                "ff-ops logs compute stream (it applies them when it starts)",
+            )
+        ]
+    return []
 
 
 def _sync_findings(sync: SyncState, now: datetime, *, idle: bool) -> list[Finding]:

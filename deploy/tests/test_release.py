@@ -21,10 +21,9 @@ from finkfat_ops.release import (
     prefetch_finding,
     previous_deployment,
     rollback_target,
-    schema_command,
-    schema_findings,
 )
 from finkfat_ops.runner import CommandResult, FakeRunner
+from finkfat_ops.schema import schema_command
 
 UP_TO_DATE = json.dumps({"version": 1, "applied": ["V1__a"], "pending": [], "conflicts": []})
 
@@ -66,27 +65,6 @@ def test_a_deployment_that_failed_is_completed_even_with_the_same_files() -> Non
 
 
 # ------------------------------------------------------------------------------ checks
-
-
-def test_schema_decides_whether_the_image_may_run() -> None:
-    (ok,) = schema_findings("v2", CommandResult(stdout=UP_TO_DATE))
-    assert ok.level == Level.OK and "V1" in ok.message
-    pending = {"version": 1, "applied": [], "pending": ["V2__b"], "conflicts": []}
-    (migrates,) = schema_findings("v2", CommandResult(stdout=json.dumps(pending)))
-    assert migrates.level == Level.ERROR and "V2__b" in migrates.message
-    ahead = {"version": 2, "applied": [], "pending": [], "conflicts": ["V2__b is unknown"]}
-    (conflict,) = schema_findings("v1", CommandResult(stdout=json.dumps(ahead)))
-    assert conflict.level == Level.ERROR and "cannot run" in conflict.message
-    old = CommandResult(returncode=2, stderr="error: unrecognized subcommand 'db'")
-    assert schema_findings("v1", old)[0].level == Level.WARN
-    down = CommandResult(returncode=1, stderr="connection refused")
-    assert schema_findings("v2", down)[0].level == Level.ERROR
-    assert schema_findings("v2", CommandResult(stdout="garbage"))[0].level == Level.ERROR
-
-
-def test_schema_is_read_with_the_target_image() -> None:
-    script = schema_command(Path("/c"), "v2").argv[-1]
-    assert "FFAT_TAG=v2 docker compose run --rm -T --no-deps stream db status --json" in script
 
 
 def test_prefetch_failure_names_the_tag() -> None:

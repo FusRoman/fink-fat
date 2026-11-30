@@ -28,6 +28,7 @@ from finkfat_ops import images as images_ops
 from finkfat_ops import infra as infra_ops
 from finkfat_ops import naming
 from finkfat_ops import release as release_ops
+from finkfat_ops import schema as schema_ops
 from finkfat_ops import ssh as ssh_ops
 from finkfat_ops import status as status_ops
 from finkfat_ops import upgrade as upgrade_ops
@@ -80,7 +81,7 @@ access_app = typer.Typer(
     help="Source ranges allowed to SSH into the bastion.", no_args_is_help=True
 )
 app.add_typer(access_app, name="access")
-volume_app = typer.Typer(help="Persistent data volumes: list and snapshot.", no_args_is_help=True)
+volume_app = typer.Typer(help="Persistent data volumes and their snapshots.", no_args_is_help=True)
 app.add_typer(volume_app, name="volume")
 vm_app = typer.Typer(help="The VMs: list, console log, reboot, stop, start.", no_args_is_help=True)
 app.add_typer(vm_app, name="vm")
@@ -633,6 +634,78 @@ def volume_snapshot(
         console.print(f"    check it reaches 'available': {check}", style="dim", markup=False)
 
 
+def _find_snapshots(session: infra_ops.InfraSession) -> list[volume_ops.SnapshotInfo]:
+    """List the snapshots of the instance's data volumes (of no other volume), newest first."""
+    found = []
+    for volume in data_volumes(session.deployment.infra):
+        for info in infra_ops.find_volumes(session, volume.name):
+            result = session.runner.run(volume_ops.snapshot_list_command(session.cli, info.id))
+            found += volume_ops.parse_snapshot_list(parse_json(result), info.id, volume.role)
+    return sorted(found, key=lambda snapshot: snapshot.created_at, reverse=True)
+
+
+def _snapshot_table(env: str, snapshots: list[volume_ops.SnapshotInfo]) -> Table:
+    """Render snapshots of the data volumes."""
+    table = Table(title="Snapshots of the data volumes")
+    table.add_column("role")
+    # A name is meant to be copied: it must stay whole.
+    table.add_column("snapshot", no_wrap=True)
+    for column in ("taken", "size", "status", "created (UTC)"):
+        table.add_column(column)
+    for snapshot in snapshots:
+        target = volume_ops.premigrate_target(env, snapshot)
+        table.add_row(
+            str(snapshot.role),
+            snapshot.name,
+            f"before the migration to {target}" if target else "by hand",
+            f"{snapshot.size_gb} GB",
+            snapshot.status,
+            snapshot.created_at[:19].replace("T", " "),
+        )
+    return table
+
+
+@volume_app.command("snapshots")
+def volume_snapshots(
+    ctx: typer.Context,
+    prune: Annotated[
+        bool,
+        typer.Option("--prune", help="Offer to delete the oldest pre-migration snapshots."),
+    ] = False,
+) -> None:
+    """List the snapshots of the data volumes, newest first.
+
+    Only those taken of this instance's volumes: the project may hold others. With --prune,
+    the pre-migration snapshots beyond the 3 newest are deleted, after confirmation; a
+    snapshot taken by hand never is.
+
+    Examples: ff-ops volume snapshots    ·    ff-ops volume snapshots --prune
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        session = _session(app_ctx)
+        env = session.deployment.infra.env
+        snapshots = _find_snapshots(session)
+        if not snapshots:
+            console.print("no snapshot of the data volumes")
+            return
+        console.print(_snapshot_table(env, snapshots))
+        old = volume_ops.prunable(env, snapshots)
+        if not old:
+            return
+        console.print(f"pre-migration snapshots beyond the {volume_ops.KEPT_SNAPSHOTS} newest:")
+        for snapshot in old:
+            console.print(f"  {snapshot.name} ({snapshot.id})", markup=False)
+        if not prune:
+            console.print("    → ff-ops volume snapshots --prune", style="dim")
+            return
+        if not app_ctx.confirm(f"Delete these {len(old)} snapshots? It cannot be undone."):
+            raise infra_ops.InfraError("cancelled")
+        for snapshot in old:
+            app_ctx.runner.run(volume_ops.snapshot_delete_command(session.cli, snapshot.id))
+            console.print(f"[green]✔[/] {snapshot.name}: deletion requested")
+
+
 # ---------------------------------------------------------------------- ssh and init
 
 
@@ -1160,8 +1233,8 @@ def _print_plan_diff(plan: release_ops.RolePlan) -> None:
 
 def _schema_findings(app_ctx: AppContext, config: Path, tag: str) -> list[Finding]:
     """Compare the database schema with the engine image ``tag``."""
-    result = app_ctx.runner.run(release_ops.schema_command(config, tag), check=False)
-    return release_ops.schema_findings(tag, result)
+    result = app_ctx.runner.run(schema_ops.schema_command(config, tag), check=False)
+    return schema_ops.schema_findings(tag, result)
 
 
 def _any_error(findings: Iterable[Finding]) -> bool:
@@ -1506,7 +1579,10 @@ def _status_table(report: status_ops.StatusReport, expected_tag: str) -> Table:
     for status in report.roles:
         record = status.record
         version = record.tag if record else "—"
-        if record and status.role != Role.DB and record.tag != expected_tag:
+        # The db runs no fink-fat image: its version is the one of the schema.
+        if status.role == Role.DB:
+            version = report.schema.describe() if report.schema else "—"
+        elif record and record.tag != expected_tag:
             version += f"\n({expected_tag} wanted)"
         config = "—" if record is None else ("⚠ drift" if status.role in report.drifted else "✔")
         disk = "—" if status.disk_percent is None else f"{status.disk_percent}%"

@@ -93,6 +93,7 @@ holds no secret. `ff-ops status` compares it with the current state of `deploy/`
 | Column | ✔ when | Otherwise |
 | --- | --- | --- |
 | version | the deployed tag equals `images.tag` of `infra.yaml` | `(<tag> wanted)` and a warning |
+| version (db) | `schema V1 (up to date)`: the compute's image has no other migration | `1 pending` or `conflict`; `—` when the compute cannot tell |
 | config | the deployed fingerprint equals what `ff-ops deploy` would send now | `⚠ drift` |
 
 A drift means that `deploy/` (or `explorer_domain`, or the local `stream.yaml`) changed since
@@ -249,6 +250,7 @@ a snapshot of the database volume:
 
 ```bash
 pdm run ff-ops volume snapshot db
+pdm run ff-ops volume snapshots       # wait until its status is "available"
 ```
 
 `ff-ops update` refuses a target that migrates the database: take the snapshot, then use

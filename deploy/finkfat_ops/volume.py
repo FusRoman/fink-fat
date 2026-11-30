@@ -6,12 +6,14 @@ interpret JSON already returned by ``openstack``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from finkfat_ops.heat.storage import DataVolume
+from finkfat_ops.naming import Role, premigrate_prefix
 from finkfat_ops.openstack import OpenStackCli
 from finkfat_ops.runner import Command
 
@@ -72,6 +74,14 @@ def parse_volume_list(data: Any) -> list[VolumeInfo]:
     ]
 
 
+SNAPSHOT_API_VERSION = "3.66"
+"""Block storage API version from which a volume in use can be snapshotted without ``force``.
+
+It has to be asked for: left to itself, the client drops ``--force`` as soon as the server
+knows 3.66, but may send its request with an older version, in which ``force`` is required.
+"""
+
+
 def snapshot_name(volume: DataVolume, when: datetime) -> str:
     """Return a snapshot name, e.g. ``ffat-prod-vol-pgdata-20261124T093000Z``.
 
@@ -86,10 +96,10 @@ def snapshot_name(volume: DataVolume, when: datetime) -> str:
 
 
 def snapshot_command(cli: OpenStackCli, volume_id: str, name: str) -> Command:
-    """``openstack volume snapshot create --force``.
+    """``openstack volume snapshot create``, of a volume that may be in use.
 
-    ``--force`` allows the snapshot of a volume in use: the result is crash-consistent,
-    which Postgres recovers from (its WAL lives on the same volume).
+    The result is then crash-consistent, which Postgres recovers from (its WAL lives on the
+    same volume). It takes :data:`SNAPSHOT_API_VERSION`.
 
     Parameters
     ----------
@@ -101,12 +111,13 @@ def snapshot_command(cli: OpenStackCli, volume_id: str, name: str) -> Command:
         Snapshot name (see :func:`snapshot_name`).
     """
     return cli.command(
+        "--os-volume-api-version",
+        SNAPSHOT_API_VERSION,
         "volume",
         "snapshot",
         "create",
         "--volume",
         volume_id,
-        "--force",
         "--description",
         "taken by ff-ops volume snapshot",
         name,
@@ -117,6 +128,113 @@ def snapshot_show_command(cli: OpenStackCli, name: str) -> Command:
     """``openstack volume snapshot show <name>`` (status of a snapshot)."""
     return cli.command("volume", "snapshot", "show", name, json_output=False)
 
+
+# -------------------------------------------------------------------------- snapshots
+
+KEPT_SNAPSHOTS = 3
+"""Pre-migration snapshots of a volume that are never proposed for deletion."""
+
+
+@dataclass(frozen=True)
+class SnapshotInfo:
+    """A Cinder snapshot of a data volume.
+
+    Attributes
+    ----------
+    id : str
+        Snapshot ID.
+    name : str
+        Snapshot name.
+    status : str
+        Cinder status, e.g. ``available``.
+    size_gb : int
+        Size of the volume when it was taken.
+    created_at : str
+        ISO date, in UTC.
+    volume_id : str
+        Volume it was taken of.
+    role : Role
+        Machine that volume belongs to.
+    """
+
+    id: str
+    name: str
+    status: str
+    size_gb: int
+    created_at: str
+    volume_id: str
+    role: Role
+
+
+def snapshot_list_command(cli: OpenStackCli, volume_id: str) -> Command:
+    """``openstack volume snapshot list --long --volume <id>``."""
+    return cli.command("volume", "snapshot", "list", "--long", "--volume", volume_id)
+
+
+def parse_snapshot_list(data: Any, volume_id: str, role: Role) -> list[SnapshotInfo]:
+    """Build :class:`SnapshotInfo` values from ``openstack volume snapshot list --long``.
+
+    Parameters
+    ----------
+    data : Any
+        Decoded JSON output; ``None`` (dry-run) gives an empty list.
+    volume_id : str
+        Volume whose snapshots were asked for. Those of any other volume are dropped: the
+        project is shared, and a server may ignore the filter of the command.
+    role : Role
+        Machine the volume belongs to.
+    """
+    return [
+        SnapshotInfo(
+            id=item["ID"],
+            name=item.get("Name") or "",
+            status=item.get("Status") or "",
+            size_gb=int(item.get("Size") or 0),
+            created_at=item.get("Created At") or "",
+            volume_id=volume_id,
+            role=role,
+        )
+        for item in data or []
+        if item.get("Volume") == volume_id
+    ]
+
+
+def premigrate_target(env: str, snapshot: SnapshotInfo) -> str | None:
+    """Return the version a pre-migration snapshot was taken for, read in its name.
+
+    ``None`` for any other snapshot.
+    """
+    pattern = rf"{re.escape(premigrate_prefix(env))}(.+)-\d{{8}}T\d{{6}}Z"
+    match = re.fullmatch(pattern, snapshot.name)
+    return match.group(1) if match else None
+
+
+def prunable(env: str, snapshots: Iterable[SnapshotInfo]) -> list[SnapshotInfo]:
+    """Choose the pre-migration snapshots that may be deleted, newest first.
+
+    Those beyond the :data:`KEPT_SNAPSHOTS` newest *usable* ones of their volume. Snapshots
+    that are not ``available`` are neither counted nor chosen.
+    """
+    usable = [
+        snapshot
+        for snapshot in snapshots
+        if snapshot.status == "available" and premigrate_target(env, snapshot) is not None
+    ]
+    kept: dict[str, int] = {}
+    old = []
+    for snapshot in sorted(usable, key=lambda s: s.created_at, reverse=True):
+        kept[snapshot.volume_id] = kept.get(snapshot.volume_id, 0) + 1
+        if kept[snapshot.volume_id] > KEPT_SNAPSHOTS:
+            old.append(snapshot)
+    return old
+
+
+def snapshot_delete_command(cli: OpenStackCli, snapshot_id: str) -> Command:
+    """``openstack volume snapshot delete <id>``."""
+    return cli.command("volume", "snapshot", "delete", snapshot_id, json_output=False)
+
+
+# ------------------------------------------------------------------------- management
 
 ORPHAN = "orphan"
 """Management label of a volume that no stack manages (``infra apply storage`` adopts it)."""

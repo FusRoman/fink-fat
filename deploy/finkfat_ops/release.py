@@ -6,7 +6,7 @@ An update is a deployment that is planned, checked and undone if it fails:
    ``deploy/`` (:func:`plan_role`); machines with nothing to change are left alone;
 2. *checks*, before any machine is touched — the images exist (they are pulled in advance),
    the configuration suits the target image, and the database schema does too
-   (:func:`schema_findings`);
+   (:func:`~finkfat_ops.schema.schema_findings`);
 3. *apply* — db, compute, explorer; a machine that fails its health checks goes back to the
    image **and** the files it had (:func:`apply_role`), and the update stops there.
 
@@ -19,7 +19,6 @@ Everything is pure except :func:`apply_role`.
 
 from __future__ import annotations
 
-import json
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -34,9 +33,6 @@ from finkfat_ops.ssh import ssh_command
 
 ROLE_IMAGES = {Role.COMPUTE: images.ImageTarget.ENGINE, Role.EXPLORER: images.ImageTarget.EXPLORER}
 """fink-fat image of each machine; the db only runs the image pinned in its compose file."""
-
-SCHEMA_TIMEOUT_S = 300.0
-"""Longest read of the schema status."""
 
 FAILURE_LOG_LINES = 40
 """Log lines shown when a machine fails its health checks."""
@@ -130,72 +126,6 @@ def prefetch_finding(role: Role, tag: str, result: CommandResult) -> Finding:
         f"{role}: cannot pull the image {tag} ({detail[-1] if detail else 'no output'})",
         "ff-ops images list; the images are published once CI is green",
     )
-
-
-def schema_command(config: Path, tag: str) -> Command:
-    """Compare the database schema with the migrations of the engine image ``tag`` (pure).
-
-    ``fink-fat db status`` in a throwaway container of the compute's compose project, which
-    holds the database URL. Read-only; the running stream is not touched.
-    """
-    # The variable of the shell wins over the one of .env: same project, other image.
-    script = (
-        f"cd {deploy.REMOTE_DIR} && FFAT_TAG={shlex.quote(tag)} docker compose run --rm -T "
-        "--no-deps stream db status --json < /dev/null"
-    )
-    return ssh_command(config, Role.COMPUTE, (script,), timeout_s=SCHEMA_TIMEOUT_S)
-
-
-def schema_findings(tag: str, result: CommandResult) -> list[Finding]:
-    """Decide whether the engine image ``tag`` may run on the database (pure).
-
-    Returns
-    -------
-    list[Finding]
-        ERROR when the schema cannot be read, is ahead of the image (it would refuse to
-        start), or has migrations to receive (they cannot be undone by a rollback).
-    """
-    if fink_config.UNKNOWN_SUBCOMMAND in result.stderr:
-        return [
-            Finding(
-                Level.WARN,
-                f"fink-fat {tag} has no `db status`: its migrations are not checked",
-                "compare crates/fink-fat-sql/sql/migrations between the two versions",
-            )
-        ]
-    status = _parse_schema(result.stdout) if result.ok else None
-    if status is None:
-        detail = (result.stderr or result.stdout).strip() or f"exit status {result.returncode}"
-        return [Finding(Level.ERROR, f"cannot read the database schema:\n{detail}")]
-    version, pending, conflicts = status
-    if conflicts:
-        return [
-            Finding(
-                Level.ERROR,
-                f"fink-fat {tag} cannot run on this database: {'; '.join(conflicts)}",
-                "run a version that knows these migrations, or restore the database",
-            )
-        ]
-    if pending:
-        return [
-            Finding(
-                Level.ERROR,
-                f"fink-fat {tag} migrates the database ({', '.join(pending)}), "
-                "which no rollback undoes",
-                "follow the Migrations procedure of DEPLOYMENT.md (snapshot, then deploy)",
-            )
-        ]
-    return [Finding(Level.OK, f"database schema {version}, no migration pending")]
-
-
-def _parse_schema(text: str) -> tuple[str, list[str], list[str]] | None:
-    """Read ``fink-fat db status --json``: version, pending and conflicting migrations."""
-    try:
-        data = json.loads(text)
-        version = "empty" if data["version"] is None else f"V{data['version']}"
-        return version, list(map(str, data["pending"])), list(map(str, data["conflicts"]))
-    except (ValueError, KeyError, TypeError):
-        return None
 
 
 # ---------------------------------------------------------------------------- rollback

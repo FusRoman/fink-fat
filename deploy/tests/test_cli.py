@@ -197,7 +197,7 @@ def test_volume_snapshot_targets_the_role_volume(deploy_dir: Path) -> None:
     runner = (
         _cloud_runner()
         .on([*OS, "volume", "list"], PGDATA)
-        .on([*OS, "volume", "snapshot", "create"], snapshot)
+        .on([*OS, "--os-volume-api-version", "3.66", "volume", "snapshot", "create"], snapshot)
     )
     result = _run(deploy_dir, runner, "volume", "snapshot", "db")
     assert result.exit_code == 0, result.output
@@ -210,6 +210,66 @@ def test_volume_snapshot_targets_the_role_volume(deploy_dir: Path) -> None:
 def test_volume_snapshot_of_a_role_without_volume_fails(deploy_dir: Path) -> None:
     result = _run(deploy_dir, _cloud_runner(), "volume", "snapshot", "explorer")
     assert result.exit_code == 1 and "no data volume" in result.output
+
+
+def _snapshots(*days: int) -> CommandResult:
+    """Pre-migration snapshots of pgdata, and one of another team's volume."""
+    item = {"Status": "available", "Size": 500, "Volume": "v1"}
+    ours = [
+        {
+            **item,
+            "ID": f"s{day}",
+            "Name": f"ffat-prod-premigrate-v1.{day}.0-202611{day:02}T093000Z",
+            "Created At": f"2026-11-{day:02}T09:30:00.000000",
+        }
+        for day in days
+    ]
+    foreign = {**ours[0], "ID": "foreign", "Name": "spark-data", "Volume": "other"}
+    return CommandResult(stdout=json.dumps([foreign, *ours]))
+
+
+def _snapshot_runner(*days: int) -> FakeRunner:
+    return (
+        _cloud_runner()
+        .on([*OS, "volume", "list", "--name", "ffat-prod-vol-pgdata"], PGDATA)
+        .on([*OS, "volume", "list"], CommandResult(stdout="[]"))
+        .on([*OS, "volume", "snapshot", "list"], _snapshots(*days))
+        .on([*OS, "volume", "snapshot", "delete"], CommandResult())
+    )
+
+
+def _deleted(runner: FakeRunner) -> list[str]:
+    return [c.argv[-1] for c in runner.calls if "delete" in c.argv]
+
+
+def test_volume_snapshots_lists_ours_and_deletes_nothing(deploy_dir: Path) -> None:
+    runner = _snapshot_runner(1, 2, 3, 4)
+    result = _run(deploy_dir, runner, "volume", "snapshots")
+    assert result.exit_code == 0, result.output
+    assert "spark-data" not in result.output and "v1.4.0" in result.output
+    assert "--prune" in result.output and _deleted(runner) == []
+
+
+@pytest.mark.parametrize(("accept", "deleted"), [(True, ["s2", "s1"]), (False, [])])
+def test_volume_snapshots_prune_asks_first(
+    deploy_dir: Path, accept: bool, deleted: list[str]
+) -> None:
+    runner = _snapshot_runner(1, 2, 3, 4, 5)
+    context = AppContext(
+        paths=DeployPaths(deploy_dir),
+        runner=runner,
+        openstack_binary="openstack",
+        confirm=lambda _: accept,
+    )
+    result = CliRunner().invoke(app, ["volume", "snapshots", "--prune"], obj=context)
+    assert result.exit_code == (0 if accept else 1), result.output
+    assert _deleted(runner) == deleted
+
+
+def test_volume_snapshots_prune_has_nothing_to_do_below_the_limit(deploy_dir: Path) -> None:
+    runner = _snapshot_runner(1, 2, 3)
+    assert _run(deploy_dir, runner, "volume", "snapshots", "--prune").exit_code == 0
+    assert _deleted(runner) == []
 
 
 def test_destroy_storage_reminds_that_volumes_are_kept(deploy_dir: Path) -> None:

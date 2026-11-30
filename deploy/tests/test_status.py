@@ -12,6 +12,7 @@ from finkfat_ops.config import DeployPaths, load_deployment
 from finkfat_ops.deploy import DeployRecord
 from finkfat_ops.naming import Role
 from finkfat_ops.runner import CommandError, CommandResult, FakeRunner
+from finkfat_ops.schema import SchemaState
 from finkfat_ops.status import (
     SECTION_MARK,
     Expected,
@@ -44,6 +45,9 @@ DF = (
     "/dev/vdb        205314024 84000000 110000000      43% /srv/finkfat\n"
 )
 RECORD = '{"role": "compute", "tag": "v1.0.0", "config": "abc", "deployed_at": "2026-11-26"}'
+
+
+SCHEMA = '{"version": 1, "applied": ["V1__a"], "pending": [], "conflicts": []}'
 
 
 def _output(**sections: str) -> str:
@@ -223,6 +227,27 @@ def test_a_deployment_that_failed_midway_is_reported() -> None:
         assert fixes == (["ff-ops update explorer"] if reported else [])
 
 
+def test_schema_is_read_on_the_compute_and_reported(deploy_dir: Path) -> None:
+    infra = load_deployment(DeployPaths(deploy_dir)).infra
+    assert "db status --json" in status_script(Role.COMPUTE, infra)
+    assert "db status --json" not in status_script(Role.DB, infra)
+    for schema, level in (
+        (SchemaState(1), None),
+        (SchemaState(1, ("V2__b",)), Level.WARN),
+        (SchemaState(2, (), ("V2__b",)), Level.ERROR),
+        (None, None),
+    ):
+        report = build_report(
+            [replace(_healthy(Role.COMPUTE), schema=schema)],
+            _expected(compute="abc"),
+            sync=None,
+            certificate_expiry=NOW + timedelta(days=60),
+            now=NOW,
+        )
+        assert report.schema == schema
+        assert [f.level for f in report.findings] == ([level] if level else [])
+
+
 def test_never_deployed_and_missing_certificate() -> None:
     report = build_report(
         [RoleStatus(Role.EXPLORER, "ACTIVE")],
@@ -239,10 +264,11 @@ def test_never_deployed_and_missing_certificate() -> None:
 def test_collect_role(deploy_dir: Path) -> None:
     infra = load_deployment(DeployPaths(deploy_dir)).infra
     command = status_command(CONFIG, Role.COMPUTE, infra)
-    output = _output(record=RECORD, attempt=RECORD, ps=PS_LINES, df=DF)
+    output = _output(record=RECORD, attempt=RECORD, ps=PS_LINES, df=DF, schema=SCHEMA)
     runner = FakeRunner().on(command.argv, CommandResult(stdout=output))
     status, raw = collect_role(runner, CONFIG, Role.COMPUTE, infra, "ACTIVE")
     assert status.record and status.record.tag == "v1.0.0"
+    assert status.schema == SchemaState(1)
     assert status.attempt == status.record and not status.unfinished
     assert status.disk_percent == 43 and raw == output
 
