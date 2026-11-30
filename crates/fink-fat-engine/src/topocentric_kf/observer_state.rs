@@ -13,6 +13,8 @@ use photom::{
     observer::Observer,
 };
 
+use crate::topocentric_kf::ut1_cache;
+
 pub fn get_observer<'a>(
     obs_dataset: &'a ObsDataset,
     obs: &Observation,
@@ -43,6 +45,20 @@ pub struct EphemState {
 }
 
 impl EphemState {
+    /// Loads the ephemeris, then the UT1 data (kept on disk, see
+    /// [`ut1_cache`]).
+    ///
+    /// # Arguments
+    ///
+    /// * `ephem_file_name` — identifier of the planetary ephemeris, e.g.
+    ///   `naif:DE440`.
+    /// * `ut1_file_version` — EOP2 file of the JPL; `None` for
+    ///   `latest_eop2.long`.
+    ///
+    /// # Panics
+    ///
+    /// If the ephemeris cannot be loaded, or the UT1 data neither downloaded
+    /// nor found on disk.
     pub fn new(ephem_file_name: &str, ut1_file_version: Option<&str>) -> Self {
         let mut jpl: JPLEphem = ephem_file_name
             .try_into()
@@ -50,9 +66,8 @@ impl EphemState {
         jpl.with_main_belt_asteroids()
             .expect("failed to load the main-belt asteroid supplementary kernel");
 
-        let ut1_provider =
-            Ut1Provider::download_from_jpl(ut1_file_version.unwrap_or("latest_eop2.long"))
-                .expect("Download of the JPL short time scale UT1 data failed");
+        let ut1_provider = ut1_cache::load(ut1_file_version.unwrap_or("latest_eop2.long"))
+            .unwrap_or_else(|error| panic!("no UT1 data, downloaded or kept on disk: {error}"));
         Self { jpl, ut1_provider }
     }
 

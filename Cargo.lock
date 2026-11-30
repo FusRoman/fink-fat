@@ -3073,6 +3073,7 @@ dependencies = [
  "camino",
  "cdshealpix",
  "config",
+ "directories",
  "hifitime",
  "memmap2",
  "nalgebra 0.34.2",
@@ -3089,6 +3090,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]

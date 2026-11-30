@@ -105,7 +105,9 @@ Other notable paths:
   used by `fink-fat stream`, is compiled from its bundled sources.
 - `libfontconfig1-dev` (used by the plotting code in `fink-fat-eval`).
 - Network access on first run: the Kalman context downloads the JPL ephemeris
-  and UT1 data, and the MPC observatory list.
+  and UT1 data, and the MPC observatory list. All three are then kept in the
+  user's cache directory; the UT1 data is refreshed once a day, and an older
+  copy is used while the JPL is unreachable.
 - Optional: PostgreSQL (or `docker compose`) for `convert --format sql`,
   `submit` and the explorer.
 
