@@ -34,14 +34,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from finkfat_ops import migration, upgrade, vm, volume
+from finkfat_ops import upgrade, vm, volume
 from finkfat_ops.checks import Finding, Level
 from finkfat_ops.config import InfraConfig
-from finkfat_ops.deploy import UP_TIMEOUT_S, compose_command
 from finkfat_ops.heat.storage import DataVolume
-from finkfat_ops.naming import Role
 from finkfat_ops.openstack import OpenStackCli, parse_json
 from finkfat_ops.runner import Command, Runner
+from finkfat_ops.services import start_services, stop_services, stopped_first
 from finkfat_ops.ssh import ssh_command
 
 USABLE_STATUSES = ("in-use", "available")
@@ -59,11 +58,6 @@ DEVICE_WAIT_S = 120
 PROBE_WAIT_S = 15
 """Seconds given to a running VM to see the new size when a power cycle is allowed."""
 
-SERVER_POLL_S = 5.0
-"""Time between two reads of the status of a VM being stopped or started."""
-
-SERVER_ATTEMPTS = 60
-"""Reads of the status of a VM before it is given up (5 minutes)."""
 
 GIB = 1024**3
 """Bytes in one Cinder "GB" (Cinder counts sizes in GiB)."""
@@ -226,14 +220,6 @@ def grow_command(config: Path, extension: Extension, wait_s: int = DEVICE_WAIT_S
     return ssh_command(config, extension.volume.role, (script,), timeout_s=wait_s + 300.0)
 
 
-def stopped_first(role: Role) -> tuple[Role, ...]:
-    """Machines whose services must stop before those of ``role``, and start after (pure).
-
-    The stream writes to the database: it stops before Postgres, as for a migration.
-    """
-    return (Role.COMPUTE,) if role == Role.DB else ()
-
-
 # ----------------------------------------------------------------------------------- I/O
 
 
@@ -313,33 +299,6 @@ def grow_filesystem(
     raise ExtendError(f"{stderr}\n{hint}")
 
 
-def _wait_server(  # noqa: PLR0913 (I/O dependencies, keyword-only)
-    runner: Runner,
-    cli: OpenStackCli,
-    env: str,
-    role: Role,
-    wanted: str,
-    *,
-    sleep: Callable[[float], None],
-) -> None:
-    """Wait until Nova reports a VM in the status ``wanted`` (I/O).
-
-    Raises
-    ------
-    ExtendError
-        It is in error, or not in that status within :data:`SERVER_ATTEMPTS`.
-    """
-    status = ""
-    for _ in range(SERVER_ATTEMPTS):
-        status = vm.parse_status(parse_json(runner.run(vm.show_command(cli, env, role))))
-        if status == wanted:
-            return
-        if status == "ERROR":
-            break
-        sleep(SERVER_POLL_S)
-    raise ExtendError(f"the {role} VM is {status or 'unreadable'}, not {wanted}: ff-ops vm list")
-
-
 def power_cycle(  # noqa: PLR0913 (I/O dependencies, keyword-only)
     runner: Runner,
     cli: OpenStackCli,
@@ -352,10 +311,8 @@ def power_cycle(  # noqa: PLR0913 (I/O dependencies, keyword-only)
 ) -> str:
     """Stop the VM of the volume and start it again, then grow its filesystem (I/O).
 
-    The services are stopped cleanly first: the stream of the compute before the database
-    (:func:`stopped_first`), then Postgres, which must exit cleanly (its UNLOGGED tables
-    only survive a clean shutdown), then the rest of the machine. They are started again
-    whatever happens.
+    The services are stopped cleanly first, and started again whatever happens (see
+    :mod:`finkfat_ops.services`).
 
     Returns
     -------
@@ -364,31 +321,25 @@ def power_cycle(  # noqa: PLR0913 (I/O dependencies, keyword-only)
 
     Raises
     ------
+    ValueError
+        The VM did not stop or start in time.
     ExtendError
-        The VM did not stop or start, or the filesystem could not be grown.
+        The filesystem could not be grown.
     CommandError
         A step failed (everything was started again, as far as possible).
     """
     role = extension.volume.role
-    others = stopped_first(role)
     boot_id = runner.run(upgrade.boot_id_command(config, role)).stdout.strip()
     stopped = False
     try:
-        if Role.COMPUTE in others:
-            echo("  stop the stream (compute)")
-            runner.run(migration.stop_stream_command(config))
-        if role == Role.DB:
-            echo("  stop Postgres, cleanly")
-            runner.run(migration.stop_postgres_command(config))
-        echo(f"  docker compose stop ({role})")
-        runner.run(compose_command(config, role, "stop", timeout_s=UP_TIMEOUT_S))
+        stop_services(runner, config, role, echo=echo)
         echo(f"  stop the {role} VM")
         runner.run(vm.power_command(cli, infra.env, role, vm.Power.STOP))
         stopped = True
-        _wait_server(runner, cli, infra.env, role, "SHUTOFF", sleep=sleep)
+        upgrade.wait_server_status(runner, cli, infra.env, role, "SHUTOFF", sleep=sleep)
         echo(f"  start the {role} VM")
         runner.run(vm.power_command(cli, infra.env, role, vm.Power.START))
-        _wait_server(runner, cli, infra.env, role, "ACTIVE", sleep=sleep)
+        upgrade.wait_server_status(runner, cli, infra.env, role, "ACTIVE", sleep=sleep)
         upgrade.wait_for_reboot(runner, config, role, boot_id, sleep)
         echo("  grow the filesystem")
         line = grow_filesystem(runner, config, extension)
@@ -396,10 +347,7 @@ def power_cycle(  # noqa: PLR0913 (I/O dependencies, keyword-only)
         echo("  failed: start everything again")
         if stopped:
             runner.run(vm.power_command(cli, infra.env, role, vm.Power.START), check=False)
-        for machine in (role, *others):
-            runner.run(upgrade.start_command(config, machine, infra), check=False)
+        start_services(runner, config, role, infra, echo=echo, check=False)
         raise
-    for machine in (role, *others):
-        echo(f"  docker compose up -d ({machine})")
-        runner.run(upgrade.start_command(config, machine, infra))
+    start_services(runner, config, role, infra, echo=echo)
     return line

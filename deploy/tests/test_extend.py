@@ -26,12 +26,12 @@ from finkfat_ops.extend import (
     plan_extension,
     power_cycle,
     quota_findings,
-    stopped_first,
 )
 from finkfat_ops.heat.storage import DataVolume
 from finkfat_ops.naming import Role
 from finkfat_ops.openstack import OpenStackCli
 from finkfat_ops.runner import Command, CommandError, CommandResult, FakeRunner
+from finkfat_ops.services import stopped_first
 from finkfat_ops.volume import Quota, VolumeInfo
 
 PGDATA = DataVolume(Role.DB, "vol_pgdata", "ffat-prod-vol-pgdata", 800)

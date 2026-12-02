@@ -349,6 +349,9 @@ def test_init_checks_the_bastion_first_and_stops_at_the_first_failure(deploy_dir
     db_commands = [c.argv[8] for c in runner.calls if c.argv[7] == "ffat-db"]
     assert db_commands == ["sudo", "systemctl"]  # cloud-init (with sudo), then docker fails
     assert "docker running: failed (exit status 3: inactive)" in result.output
+    assert "waiting: cloud-init finished without error (may take several minutes)" in (
+        result.output
+    )
 
 
 def test_vm_list_and_power(deploy_dir: Path) -> None:

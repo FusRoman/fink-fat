@@ -31,8 +31,10 @@ from finkfat_ops import insertions as insertions_ops
 from finkfat_ops import migration as migration_ops
 from finkfat_ops import naming
 from finkfat_ops import release as release_ops
+from finkfat_ops import replace as replace_ops
 from finkfat_ops import restore as restore_ops
 from finkfat_ops import schema as schema_ops
+from finkfat_ops import services as services_ops
 from finkfat_ops import ssh as ssh_ops
 from finkfat_ops import status as status_ops
 from finkfat_ops import upgrade as upgrade_ops
@@ -58,6 +60,7 @@ from finkfat_ops.runner import (
     Runner,
     SubprocessRunner,
 )
+from finkfat_ops.stack import StackInfo
 
 DEFAULT_DEPLOY_DIR = Path(__file__).resolve().parents[1]
 """The ``deploy/`` directory this package lives in."""
@@ -1108,6 +1111,10 @@ def init(
         raise typer.Exit(code=1)
 
 
+LONG_CHECK_S = 120.0
+"""Checks allowed longer than this are announced before they start."""
+
+
 def _run_init(app_ctx: AppContext, roles: list[Role] | None) -> bool:
     """Run the first-boot checks; return whether none failed."""
     failed = False
@@ -1118,6 +1125,9 @@ def _run_init(app_ctx: AppContext, roles: list[Role] | None) -> bool:
     for role in ordered:
         console.print(f"[bold]{role}[/]")
         for check in ssh_ops.init_checks(infra, role):
+            if check.timeout_s > LONG_CHECK_S:
+                # cloud-init answers only once the first boot is over: minutes of silence.
+                console.print(f"  waiting: {check.label} (may take several minutes)…", style="dim")
             command = ssh_ops.ssh_command(config, role, check.command, timeout_s=check.timeout_s)
             try:
                 result = app_ctx.runner.run(command, check=False)
@@ -2250,6 +2260,200 @@ def vm_upgrade(ctx: typer.Context, role: RoleArgument, yes: YesOption = False) -
         _print_findings(findings)
     if _any_error(findings):
         raise typer.Exit(code=1)
+
+
+@vm_app.command("replace")
+def vm_replace(
+    ctx: typer.Context,
+    role: RoleArgument,
+    no_stop: Annotated[
+        bool,
+        typer.Option(
+            "--no-stop",
+            help="The machine does not answer: do not try to stop its services cleanly.",
+        ),
+    ] = False,
+    no_snapshot: Annotated[
+        bool, typer.Option("--no-snapshot", help="Do not snapshot its data volume first.")
+    ] = False,
+) -> None:
+    """Replace a role's VM by a new one, keeping its data volume.
+
+    The recovery of a broken machine. Its services are stopped cleanly (for db, the stream
+    too), its data volume is snapshotted, the VM is shut down, then deleted with its boot
+    disk; a new VM gets the same IP and the same data volume, is checked (init), then the
+    version it ran is deployed again. infra.yaml is not modified. A replacement that stopped
+    resumes when run again.
+
+    Lost with the boot disk: the deployment history (rollback starts again from the new
+    deployment) and the Docker volumes (the compute downloads its ephemeris again).
+
+    Examples: ff-ops vm replace compute    ·    ff-ops vm replace compute --no-stop
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely(), _resumable(f"ff-ops vm replace {role}"):
+        _refuse_dry_run(app_ctx)
+        session = _session(app_ctx)
+        ssh_config = _ssh_config(app_ctx, refresh=False)
+        specs = replace_ops.servers_specs(
+            session.deployment, role, infra_ops.upstream_outputs(session)
+        )
+        before = infra_ops.get_stack(session, specs.full.name)
+        state_dir = app_ctx.paths.state_dir
+        record = replace_ops.load_record(state_dir, role)
+        if record is None or not record.deleted:
+            record = _retire_vm(
+                app_ctx, session, specs, ssh_config, role,
+                tag=record.tag if record else None, stop=not no_stop, snapshot=not no_snapshot,
+            )  # fmt: skip
+        else:
+            console.print(f"resume: the old {role} VM is already deleted")
+        healthy = _bring_up_vm(app_ctx, session, specs, ssh_config, before=before, record=record)
+    if not healthy:
+        raise typer.Exit(code=1)
+
+
+@contextmanager
+def _resumable(command: str) -> Generator[None]:
+    """Turn Ctrl-C into a message saying how to resume, and exit status 130."""
+    try:
+        yield
+    except KeyboardInterrupt as interrupt:
+        console.print(f"[yellow]⚠[/] interrupted: run `{command}` again to resume")
+        raise typer.Exit(code=130) from interrupt
+
+
+def _retire_vm(  # noqa: PLR0913 (CLI context, keyword-only options)
+    app_ctx: AppContext,
+    session: infra_ops.InfraSession,
+    specs: replace_ops.ServersSpecs,
+    ssh_config: Path,
+    role: Role,
+    *,
+    tag: str | None,
+    stop: bool,
+    snapshot: bool,
+) -> replace_ops.Replacement:
+    """Present the replacement, have the VM name typed, then take the old VM out (I/O).
+
+    ``tag`` is the version recorded by a replacement that stopped before the deletion;
+    ``None`` reads it on the machine.
+    """
+    deployment = session.deployment
+    infra = deployment.infra
+    if not replace_ops.has_vm(infra_ops.get_stack(session, specs.full.name), role):
+        raise replace_ops.ReplaceError(
+            f"the servers stack has no {role} VM: ff-ops infra apply servers creates it"
+        )
+    tag = tag or _running_tag(app_ctx, ssh_config, role, infra.images.tag, reachable=stop)
+    snapshot_of = None
+    if snapshot and infra.roles.of(role).volume is not None:
+        data = infra_ops.volume_of_role(deployment, role)
+        info = _single_volume(app_ctx, session, data.name)
+        quotas = parse_json(app_ctx.runner.run(volume_ops.quota_command(session.cli)))
+        findings = migration_ops.quota_findings(volume_ops.parse_quotas(quotas), info.size_gb)
+        _print_findings(findings)
+        if _any_error(findings):
+            raise infra_ops.InfraError("refused: no room for the snapshot (or --no-snapshot)")
+        snapshot_of = (info.id, volume_ops.snapshot_name(data, datetime.now(UTC)))
+    others = services_ops.stopped_first(role)
+    name = naming.server_name(infra.env, role)
+    console.print(f"[bold]replace {name}[/], then deploy [bold]{tag}[/] on the new one:")
+    steps = [
+        f"stop the services of {', '.join([str(role), *others])} cleanly" if stop else
+        "do NOT stop the services (--no-stop): they are cut off",
+        f"snapshot {snapshot_of[1]}" if snapshot_of else "no snapshot",
+        f"shut {name} down, then delete it with its boot disk "
+        f"({', '.join(sorted(specs.resources))})",
+        "create a new VM: same IP, same data volume; init, then deploy",
+        "lost: the deployment history of the machine, its Docker volumes",
+    ]  # fmt: skip
+    for step in steps:
+        console.print(f"  - {step}", markup=False)
+    if app_ctx.prompt(f"type '{name}' to confirm it may be destroyed") != name:
+        raise infra_ops.InfraError("cancelled")
+    replacement = replace_ops.Replacement(role, tag)
+    replace_ops.save_record(app_ctx.paths.state_dir, replacement)
+    replace_ops.retire_vm(
+        session,
+        specs,
+        replace_ops.Retirement(role, ssh_config, stop, snapshot_of),
+        echo=lambda text: console.print(text, style="dim", markup=False),
+        sleep=app_ctx.sleep,
+    )
+    replacement = dataclasses.replace(replacement, deleted=True)
+    replace_ops.save_record(app_ctx.paths.state_dir, replacement)
+    return replacement
+
+
+def _running_tag(
+    app_ctx: AppContext, ssh_config: Path, role: Role, default: str, *, reachable: bool
+) -> str:
+    """Read the image tag a machine runs; ``default`` (images.tag) when it does not say."""
+    if reachable:
+        try:
+            deployed = fink_config_ops.fetch_files(app_ctx.runner, ssh_config, role)
+        except CommandError as error:
+            raise ValueError(
+                f"{role} does not answer ({str(error).splitlines()[0]}): if it is broken, run "
+                "the command again with --no-stop"
+            ) from error
+        if deployed.record is not None:
+            return deployed.record.tag
+    console.print(f"[yellow]⚠[/] the version {role} runs is unknown: {default} (infra.yaml)")
+    return default
+
+
+def _bring_up_vm(  # noqa: PLR0913 (CLI context, keyword-only)
+    app_ctx: AppContext,
+    session: infra_ops.InfraSession,
+    specs: replace_ops.ServersSpecs,
+    ssh_config: Path,
+    *,
+    before: StackInfo | None,
+    record: replace_ops.Replacement,
+) -> bool:
+    """Create the new VM, check it, deploy the recorded version, start the others (I/O).
+
+    Returns
+    -------
+    bool
+        Whether every machine involved is healthy; the record is then forgotten.
+    """
+    role, infra = record.role, session.deployment.infra
+    console.print(f"[bold]create the new {role} VM[/]")
+    final = replace_ops.create_vm(session, specs)
+    if final is not None:
+        # Forgets the host key of the old VM.
+        infra_ops.write_ssh_access(session, before, final)
+    console.print("wait for its first boot…")
+    try:
+        # Any boot identifier will do: the new VM only has to answer over SSH.
+        upgrade_ops.wait_for_reboot(app_ctx.runner, ssh_config, role, "", app_ctx.sleep)
+    except ValueError as error:
+        raise replace_ops.ReplaceError(
+            f"the new {role} VM does not answer over SSH (ff-ops vm console {role}); run "
+            f"ff-ops vm replace {role} again, which resumes from here"
+        ) from error
+    if not _run_init(app_ctx, [role]):
+        raise replace_ops.ReplaceError(
+            f"the new {role} VM is not ready: once fixed, run ff-ops vm replace {role} again, "
+            "which resumes from here"
+        )
+    if not _run_deploy(app_ctx, [role], record.tag, yes=True):
+        return False
+    others = services_ops.stopped_first(role)
+    for other in others:
+        console.print(f"[bold]{other}[/]: start the services stopped with {role}")
+        app_ctx.runner.run(upgrade_ops.start_command(ssh_config, other, infra))
+    context = _deploy_context(app_ctx, session.deployment, ssh_config, record.tag)
+    findings = [f for other in others for f in deploy_ops.role_findings(context, other)]
+    _print_findings(findings)
+    if _any_error(findings):
+        return False
+    replace_ops.forget_record(app_ctx.paths.state_dir, role)
+    console.print(f"[green]✔[/] {role} replaced, running {record.tag}")
+    return True
 
 
 @vm_app.command("start")
