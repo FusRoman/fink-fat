@@ -56,6 +56,7 @@ use fink_fat_ades::{
         MIN_OBSERVATIONS, QualityTier, WELL_SAMPLED_NIGHTS_QUERY, assign_quality_tier,
     },
     schema_validation::check_local_schema_violations,
+    survey::Survey,
     xml::{ades_document_to_xml, build_ades_document},
 };
 
@@ -446,25 +447,28 @@ fn fetch_branch_observations(
     client: &mut Client,
     branch_id: i64,
 ) -> Result<Vec<ObservationRow>, SubmitError> {
-    Ok(client
+    client
         .query(FETCH_BRANCH_OBSERVATIONS_QUERY, &[&branch_id])?
         .iter()
-        .map(|row| ObservationRow {
-            id: row.get("id"),
-            object_id: row.get("object_id"),
-            position: row.get("position"),
-            mjd_tt: row.get("mjd_tt"),
-            ra: row.get("ra"),
-            ra_err: row.get("ra_err"),
-            dec: row.get("dec"),
-            dec_err: row.get("dec_err"),
-            magnitude: row.get("magnitude"),
-            mag_err: row.get("mag_err"),
-            filter: row.get("filter"),
-            mpc_code_obs: row.get("mpc_code_obs"),
-            night_id: row.get("night_id"),
+        .map(|row| {
+            Ok(ObservationRow {
+                id: row.get("id"),
+                object_id: row.get("object_id"),
+                position: row.get("position"),
+                mjd_tt: row.get("mjd_tt"),
+                ra: row.get("ra"),
+                ra_err: row.get("ra_err"),
+                dec: row.get("dec"),
+                dec_err: row.get("dec_err"),
+                magnitude: row.get("magnitude"),
+                mag_err: row.get("mag_err"),
+                filter: row.get("filter"),
+                mpc_code_obs: row.get("mpc_code_obs"),
+                survey: row.get::<_, &str>("survey").parse::<Survey>()?,
+                night_id: row.get("night_id"),
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// One prior submission that makes the current lineage/observation set
@@ -861,7 +865,8 @@ mod tests {
                 magnitude: 19.0,
                 mag_err: 0.1,
                 filter: 2,
-                mpc_code_obs: "I41".to_string(),
+                mpc_code_obs: Survey::Ztf.mpc_code().to_string(),
+                survey: Survey::Ztf,
                 night_id,
             },
         }

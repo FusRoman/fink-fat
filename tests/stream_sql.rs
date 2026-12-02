@@ -24,13 +24,17 @@ use std::sync::Mutex;
 use camino::Utf8Path;
 use common::{
     database_url, load_fixture,
-    stream::{engine_config, storage_dir, synthetic_alerts},
+    stream::{DIA_OBJECT_ID_OFFSET, engine_config, storage_dir, synthetic_alerts},
 };
+use fink_fat_ades::model::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_QUERY};
+use fink_fat_engine::engine_config::kalman_context::KalmanContext;
 use fink_fat_engine::{
     engine_config::EngineConfig,
     topocentric_kf::branching::{BranchCollection, read_archived_log},
 };
-use fink_fat_sql::{incremental, night_sync, rows::ObservationRow, write_bulk_tables};
+use fink_fat_sql::{
+    SqlError, Survey, incremental, night_sync, rows::ObservationRow, write_bulk_tables,
+};
 use fink_fat_stream::{
     AlertRecord, DatabaseConfig, Driver, DriverConfig, DriverStats, ReplaySource, StreamPaths,
 };
@@ -85,6 +89,66 @@ fn database(url: &str) -> DatabaseConfig {
     }
 }
 
+/// A driver over `alerts` (batches of `batch_size`) with the sink of
+/// `database`, not started.
+fn sink_driver<'a>(
+    alerts: Vec<AlertRecord>,
+    batch_size: usize,
+    database: DatabaseConfig,
+    ctx: &'a KalmanContext,
+    config: &'a EngineConfig,
+) -> Driver<'a, 'a, ReplaySource> {
+    let driver_config = DriverConfig {
+        database: Some(database),
+        ..DriverConfig::default()
+    };
+    Driver::new(
+        ReplaySource::from_records(alerts, batch_size),
+        driver_config,
+        ctx,
+        config,
+    )
+    .expect("start driver")
+}
+
+/// `alerts` with every `every`-th one turned into a source of a known
+/// asteroid (no `DiaObject`), and the ids of those.
+fn with_known_objects(alerts: Vec<AlertRecord>, every: usize) -> (Vec<AlertRecord>, Vec<i64>) {
+    let mut known = Vec::new();
+    let alerts = alerts
+        .into_iter()
+        .enumerate()
+        .map(|(i, alert)| {
+            if i % every == 0 {
+                known.push(alert.dia_source_id);
+                AlertRecord {
+                    dia_object_id: None,
+                    ..alert
+                }
+            } else {
+                alert
+            }
+        })
+        .collect();
+    (alerts, known)
+}
+
+/// Every published observation carries its source as `id`, the object
+/// Fink indexes it by as `object_id`, and the stream's survey.
+fn assert_identifiers_published(observations: &[ObservationRow]) {
+    assert!(!observations.is_empty());
+    for row in observations {
+        assert_eq!(
+            row.object_id,
+            (row.id + DIA_OBJECT_ID_OFFSET).to_string(),
+            "observation {}: object_id must be its diaObjectId",
+            row.id
+        );
+        assert_eq!(row.survey, Survey::Lsst);
+        assert_eq!(row.mpc_code_obs, Survey::Lsst.mpc_code());
+    }
+}
+
 /// Run a whole replay of `alerts` with the sink of `database`.
 fn replay(
     alerts: Vec<AlertRecord>,
@@ -130,7 +194,7 @@ fn observation_rows(client: &mut Client) -> Vec<ObservationRow> {
     client
         .query(
             "SELECT id, night_id, object_id, magnitude, mag_err, filter, mpc_code_obs, \
-             ra, ra_err, dec, dec_err, mjd_tt FROM observations",
+             ra, ra_err, dec, dec_err, mjd_tt, survey FROM observations",
             &[],
         )
         .expect("read observations")
@@ -148,6 +212,7 @@ fn observation_rows(client: &mut Client) -> Vec<ObservationRow> {
             dec: r.get(9),
             dec_err: r.get(10),
             mjd_tt: r.get(11),
+            survey: r.get::<_, &str>(12).parse().expect("known survey"),
         })
         .collect()
 }
@@ -237,6 +302,7 @@ fn a_replay_publishes_what_convert_would_load() {
     // The same state loaded by `convert` must give the same tables.
     let streamed: Vec<_> = TABLES.iter().map(|t| digest(&mut client, t)).collect();
     let observations = observation_rows(&mut client);
+    assert_identifiers_published(&observations);
     write_bulk_tables(&collection, &observations, &database_url()).expect("convert");
     let converted: Vec<_> = TABLES.iter().map(|t| digest(&mut client, t)).collect();
     for ((table, streamed), converted) in TABLES.iter().zip(&streamed).zip(&converted) {
@@ -308,12 +374,13 @@ fn incremental_inserts_are_idempotent() {
         magnitude: 20.0,
         mag_err: 0.1,
         filter: 2,
-        mpc_code_obs: "X05".into(),
+        mpc_code_obs: Survey::Lsst.mpc_code().into(),
         ra: 1.0,
         ra_err: 1e-6,
         dec: -0.5,
         dec_err: 1e-6,
         mjd_tt: 61_345.1,
+        survey: Survey::Lsst,
     };
     let first = incremental::insert_observations(&mut transaction, &[row(1), row(2), row(2)])
         .expect("first insert");
@@ -382,5 +449,197 @@ fn db_status_and_migrate_report_the_schema() {
         status()["conflicts"][0],
         "V9999__future is applied but unknown to this binary"
     );
+    reset_database(&mut client);
+}
+
+/// Sources of known asteroids never reach `observations`; the in-scope
+/// ones all do, with both identifiers.
+#[test]
+fn only_in_scope_alerts_are_published_with_both_identifiers() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, obs_dataset, _) = load_fixture();
+    let (alerts, known) = with_known_objects(synthetic_alerts(&obs_dataset), 5);
+    let config = engine_config(&storage_dir(&tmp, "scope"));
+    let mut client = connect();
+    reset_database(&mut client);
+
+    let stats = replay(alerts.clone(), database(&database_url()), &config);
+    assert_eq!(stats.n_no_dia_object, known.len());
+    assert_eq!(stats.n_accepted, alerts.len() - known.len());
+    assert_eq!(stats.n_observations_inserted, stats.n_accepted as u64);
+
+    let observations = observation_rows(&mut client);
+    assert_eq!(observations.len(), stats.n_accepted);
+    assert_identifiers_published(&observations);
+    assert!(
+        observations.iter().all(|row| !known.contains(&row.id)),
+        "a source of a known asteroid was published"
+    );
+}
+
+/// Killed mid-night and restarted, the driver publishes the same
+/// `observations` as an uninterrupted run: the journal replay and the
+/// outbox keep each alert's `diaObjectId` and survey.
+#[test]
+fn an_interrupted_replay_publishes_the_same_identifiers() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, obs_dataset, _) = load_fixture();
+    let (alerts, _) = with_known_objects(synthetic_alerts(&obs_dataset), 7);
+    let mut client = connect();
+
+    // Reference: start to finish.
+    reset_database(&mut client);
+    let reference_config = engine_config(&storage_dir(&tmp, "reference"));
+    replay(alerts.clone(), database(&database_url()), &reference_config);
+    let reference = digest(&mut client, "observations");
+
+    // Interrupted mid-night (batches of one alert), then restarted.
+    reset_database(&mut client);
+    let config = engine_config(&storage_dir(&tmp, "interrupted"));
+    let ctx = config.build_context();
+    let mut first = sink_driver(alerts.clone(), 1, database(&database_url()), &ctx, &config);
+    // Stop inside a night, after a few closed ones, at an arbitrary alert.
+    let stop_here = |driver: &Driver<'_, '_, ReplaySource>| {
+        let stats = driver.stats();
+        stats.n_nights_closed >= 2 && driver.open_night_id().is_some() && stats.n_accepted % 3 == 1
+    };
+    while !stop_here(&first) {
+        assert!(
+            first.step().expect("step"),
+            "stopped before the stream ended"
+        );
+    }
+    drop(first);
+    sink_driver(alerts, 1, database(&database_url()), &ctx, &config)
+        .run()
+        .expect("resumed run");
+
+    assert_eq!(digest(&mut client, "observations"), reference);
+    assert_identifiers_published(&observation_rows(&mut client));
+}
+
+/// The queries shared by the `fink-fat submit` CLI and the explorer's
+/// lineage page and ADES export read the streamed identifiers back
+/// unchanged: best branch → its observations → `survey` parsed, `object_id`
+/// the `diaObjectId`, `id` the `diaSourceId` (the key `branch_observations`
+/// joins on).
+#[test]
+fn the_shared_ades_queries_read_back_both_identifiers() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, obs_dataset, _) = load_fixture();
+    let alerts = synthetic_alerts(&obs_dataset);
+    let config = engine_config(&storage_dir(&tmp, "ades"));
+    let mut client = connect();
+    reset_database(&mut client);
+    replay(alerts, database(&database_url()), &config);
+
+    let lineages: Vec<String> = client
+        .query(
+            "SELECT DISTINCT lineage_designation FROM branches \
+             ORDER BY lineage_designation LIMIT 20",
+            &[],
+        )
+        .expect("lineages")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert!(!lineages.is_empty(), "the replay tracked lineages");
+
+    for lineage in &lineages {
+        let branch_id: i64 = client
+            .query_one(RESOLVE_BEST_BRANCH_QUERY, &[lineage])
+            .expect("best branch")
+            .get(0);
+        let rows = client
+            .query(FETCH_BRANCH_OBSERVATIONS_QUERY, &[&branch_id])
+            .expect("branch observations");
+        assert!(!rows.is_empty(), "{lineage}: a branch has observations");
+        for row in rows {
+            let id: i64 = row.get("id");
+            let object_id: String = row.get("object_id");
+            let survey: Survey = row
+                .get::<_, &str>("survey")
+                .parse()
+                .expect("a survey the readers know");
+            assert_eq!(survey, Survey::Lsst, "{lineage}");
+            assert_eq!(
+                object_id,
+                (id + DIA_OBJECT_ID_OFFSET).to_string(),
+                "{lineage}"
+            );
+        }
+    }
+}
+
+/// `observations.survey` accepts the two surveys only, and has no default.
+#[test]
+fn the_survey_column_refuses_unknown_or_missing_values() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut client = connect();
+    reset_database(&mut client);
+    fink_fat_sql::schema::prepare_schema(&mut client).expect("prepare schema");
+
+    let insert = |client: &mut Client, id: i64, survey: Option<&str>| {
+        client.execute(
+            "INSERT INTO observations (id, night_id, object_id, magnitude, mag_err, filter, \
+             mpc_code_obs, ra, ra_err, dec, dec_err, mjd_tt, survey) \
+             VALUES ($1, 1, 'obj', 20, 0.1, 2, 'X05', 1, 0, 0, 0, 61000, $2)",
+            &[&id, &survey],
+        )
+    };
+    for survey in [Survey::Ztf, Survey::Lsst] {
+        let id = survey as i64 + 1;
+        insert(&mut client, id, Some(survey.as_str())).expect("a known survey is accepted");
+    }
+    assert!(
+        insert(&mut client, 10, Some("lsst")).is_err(),
+        "case matters"
+    );
+    assert!(
+        insert(&mut client, 11, Some("WISE")).is_err(),
+        "unknown survey"
+    );
+    assert!(insert(&mut client, 12, None).is_err(), "NOT NULL");
+    reset_database(&mut client);
+}
+
+/// V2 adds `survey NOT NULL` with no default: on a database still holding
+/// observations of the previous schema it fails, and the whole migration
+/// batch is rolled back — the database is left as it was, never half
+/// migrated.
+#[test]
+fn the_survey_migration_refuses_a_table_with_observations() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut client = connect();
+    reset_database(&mut client);
+    // A database at the V1 schema, as a previous fink-fat left it.
+    client
+        .batch_execute(include_str!(
+            "../crates/fink-fat-sql/sql/migrations/V1__baseline.sql"
+        ))
+        .expect("V1 schema");
+    client
+        .execute(
+            "INSERT INTO observations (id, night_id, object_id, magnitude, mag_err, filter, \
+             mpc_code_obs, ra, ra_err, dec, dec_err, mjd_tt) \
+             VALUES (1, 1, '1', 20, 0.1, 2, 'X05', 1, 0, 0, 0, 61000)",
+            &[],
+        )
+        .expect("a V1 observation");
+
+    assert!(matches!(
+        fink_fat_sql::schema::migrate(&mut client),
+        Err(SqlError::Migration(_))
+    ));
+    let has_survey: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'observations' AND column_name = 'survey')",
+            &[],
+        )
+        .expect("columns")
+        .get(0);
+    assert!(!has_survey, "the failed batch is rolled back");
+    assert_eq!(count(&mut client, "SELECT count(*) FROM observations"), 1);
     reset_database(&mut client);
 }

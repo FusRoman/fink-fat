@@ -8,7 +8,7 @@ Tables written by the fink-fat engine (convert, streaming), fink-fat-explorer an
 
 | Name                                                            | Columns | Comment                                                                                                                                                                                                                                                                       | Type       |
 | --------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| [public.observations](public.observations.md)                   | 12      | One row per alert (detection) fed to the tracker: its astrometry, photometry and epoch. Written by fink-fat convert (full reload from a parquet) and by the streaming pipeline (live, idempotent inserts). The only store of past alerts in the database, hence WAL-logged.   | BASE TABLE |
+| [public.observations](public.observations.md)                   | 13      | One row per alert (detection) fed to the tracker: its astrometry, photometry and epoch. Written by fink-fat convert (full reload from a parquet) and by the streaming pipeline (live, idempotent inserts). The only store of past alerts in the database, hence WAL-logged.   | BASE TABLE |
 | [public.archived_trajectories](public.archived_trajectories.md) | 29      | Closed trajectories: lineages that stopped being propagated (stale purge) but whose association history is kept as a result, with their final MAP Kalman state. Keyed by designation; only ever inserted into between full reloads.                                           | BASE TABLE |
 | [public.fink_fat_sync_state](public.fink_fat_sync_state.md)     | 3       | Single-row record of the last nightly swap of the trajectory tables by the streaming pipeline. Empty when no sync ever completed, or after a Postgres crash (UNLOGGED, like the trajectory tables), which makes the pipeline sync again.                                      | BASE TABLE |
 | [public.orbit_fits](public.orbit_fits.md)                       | 24      | Orbit fits computed by fink-fat-explorer (single lineage on demand, or bulk): Gauss IOD then n-body differential correction (outfit). Append-only history, one row per fit; owned by the explorer, never truncated by a load, no FK to the trajectory tables.                 | BASE TABLE |
@@ -43,9 +43,9 @@ erDiagram
 "public.mpc_submissions" }o--o| "public.branches" : "by value, no FK"
 
 "public.observations" {
-  bigint id "Alert identifier: ZTF candid or LSST diaSourceId. Primary key; referenced by branch_observations.obs_id."
+  bigint id "Source identifier: ZTF candid or LSST diaSourceId. fink-fat's processing key: primary key, referenced by branch_observations.obs_id."
   bigint night_id "Observing night of the alert. Batch input: relative night index of the input parquet; streaming: MJD of the Rubin dayObs. Do not mix both in one database."
-  text object_id "Survey object identifier: ZTF objectId; for LSST, the diaSourceId as text (no persistent per-object id for unknown moving objects)."
+  text object_id "Object identifier Fink indexes its alerts by: ZTF objectId or LSST diaObjectId (as text). The bridge to Fink only (portal links, cutouts, reverse search), never a processing key."
   double_precision magnitude "Apparent magnitude (AB for LSST)."
   double_precision mag_err "1-σ magnitude uncertainty."
   smallint filter "Numeric filter code (LSST: u g r i z y = 0 … 5; ZTF: 1 = g, 2 = r, 3 = i)."
@@ -55,6 +55,7 @@ erDiagram
   double_precision dec "Declination, rad (ICRF)."
   double_precision dec_err "1-σ declination error, rad."
   double_precision mjd_tt "Exposure mid-point, MJD TT."
+  text survey "Survey of the alert: ZTF or LSST. Set by the writer: the streaming pipeline from its configuration, fink-fat convert from mpc_code_obs."
 }
 "public.archived_trajectories" {
   text designation "Designation of the branch the trajectory was archived from. Primary key."

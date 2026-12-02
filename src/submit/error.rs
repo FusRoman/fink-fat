@@ -72,6 +72,11 @@ pub enum SubmitError {
     #[error("MPC request failed: {0}")]
     Http(#[from] reqwest::Error),
 
+    /// An `observations.survey` value names no known survey (the column's
+    /// `CHECK` constraint makes this a schema mismatch, not bad data).
+    #[error(transparent)]
+    UnknownSurvey(#[from] fink_fat_ades::survey::UnknownSurvey),
+
     /// Any pure ADES/MPC logic failure (invalid trkSub, unknown band, schema
     /// violation building the document, unparseable MPC response, ...).
     #[error(transparent)]

@@ -23,7 +23,7 @@ The "Schema" column says how a table's structure evolves: by a versioned
 
 | Table | Owner | Schema | Persistence | Content |
 | --- | --- | --- | --- | --- |
-| `observations` | engine | migration | LOGGED | One row per alert: `id`, `night_id`, `object_id`, `ra`/`dec` and their errors, `magnitude`/`mag_err`, `filter`, `mjd_tt`, `mpc_code_obs`. |
+| `observations` | engine | migration | LOGGED | One row per alert: `id` (the source: ZTF `candid` / LSST `diaSourceId`, the processing key), `night_id`, `object_id` (the object Fink indexes it by: ZTF `objectId` / LSST `diaObjectId`), `survey` (`ZTF` / `LSST`), `ra`/`dec` and their errors, `magnitude`/`mag_err`, `filter`, `mjd_tt`, `mpc_code_obs`. |
 | `branches` | engine | regenerated | UNLOGGED | One row per live branch (candidate track of a lineage), with its score and precomputed arc / night statistics. |
 | `kf_bank` | engine | regenerated | UNLOGGED | Per-branch Kalman bank summary (steps, absolute magnitude). |
 | `branch_observations` | engine | regenerated | UNLOGGED | Branch ↔ observation join, in track order. |
@@ -154,8 +154,10 @@ The schema of the persistent tables is versioned with
 
 - **Migrated**: every table that is not rebuilt from scratch by each load:
   `observations`, `archived_trajectories`, `fink_fat_sync_state`, and the
-  explorer and `submit` tables. Today the only migration is
-  `V1__baseline.sql`. Their schema is the sequence of
+  explorer and `submit` tables: `V1__baseline.sql`, then
+  `V2__observations_survey.sql` (the `observations.survey` column; it needs
+  an empty `observations` table, see its header). Their schema is the
+  sequence of
   `sql/migrations/V{n}__{name}.sql` files. Each file applied to a database is
   recorded in its `refinery_schema_history` table.
 - **Regenerated**: the 6 trajectory tables. `convert` drops and recreates

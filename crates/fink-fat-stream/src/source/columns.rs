@@ -19,6 +19,8 @@ use serde::Deserialize;
 pub struct ColumnMap {
     /// `diaSourceId` (integer).
     pub dia_source_id: String,
+    /// `diaObjectId` (integer; a null value rejects the alert).
+    pub dia_object_id: String,
     /// `visit` (integer).
     pub visit: String,
     /// `midpointMjdTai` (MJD TAI).
@@ -44,6 +46,7 @@ impl Default for ColumnMap {
     fn default() -> Self {
         Self {
             dia_source_id: "diaSourceId".into(),
+            dia_object_id: "diaObjectId".into(),
             visit: "visit".into(),
             midpoint_mjd_tai: "midpointMjdTai".into(),
             ra: "ra".into(),

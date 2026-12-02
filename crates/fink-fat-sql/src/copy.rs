@@ -109,7 +109,7 @@ pub fn copy_observations(
     pb.println(format!("Copying {} rows into {table}...", rows.len()));
     let sink = transaction.copy_in(&format!(
         "COPY {table} (id, night_id, object_id, magnitude, mag_err, filter, \
-         mpc_code_obs, ra, ra_err, dec, dec_err, mjd_tt) FROM STDIN BINARY"
+         mpc_code_obs, ra, ra_err, dec, dec_err, mjd_tt, survey) FROM STDIN BINARY"
     ))?;
     let mut writer = BinaryCopyInWriter::new(
         sink,
@@ -126,6 +126,7 @@ pub fn copy_observations(
             Type::FLOAT8,
             Type::FLOAT8,
             Type::FLOAT8,
+            Type::TEXT,
         ],
     );
     for row in rows {
@@ -142,6 +143,7 @@ pub fn copy_observations(
             &row.dec,
             &row.dec_err,
             &row.mjd_tt,
+            &row.survey.as_str(),
         ])?;
         pb.inc(1);
     }

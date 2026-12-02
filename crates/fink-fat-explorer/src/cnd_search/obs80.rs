@@ -204,6 +204,7 @@ pub fn build_obs80_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::survey::Survey;
 
     /// Example obs80 line from the CND API docs, used (like the Python
     /// port's tests) to pin down the exact column offsets for the
@@ -281,7 +282,15 @@ mod tests {
         let ra_deg = 15.0 * (15.0 + 56.0 / 60.0 + 36.807 / 3600.0);
         let dec_deg = -(23.0 + 12.0 / 60.0 + 43.67 / 3600.0);
 
-        let line = build_obs80_line(42, ra_deg, dec_deg, mjd_tt, 21.55, 5, "X05");
+        let line = build_obs80_line(
+            42,
+            ra_deg,
+            dec_deg,
+            mjd_tt,
+            21.55,
+            5,
+            Survey::Lsst.mpc_code(),
+        );
 
         assert_eq!(line.len(), 80);
         assert_eq!(&line[5..12], pack_branch_id(42));
@@ -290,7 +299,7 @@ mod tests {
         assert_eq!(&line[44..56], "-23 12 43.67");
         assert_eq!(&line[65..70], "21.55");
         assert_eq!(&line[70..71], "y");
-        assert_eq!(&line[77..80], "X05");
+        assert_eq!(&line[77..80], Survey::Lsst.mpc_code());
     }
 
     /// Round-trips `build_obs80_line`'s output through `photom`'s own obs80
@@ -306,7 +315,15 @@ mod tests {
 
         let ra_deg = 15.0 * (15.0 + 56.0 / 60.0 + 36.807 / 3600.0);
         let dec_deg = -(23.0 + 12.0 / 60.0 + 43.67 / 3600.0);
-        let line = build_obs80_line(42, ra_deg, dec_deg, 60_080.5, 21.55, 5, "X05");
+        let line = build_obs80_line(
+            42,
+            ra_deg,
+            dec_deg,
+            60_080.5,
+            21.55,
+            5,
+            Survey::Lsst.mpc_code(),
+        );
 
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("round_trip.obs80");

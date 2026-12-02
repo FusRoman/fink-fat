@@ -23,12 +23,15 @@ pub enum ObsErrorModelChoice {
 }
 
 impl ObsErrorModelChoice {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Fcct14 => "FCCT14 (Farnocchia et al. 2014)",
-            Self::Cbm10 => "CBM10 (Chesley, Baer & Monet 2010)",
-            Self::Vfcc17 => "VFCC17 (Vereš et al. 2017)",
-            Self::Lsst => "LSST (empirical Rubin/X05, Fink diaSource-derived)",
+            Self::Fcct14 => "FCCT14 (Farnocchia et al. 2014)".to_string(),
+            Self::Cbm10 => "CBM10 (Chesley, Baer & Monet 2010)".to_string(),
+            Self::Vfcc17 => "VFCC17 (Vereš et al. 2017)".to_string(),
+            Self::Lsst => format!(
+                "LSST (empirical Rubin/{}, Fink diaSource-derived)",
+                crate::survey::Survey::Lsst.mpc_code()
+            ),
         }
     }
 }

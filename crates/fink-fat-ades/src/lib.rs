@@ -35,6 +35,9 @@
 //!   submitter/telescope identity shape shared by `fink-fat submit`'s
 //!   `--submitter-config` YAML file and the explorer's form that generates
 //!   it.
+//! - [`survey`] — [`survey::Survey`], the alert survey of an observation
+//!   (`observations.survey`), shared by every writer and reader of that
+//!   table.
 //! - [`format_epoch`] / [`lsst_band`] — small formatting helpers `model`
 //!   depends on.
 //! - [`error`] — [`error::AdesError`], the typed error enum every fallible
@@ -49,6 +52,7 @@ pub mod quality_tier;
 pub mod schema_validation;
 pub mod submission_status_api;
 pub mod submitter_config;
+pub mod survey;
 pub mod wamo;
 pub mod xml;
 pub mod xml_format;

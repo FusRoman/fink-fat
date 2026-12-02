@@ -63,6 +63,20 @@ pub enum StreamError {
     #[error("alert source: {0}")]
     Source(String),
 
+    /// A log written by an older driver, in a format this one cannot read,
+    /// still holds entries (see [`crate::log_format`]).
+    #[error(
+        "{legacy} was written by an older fink-fat-stream in a format this version cannot \
+         read, and is not empty. Finish it with the version that wrote it (close the night / \
+         flush the outbox), then delete it; this version writes {current}"
+    )]
+    LegacyLog {
+        /// The legacy log.
+        legacy: Utf8PathBuf,
+        /// The current-format log it is the predecessor of.
+        current: Utf8PathBuf,
+    },
+
     /// The logging subscriber could not be installed.
     #[error(transparent)]
     Logging(#[from] LogInitError),

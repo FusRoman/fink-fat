@@ -5,7 +5,7 @@
 //!
 //! | Stage | Function | Needs | Rejection |
 //! |-------|----------|-------|-----------|
-//! | cuts + conversion | [`convert`] / [`Ingestor::convert`] | the alert alone | [`Rejection::Cut`], [`Rejection::Unconvertible`] |
+//! | scope + cuts + conversion | [`convert`] / [`Ingestor::convert`] | the alert alone | [`Rejection::NoDiaObject`], [`Rejection::Cut`], [`Rejection::Unconvertible`] |
 //! | deduplication | [`Ingestor::accept`] | the set of ids accepted tonight | [`Rejection::Duplicate`] |
 //!
 //! The conversion itself is photom's ([`dia_source_to_observation`]: units,
@@ -46,6 +46,12 @@ use crate::record::AlertRecord;
 /// counted and logged, and the stream goes on.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rejection {
+    /// The source has no `DiaObject`: Rubin associated it with a *known*
+    /// solar-system object (`diaObjectId` 0 or null, see
+    /// [`AlertRecord::dia_object_id`]). Out of fink-fat's scope, which is
+    /// unknown objects — and without a `diaObjectId` Fink could not be
+    /// linked to anyway.
+    NoDiaObject,
     /// The alert failed a science-quality cut.
     Cut(CutReason),
     /// The alert cannot be converted (bad flux, coordinates, band, visit…).
@@ -54,11 +60,23 @@ pub enum Rejection {
     Duplicate,
 }
 
-/// Apply `cuts`, then convert `record` with `params` — the stateless
-/// first stage (see the [module doc](self#two-stages)).
+/// An alert that passed the stateless stage: its photom observation, plus
+/// the `diaObjectId` linking it to Fink, now known to exist.
+#[derive(Debug, Clone)]
+pub struct ConvertedAlert {
+    /// The observation, with its night and visit.
+    pub observation: LsstObservation,
+    /// The alert's `diaObjectId` (see [`AlertRecord::dia_object_id`]).
+    pub dia_object_id: i64,
+}
+
+/// Check the alert's scope, apply `cuts`, then convert `record` with
+/// `params` — the stateless first stage (see the
+/// [module doc](self#two-stages)).
 ///
-/// Cuts come first: they are cheaper, and a cut alert need not be
-/// convertible.
+/// The scope comes first (an alert of a known object is not tracked
+/// whatever its quality), then the cuts: they are cheaper, and a cut alert
+/// need not be convertible.
 ///
 /// # Arguments
 /// * `record` – The alert.
@@ -66,19 +84,27 @@ pub enum Rejection {
 /// * `params` – Conversion parameters (astrometric floor).
 ///
 /// # Returns
-/// The photom observation, with its night and visit.
+/// The photom observation, with its night and visit, and the alert's
+/// `diaObjectId`.
 ///
 /// # Errors
-/// [`Rejection::Cut`] or [`Rejection::Unconvertible`]; never
-/// [`Rejection::Duplicate`] (see [`Ingestor`]).
+/// [`Rejection::NoDiaObject`], [`Rejection::Cut`] or
+/// [`Rejection::Unconvertible`]; never [`Rejection::Duplicate`] (see
+/// [`Ingestor`]).
 pub fn convert(
     record: &AlertRecord,
     cuts: &LsstQualityCuts,
     params: &LsstConversionParams,
-) -> Result<LsstObservation, Rejection> {
+) -> Result<ConvertedAlert, Rejection> {
+    let dia_object_id = record.dia_object_id.ok_or(Rejection::NoDiaObject)?;
     let source = record.dia_source();
     cuts.check(&source).map_err(Rejection::Cut)?;
-    dia_source_to_observation(&source, params).map_err(Rejection::Unconvertible)
+    let observation =
+        dia_source_to_observation(&source, params).map_err(Rejection::Unconvertible)?;
+    Ok(ConvertedAlert {
+        observation,
+        dia_object_id,
+    })
 }
 
 /// Both ingestion stages, with the configuration and the per-night
@@ -112,8 +138,9 @@ impl Ingestor {
     /// alert's night is known to be the open one.
     ///
     /// # Errors
-    /// [`Rejection::Cut`] or [`Rejection::Unconvertible`].
-    pub fn convert(&self, record: &AlertRecord) -> Result<LsstObservation, Rejection> {
+    /// [`Rejection::NoDiaObject`], [`Rejection::Cut`] or
+    /// [`Rejection::Unconvertible`].
+    pub fn convert(&self, record: &AlertRecord) -> Result<ConvertedAlert, Rejection> {
         convert(record, &self.cuts, &self.params)
     }
 
@@ -139,10 +166,10 @@ impl Ingestor {
     ///
     /// # Errors
     /// The [`Rejection`] of the alert.
-    pub fn ingest(&mut self, record: &AlertRecord) -> Result<LsstObservation, Rejection> {
-        let observation = self.convert(record)?;
+    pub fn ingest(&mut self, record: &AlertRecord) -> Result<ConvertedAlert, Rejection> {
+        let converted = self.convert(record)?;
         self.accept(record.dia_source_id)?;
-        Ok(observation)
+        Ok(converted)
     }
 
     /// Forget the accepted ids: the night closed, the next one starts with
@@ -169,12 +196,30 @@ mod tests {
     #[test]
     fn a_valid_alert_is_converted_with_its_night_and_visit() {
         let record = sample_record();
-        let obs = ingestor(LsstQualityCuts::default())
+        let converted = ingestor(LsstQualityCuts::default())
             .ingest(&record)
             .unwrap();
+        assert_eq!(converted.dia_object_id, 1_200);
+        let obs = converted.observation;
         assert_eq!(obs.input.id, 1_234);
         assert_eq!(obs.visit, record.visit);
         assert_eq!(obs.night_id, record.night_id().unwrap());
+    }
+
+    #[test]
+    fn an_alert_without_dia_object_is_out_of_scope() {
+        let record = AlertRecord {
+            dia_object_id: None,
+            // Would also be unconvertible: the scope is checked first.
+            psf_flux_njy: -1.0,
+            ..sample_record()
+        };
+        assert_eq!(
+            ingestor(LsstQualityCuts::default())
+                .ingest(&record)
+                .unwrap_err(),
+            Rejection::NoDiaObject
+        );
     }
 
     #[test]

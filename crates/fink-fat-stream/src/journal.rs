@@ -72,10 +72,16 @@ use std::{
 use camino::Utf8Path;
 use fink_fat_engine::framed_log::{read_frames, write_frame};
 
-use crate::{error::Result, record::AlertRecord};
+use crate::{error::Result, log_format::check_legacy_logs, record::AlertRecord};
 
-/// Filename of the journal under the engine's `storage_path`.
-pub const JOURNAL_FILENAME: &str = "night_journal.rkyvlog";
+/// Filename of the journal under the engine's `storage_path`. The `v2`
+/// is the format version (see [`crate::log_format`]): v2 added
+/// [`AlertRecord::dia_object_id`].
+pub const JOURNAL_FILENAME: &str = "night_journal.v2.rkyvlog";
+
+/// Filenames of the journal in older formats, checked by
+/// [`NightJournal::open`].
+pub const LEGACY_JOURNAL_FILENAMES: &[&str] = &["night_journal.rkyvlog"];
 
 /// One step of the open night, as recorded in the journal (see the
 /// [module doc](self#content)).
@@ -110,6 +116,8 @@ impl NightJournal {
     /// Open (or create) the journal at `path` and read back its entries.
     ///
     /// # Steps
+    /// 0. Refuse a non-empty journal of an older format next to `path`
+    ///    (an empty one is removed), see [`check_legacy_logs`].
     /// 1. Read every complete frame ([`read_frames`]); a missing file is an
     ///    empty journal.
     /// 2. Open the file in append mode (creating it if needed).
@@ -126,9 +134,11 @@ impl NightJournal {
     /// order (empty for a new journal or one truncated at the last close).
     ///
     /// # Errors
-    /// I/O errors, or a complete frame that fails `rkyv` validation (a
-    /// corrupt file, as opposed to a torn tail).
+    /// [`StreamError::LegacyLog`](crate::StreamError::LegacyLog), I/O
+    /// errors, or a complete frame that fails `rkyv` validation (a corrupt
+    /// file, as opposed to a torn tail).
     pub fn open(path: &Utf8Path) -> Result<(Self, Vec<JournalEntry>)> {
+        check_legacy_logs(path, LEGACY_JOURNAL_FILENAMES)?;
         let read = read_frames::<Vec<JournalEntry>>(path)?;
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         if read.torn_tail {
@@ -283,5 +293,56 @@ mod tests {
 
         let (_, replayed) = NightJournal::open(&path).unwrap();
         assert_eq!(replayed, entries()[1..].to_vec());
+    }
+
+    /// The journal keeps both identifiers of every alert across a restart:
+    /// the replay re-ingests them, so a lost `diaObjectId` would publish a
+    /// wrong `object_id` (or let an out-of-scope alert in).
+    #[test]
+    fn both_identifiers_survive_a_reopening() {
+        let dir = TempDir::new().unwrap();
+        let path = journal_path(&dir);
+        let without_object = AlertRecord {
+            dia_source_id: 5_678,
+            dia_object_id: None,
+            ..sample_record()
+        };
+        let (mut journal, _) = NightJournal::open(&path).unwrap();
+        journal
+            .append(vec![
+                JournalEntry::Alert(sample_record()),
+                JournalEntry::Alert(without_object.clone()),
+            ])
+            .unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+
+        let (_, replayed) = NightJournal::open(&path).unwrap();
+        let alerts: Vec<(i64, Option<i64>)> = replayed
+            .iter()
+            .map(|entry| match entry {
+                JournalEntry::Alert(record) => (record.dia_source_id, record.dia_object_id),
+                JournalEntry::VisitEmitted { .. } => panic!("no marker was written"),
+            })
+            .collect();
+        assert_eq!(alerts, vec![(1_234, Some(1_200)), (5_678, None)]);
+    }
+
+    #[test]
+    fn a_journal_of_the_previous_format_blocks_the_opening_unless_empty() {
+        let dir = TempDir::new().unwrap();
+        let path = journal_path(&dir);
+        let legacy = dir.path().join(LEGACY_JOURNAL_FILENAMES[0]);
+
+        std::fs::write(&legacy, b"").unwrap();
+        assert!(NightJournal::open(&path).is_ok());
+        assert!(!legacy.exists(), "an empty legacy journal is removed");
+
+        std::fs::write(&legacy, b"frames of an acknowledged night").unwrap();
+        assert!(matches!(
+            NightJournal::open(&path),
+            Err(crate::StreamError::LegacyLog { .. })
+        ));
+        assert!(legacy.exists(), "a legacy journal with content is kept");
     }
 }

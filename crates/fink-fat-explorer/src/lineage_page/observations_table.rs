@@ -1,5 +1,5 @@
 use crate::format_epoch::iso_utc;
-use crate::survey::{observation_link, ObsLink};
+use crate::survey::observation_link;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -12,17 +12,18 @@ use super::observations_table_glossary::ObservationsTableGlossary;
 /// re-exported here under this module's original path.
 pub use fink_fat_ades::model::ObservationRow;
 
-/// The lineage page's observatory link for one observation — an inherent
-/// method can't be added to [`ObservationRow`] directly any more (it's
-/// defined in another crate), so this extension trait keeps the `obs.link()`
-/// call site unchanged.
+/// The lineage page's Fink link for one observation — an inherent method
+/// can't be added to [`ObservationRow`] directly (it's defined in another
+/// crate), so this extension trait keeps the `obs.link()` call site.
 trait ObservationRowExt {
-    fn link(&self) -> ObsLink;
+    /// Fink portal page of the observation's object (see
+    /// [`observation_link`]).
+    fn link(&self) -> String;
 }
 
 impl ObservationRowExt for ObservationRow {
-    fn link(&self) -> ObsLink {
-        observation_link(&self.object_id, &self.mpc_code_obs)
+    fn link(&self) -> String {
+        observation_link(&self.object_id, self.survey)
     }
 }
 
@@ -41,6 +42,7 @@ struct ObservationRowSql {
     mag_err: f64,
     filter: i16,
     mpc_code_obs: String,
+    survey: String,
     night_id: i64,
 }
 
@@ -50,9 +52,15 @@ struct ObservationRowSql {
 /// that impl would implement a foreign trait (`From`) for a foreign type
 /// from this crate's `ObservationRowSql` parameter, which the orphan rule
 /// only allows when the target type itself is local.
+///
+/// # Errors
+/// An `observations.survey` value naming no known survey (excluded by the
+/// column's `CHECK` constraint, so a schema mismatch).
 #[cfg(feature = "server")]
-fn observation_row_from_sql(r: ObservationRowSql) -> ObservationRow {
-    ObservationRow {
+fn observation_row_from_sql(
+    r: ObservationRowSql,
+) -> Result<ObservationRow, fink_fat_ades::survey::UnknownSurvey> {
+    Ok(ObservationRow {
         id: r.id,
         object_id: r.object_id,
         position: r.position,
@@ -65,8 +73,9 @@ fn observation_row_from_sql(r: ObservationRowSql) -> ObservationRow {
         mag_err: r.mag_err,
         filter: r.filter,
         mpc_code_obs: r.mpc_code_obs,
+        survey: r.survey.parse()?,
         night_id: r.night_id,
-    }
+    })
 }
 
 /// Fetch a branch's observations in track order — the query shared by
@@ -80,19 +89,15 @@ pub(crate) async fn fetch_branch_observations(
     use crate::get_pool;
 
     let pool = get_pool().await;
-    let rows: Vec<ObservationRowSql> = sqlx::query_as(
-        "SELECT o.id, o.object_id, bo.position, o.mjd_tt, o.ra, o.ra_err, o.dec, o.dec_err,
-                o.magnitude, o.mag_err, o.filter, o.mpc_code_obs, o.night_id
-         FROM branch_observations bo
-         JOIN observations o ON o.id = bo.obs_id
-         WHERE bo.branch_id = $1
-         ORDER BY bo.position",
-    )
-    .bind(branch_id)
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<ObservationRowSql> =
+        sqlx::query_as(fink_fat_ades::model::FETCH_BRANCH_OBSERVATIONS_QUERY)
+            .bind(branch_id)
+            .fetch_all(pool)
+            .await?;
 
-    Ok(rows.into_iter().map(observation_row_from_sql).collect())
+    rows.into_iter()
+        .map(|row| observation_row_from_sql(row).map_err(|e| sqlx::Error::Decode(Box::new(e))))
+        .collect()
 }
 
 /// A lineage's best branch (highest `cumulative_llr`) and its observations —
@@ -153,6 +158,7 @@ pub fn ObservationsTable(observations: Vec<ObservationRow>) -> Element {
                         thead {
                             tr {
                                 th { "#" }
+                                th { "SourceId" }
                                 th { "ObjectId" }
                                 th {
                                     label { class: "flex items-center gap-2 cursor-pointer normal-case font-normal",
@@ -183,22 +189,14 @@ pub fn ObservationsTable(observations: Vec<ObservationRow>) -> Element {
                             for obs in &observations {
                                 tr { key: "{obs.id}",
                                     td { "{obs.position}" }
+                                    td { "{obs.id}" }
                                     td {
-                                        match obs.link() {
-                                            ObsLink::Valid(href) => rsx! {
-                                                a {
-                                                    href: "{href}",
-                                                    target: "_blank",
-                                                    rel: "noopener noreferrer",
-                                                    class: "link link-secondary",
-                                                    "{obs.object_id}"
-                                                }
-                                            },
-                                            ObsLink::Unknown(code) => rsx! {
-                                                span { class: "text-error", title: "Unknown observatory code: {code}",
-                                                    "{obs.object_id} (unknown observatory)"
-                                                }
-                                            },
+                                        a {
+                                            href: "{obs.link()}",
+                                            target: "_blank",
+                                            rel: "noopener noreferrer",
+                                            class: "link link-secondary",
+                                            "{obs.object_id}"
                                         }
                                     }
                                     td {
@@ -224,5 +222,49 @@ pub fn ObservationsTable(observations: Vec<ObservationRow>) -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "server"))]
+mod tests {
+    use super::*;
+    use fink_fat_ades::survey::Survey;
+
+    fn sql_row(survey: &str) -> ObservationRowSql {
+        ObservationRowSql {
+            id: 171_264_337_291_771_995,
+            object_id: "171264337157554278".to_string(),
+            position: 1,
+            mjd_tt: 61_371.26,
+            ra: 0.92,
+            ra_err: 1e-8,
+            dec: -0.49,
+            dec_err: 1e-8,
+            magnitude: 17.88,
+            mag_err: 0.01,
+            filter: 3,
+            mpc_code_obs: Survey::Lsst.mpc_code().to_string(),
+            survey: survey.to_string(),
+            night_id: 61_370,
+        }
+    }
+
+    /// Both identifiers go through unchanged — the page links `object_id`
+    /// (the `diaObjectId`) and keys rows by `id` (the `diaSourceId`).
+    #[test]
+    fn a_sql_row_keeps_both_identifiers_and_its_survey() {
+        let row = observation_row_from_sql(sql_row("LSST")).unwrap();
+        assert_eq!(row.id, 171_264_337_291_771_995);
+        assert_eq!(row.object_id, "171264337157554278");
+        assert_eq!(row.survey, Survey::Lsst);
+        assert_eq!(
+            crate::survey::observation_link(&row.object_id, row.survey),
+            "https://lsst.fink-portal.org/171264337157554278"
+        );
+    }
+
+    #[test]
+    fn a_survey_the_explorer_does_not_know_is_an_error() {
+        assert!(observation_row_from_sql(sql_row("WISE")).is_err());
     }
 }

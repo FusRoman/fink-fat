@@ -128,7 +128,7 @@ use crate::{
     config::DriverConfig,
     error::Result,
     events::StreamEvent,
-    ingest::{Ingestor, Rejection},
+    ingest::{ConvertedAlert, Ingestor, Rejection},
     journal::{JOURNAL_FILENAME, JournalEntry, NightJournal},
     night::LiveNight,
     record::AlertRecord,
@@ -172,8 +172,9 @@ impl StreamPaths {
 
 /// Running counters of a driver (see [`Driver::stats`]).
 ///
-/// Every received alert ends in exactly one of `n_accepted`, `n_cut`,
-/// `n_unconvertible`, `n_duplicates` or `n_late`, so after a run without
+/// Every received alert ends in exactly one of `n_accepted`,
+/// `n_no_dia_object`, `n_cut`, `n_unconvertible`, `n_duplicates` or
+/// `n_late`, so after a run without
 /// restart `n_received` is their sum. After a restart, `n_accepted` also
 /// counts the alerts replayed from the journal, which `n_received` does not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -182,6 +183,9 @@ pub struct DriverStats {
     pub n_received: usize,
     /// Alerts handed to the tracker (journal replays included).
     pub n_accepted: usize,
+    /// Alerts of a known solar-system object (no `diaObjectId`), out of
+    /// scope.
+    pub n_no_dia_object: usize,
     /// Alerts failing a quality cut.
     pub n_cut: usize,
     /// Alerts that could not be converted.
@@ -220,6 +224,7 @@ impl DriverStats {
     /// Increment the counter matching `rejection`.
     fn record_rejection(&mut self, rejection: &Rejection) {
         match rejection {
+            Rejection::NoDiaObject => self.n_no_dia_object += 1,
             Rejection::Cut(_) => self.n_cut += 1,
             Rejection::Unconvertible(_) => self.n_unconvertible += 1,
             Rejection::Duplicate => self.n_duplicates += 1,
@@ -675,9 +680,12 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         self.stats.n_received += 1;
         self.event_time = self.event_time.max(record.arrival_mjd);
 
-        // 1. Cuts + conversion.
-        let observation = match self.ingestor.convert(&record) {
-            Ok(observation) => observation,
+        // 1. Scope, cuts and conversion.
+        let ConvertedAlert {
+            observation,
+            dia_object_id,
+        } = match self.ingestor.convert(&record) {
+            Ok(converted) => converted,
             Err(rejection) => {
                 self.reject(&record, rejection);
                 return Ok(());
@@ -702,7 +710,11 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         // 4. Journal (and SQL outbox), then 5. assembler.
         self.stats.n_accepted += 1;
         if self.sink.is_some() {
-            self.pending_rows.push(observation_row(&observation));
+            self.pending_rows.push(observation_row(
+                &observation,
+                dia_object_id,
+                self.config.survey,
+            ));
         }
         let arrival = record.arrival_mjd;
         self.pending.push(JournalEntry::Alert(record));
@@ -1052,7 +1064,9 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     fn replay_alert(&mut self, record: &AlertRecord, night_id: NightId) -> Result<()> {
         self.event_time = self.event_time.max(record.arrival_mjd);
         let observation = match self.ingestor.ingest(record) {
-            Ok(observation) if observation.night_id == night_id => observation,
+            Ok(ConvertedAlert { observation, .. }) if observation.night_id == night_id => {
+                observation
+            }
             // Cannot happen with a journal this driver wrote (it is
             // truncated at every close), but never let it reach the night.
             Ok(_) => {

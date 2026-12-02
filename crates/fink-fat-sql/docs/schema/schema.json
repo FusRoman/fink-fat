@@ -11,7 +11,7 @@
           "name": "id",
           "type": "bigint",
           "nullable": false,
-          "comment": "Alert identifier: ZTF candid or LSST diaSourceId. Primary key; referenced by branch_observations.obs_id."
+          "comment": "Source identifier: ZTF candid or LSST diaSourceId. fink-fat's processing key: primary key, referenced by branch_observations.obs_id."
         },
         {
           "name": "night_id",
@@ -23,7 +23,7 @@
           "name": "object_id",
           "type": "text",
           "nullable": false,
-          "comment": "Survey object identifier: ZTF objectId; for LSST, the diaSourceId as text (no persistent per-object id for unknown moving objects)."
+          "comment": "Object identifier Fink indexes its alerts by: ZTF objectId or LSST diaObjectId (as text). The bridge to Fink only (portal links, cutouts, reverse search), never a processing key."
         },
         {
           "name": "magnitude",
@@ -78,6 +78,12 @@
           "type": "double precision",
           "nullable": false,
           "comment": "Exposure mid-point, MJD TT."
+        },
+        {
+          "name": "survey",
+          "type": "text",
+          "nullable": false,
+          "comment": "Survey of the alert: ZTF or LSST. Set by the writer: the streaming pipeline from its configuration, fink-fat convert from mpc_code_obs."
         }
       ],
       "indexes": [
@@ -217,6 +223,26 @@
           "referenced_table": "",
           "columns": [
             "ra"
+          ]
+        },
+        {
+          "name": "observations_survey_check",
+          "type": "CHECK",
+          "def": "CHECK ((survey = ANY (ARRAY['ZTF'::text, 'LSST'::text])))",
+          "table": "public.observations",
+          "referenced_table": "",
+          "columns": [
+            "survey"
+          ]
+        },
+        {
+          "name": "observations_survey_not_null",
+          "type": "n",
+          "def": "NOT NULL survey",
+          "table": "public.observations",
+          "referenced_table": "",
+          "columns": [
+            "survey"
           ]
         },
         {
@@ -3473,7 +3499,7 @@
   ],
   "driver": {
     "name": "postgres",
-    "database_version": "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+    "database_version": "PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
     "meta": {
       "current_schema": "public",
       "search_paths": [

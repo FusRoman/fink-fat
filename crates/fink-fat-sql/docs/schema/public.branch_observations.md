@@ -61,9 +61,9 @@ erDiagram
   bigint well_sampled_nights "Number of nights with at least two observations of the track."
 }
 "public.observations" {
-  bigint id "Alert identifier: ZTF candid or LSST diaSourceId. Primary key; referenced by branch_observations.obs_id."
+  bigint id "Source identifier: ZTF candid or LSST diaSourceId. fink-fat's processing key: primary key, referenced by branch_observations.obs_id."
   bigint night_id "Observing night of the alert. Batch input: relative night index of the input parquet; streaming: MJD of the Rubin dayObs. Do not mix both in one database."
-  text object_id "Survey object identifier: ZTF objectId; for LSST, the diaSourceId as text (no persistent per-object id for unknown moving objects)."
+  text object_id "Object identifier Fink indexes its alerts by: ZTF objectId or LSST diaObjectId (as text). The bridge to Fink only (portal links, cutouts, reverse search), never a processing key."
   double_precision magnitude "Apparent magnitude (AB for LSST)."
   double_precision mag_err "1-σ magnitude uncertainty."
   smallint filter "Numeric filter code (LSST: u g r i z y = 0 … 5; ZTF: 1 = g, 2 = r, 3 = i)."
@@ -73,6 +73,7 @@ erDiagram
   double_precision dec "Declination, rad (ICRF)."
   double_precision dec_err "1-σ declination error, rad."
   double_precision mjd_tt "Exposure mid-point, MJD TT."
+  text survey "Survey of the alert: ZTF or LSST. Set by the writer: the streaming pipeline from its configuration, fink-fat convert from mpc_code_obs."
 }
 ```
 
