@@ -4,7 +4,7 @@
 
 use fink_fat_engine::topocentric_kf::branching::BranchCollection;
 use indicatif::ProgressBar;
-use postgres::{Client, NoTls, Transaction};
+use postgres::Transaction;
 
 use crate::{
     SqlError,
@@ -139,7 +139,7 @@ pub fn write_bulk_tables(
     // `database_url` may embed a plaintext password (`postgres://user:pw@host/db`)
     // — never logged, even at this generic "connecting" granularity.
     pb.println("Connecting to Postgres...");
-    let mut client = Client::connect(database_url, NoTls)?;
+    let mut client = crate::connect(database_url, None)?;
 
     // 0.
     pb.println("Migrating schema...");

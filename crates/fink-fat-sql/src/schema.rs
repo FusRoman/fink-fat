@@ -54,8 +54,10 @@
 //! nightly sync swaps in (see [`crate::night_sync`]). Index and constraint
 //! names are therefore the same in both schemas.
 
+use std::fmt;
+
 use postgres::{Client, Transaction};
-use refinery::{Report, Runner};
+use refinery::{Migration, Report, Runner};
 
 use crate::SqlError;
 
@@ -184,6 +186,152 @@ pub fn migrate(client: &mut Client) -> Result<Report, SqlError> {
         tracing::info!(%migration, "applied schema migration");
     }
     Ok(report)
+}
+
+/// Table in which refinery records the applied migrations (its default name).
+const HISTORY_TABLE: &str = "refinery_schema_history";
+
+/// Identity of one migration; displayed as `V{version}__{name}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationId {
+    /// Schema version the migration leads to.
+    pub version: i32,
+    /// Description part of its file name.
+    pub name: String,
+}
+
+impl fmt::Display for MigrationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "V{}__{}", self.version, self.name)
+    }
+}
+
+impl From<&Migration> for MigrationId {
+    fn from(migration: &Migration) -> Self {
+        Self {
+            version: migration.version(),
+            name: migration.name().to_owned(),
+        }
+    }
+}
+
+/// Why [`migrate`] would refuse to run against a database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationConflict {
+    /// Applied, but its content differs from this binary's (`abort_divergent`).
+    Divergent(MigrationId),
+    /// Applied, but unknown to this binary, which is older than the database
+    /// (`abort_missing`).
+    Unknown(MigrationId),
+    /// Never applied, although a later version is (`abort_missing`).
+    Skipped(MigrationId),
+}
+
+impl fmt::Display for MigrationConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Divergent(id) => write!(f, "{id} was edited after being applied"),
+            Self::Unknown(id) => write!(f, "{id} is applied but unknown to this binary"),
+            Self::Skipped(id) => write!(f, "{id} was never applied, but a later version is"),
+        }
+    }
+}
+
+/// Schema version of a database, compared with this binary's migrations
+/// (see [`schema_status`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaStatus {
+    /// Migrations applied to the database, in version order.
+    pub applied: Vec<MigrationId>,
+    /// Migrations [`migrate`] would apply, in version order.
+    pub pending: Vec<MigrationId>,
+    /// Reasons why [`migrate`] would refuse to run; empty when compatible.
+    pub conflicts: Vec<MigrationConflict>,
+}
+
+impl SchemaStatus {
+    /// Compare the migrations of a binary with those of a database (pure),
+    /// by the rules [`migration_runner`] makes refinery enforce.
+    ///
+    /// # Arguments
+    ///
+    /// * `embedded` — migrations of the binary, in any order.
+    /// * `applied` — migrations recorded in the database, in any order.
+    fn compare(embedded: &[Migration], applied: &[Migration]) -> Self {
+        let sorted = |migrations: &[Migration]| {
+            let mut sorted = migrations.to_vec();
+            sorted.sort();
+            sorted
+        };
+        let (embedded, applied) = (sorted(embedded), sorted(applied));
+        let current = applied.last().map(Migration::version);
+
+        let mut status = Self {
+            applied: applied.iter().map(MigrationId::from).collect(),
+            ..Self::default()
+        };
+        for migration in &applied {
+            match embedded.iter().find(|e| e.version() == migration.version()) {
+                None => status
+                    .conflicts
+                    .push(MigrationConflict::Unknown(migration.into())),
+                // `Migration` equality covers the version, name and checksum.
+                Some(known) if known != migration => status
+                    .conflicts
+                    .push(MigrationConflict::Divergent(migration.into())),
+                Some(_) => {}
+            }
+        }
+        for migration in &embedded {
+            if applied.iter().any(|a| a.version() == migration.version()) {
+                continue;
+            }
+            if current.is_some_and(|current| migration.version() < current) {
+                status
+                    .conflicts
+                    .push(MigrationConflict::Skipped(migration.into()));
+            } else {
+                status.pending.push(migration.into());
+            }
+        }
+        status
+    }
+
+    /// Version of the database schema; `None` when nothing is applied yet.
+    pub fn version(&self) -> Option<i32> {
+        self.applied.last().map(|migration| migration.version)
+    }
+}
+
+/// Reads which migrations are applied to a database and which ones
+/// [`migrate`] would apply, **without changing anything** — a database
+/// without a history table is reported as having nothing applied, and the
+/// table is not created.
+///
+/// Takes no lock: run while another process migrates, it reports the state
+/// before or after that migration.
+///
+/// # Arguments
+///
+/// * `client` — a connection outside any transaction.
+///
+/// # Errors
+///
+/// * [`SqlError::Postgres`] — the database cannot be read.
+/// * [`SqlError::Migration`] — the history table cannot be read.
+pub fn schema_status(client: &mut Client) -> Result<SchemaStatus, SqlError> {
+    let runner = migration_runner();
+    // refinery fails on an absent history table, which is a normal state (an
+    // empty database, or one older than refinery).
+    let has_history: bool = client
+        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&HISTORY_TABLE])?
+        .get(0);
+    let applied = if has_history {
+        runner.get_applied_migrations(client)?
+    } else {
+        Vec::new()
+    };
+    Ok(SchemaStatus::compare(runner.get_migrations(), &applied))
 }
 
 /// Makes a database ready for any fink-fat process: [`migrate`]s the
@@ -371,6 +519,68 @@ pub fn analyze_observation_and_archive_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A migration as embedded in a binary.
+    fn migration(file_stem: &str, sql: &str) -> Migration {
+        Migration::unapplied(file_stem, sql).unwrap()
+    }
+
+    fn ids(migrations: &[MigrationId]) -> Vec<String> {
+        migrations.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn an_empty_database_has_every_migration_pending() {
+        let embedded = [migration("V2__b", "B"), migration("V1__a", "A")];
+        let status = SchemaStatus::compare(&embedded, &[]);
+        assert_eq!(status.version(), None);
+        assert_eq!(ids(&status.pending), ["V1__a", "V2__b"]);
+        assert!(status.conflicts.is_empty());
+    }
+
+    #[test]
+    fn only_the_migrations_after_the_database_version_are_pending() {
+        let embedded = [
+            migration("V1__a", "A"),
+            migration("V2__b", "B"),
+            migration("V3__c", "C"),
+        ];
+        let status = SchemaStatus::compare(&embedded, &embedded[..2]);
+        assert_eq!(status.version(), Some(2));
+        assert_eq!(ids(&status.applied), ["V1__a", "V2__b"]);
+        assert_eq!(ids(&status.pending), ["V3__c"]);
+        assert!(status.conflicts.is_empty());
+    }
+
+    #[test]
+    fn an_older_binary_conflicts_with_the_database() {
+        let applied = [migration("V1__a", "A"), migration("V2__b", "B")];
+        let status = SchemaStatus::compare(&applied[..1], &applied);
+        assert!(status.pending.is_empty());
+        let [MigrationConflict::Unknown(unknown)] = status.conflicts.as_slice() else {
+            panic!("{:?}", status.conflicts);
+        };
+        assert_eq!(unknown.to_string(), "V2__b");
+    }
+
+    #[test]
+    fn an_edited_or_skipped_migration_is_a_conflict() {
+        let embedded = [migration("V1__a", "A"), migration("V2__b", "edited")];
+        let applied = [migration("V2__b", "B")];
+        let status = SchemaStatus::compare(&embedded, &applied);
+        assert!(status.pending.is_empty());
+        assert!(
+            matches!(
+                status.conflicts.as_slice(),
+                [
+                    MigrationConflict::Divergent(divergent),
+                    MigrationConflict::Skipped(skipped),
+                ] if divergent.version == 2 && skipped.version == 1
+            ),
+            "{:?}",
+            status.conflicts
+        );
+    }
 
     /// The embedded migrations are numbered `V1`, `V2`, … with no gap and no
     /// `U` (unversioned) file: refinery's `abort_missing` refuses a version

@@ -259,6 +259,21 @@ impl StreamConfig {
         })
     }
 
+    /// Check what parsing alone does not: the Kafka section's consumer
+    /// properties, exactly as the consumer would build them. Contacts
+    /// nothing, and needs neither the password nor the database URL.
+    ///
+    /// # Errors
+    /// [`StreamError::Config`], see [`KafkaConfig::client_properties`].
+    ///
+    /// [`KafkaConfig::client_properties`]: crate::source::KafkaConfig::client_properties
+    pub fn validate(&self) -> Result<()> {
+        match &self.source {
+            SourceConfig::Kafka(kafka) => kafka.client_properties(None).map(|_| ()),
+            SourceConfig::Replay(_) => Ok(()),
+        }
+    }
+
     /// Read and parse the configuration file at `path`.
     ///
     /// # Errors
@@ -354,6 +369,22 @@ mod tests {
         assert_eq!(kafka.topics, ["alerts"]);
         assert!((kafka.batch_timeout - 2.0 / 86_400.0).abs() < 1e-15);
         assert_eq!(kafka.layout.record, "diaSource");
+    }
+
+    #[test]
+    fn validation_refuses_what_the_kafka_consumer_would() {
+        let validate = |topics: &str, extra: &str| {
+            let yaml = format!(
+                "engine_config: e.yaml\nsource:\n  kind: kafka\n  bootstrap_servers: b\n  \
+                 topics: {topics}\n  group_id: g\n{extra}"
+            );
+            StreamConfig::from_yaml(&yaml, Utf8Path::new("s.yaml"))
+                .unwrap()
+                .validate()
+        };
+        assert!(validate("[t]", "").is_ok());
+        assert!(validate("[]", "").is_err());
+        assert!(validate("[t]", "  extra: { enable.auto.commit: \"true\" }\n").is_err());
     }
 
     #[test]

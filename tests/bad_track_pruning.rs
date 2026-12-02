@@ -91,6 +91,14 @@ struct RunSummary {
 }
 
 impl RunSummary {
+    /// Best recalls first (at most ten), for a failure message.
+    fn top_recalls(&self) -> Vec<f64> {
+        let mut recalls: Vec<f64> = self.recall_per_traj.values().copied().collect();
+        recalls.sort_by(|a, b| b.total_cmp(a));
+        recalls.truncate(10);
+        recalls
+    }
+
     fn n_solid(&self, floor: f64) -> usize {
         self.recall_per_traj
             .values()
@@ -156,8 +164,22 @@ fn run_and_summarize(
     }
 }
 
+/// Route the engine's warnings (failed downloads of the ephemeris or of the UT1
+/// data, their retries…) to the test output. `cargo test` captures it and shows
+/// it only when the test fails, so a failure caused by an external service says
+/// so. `RUST_LOG` overrides the default `warn` level.
+fn init_test_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_test_writer()
+        .try_init();
+}
+
 #[test]
 fn stale_pruning_preserves_real_objects_and_removes_lineages() {
+    init_test_logging();
     let paths: Vec<PathBuf> = sorted_night_paths().into_iter().take(N_NIGHTS).collect();
     assert!(!paths.is_empty(), "tests/data must contain night fixtures");
 
@@ -180,11 +202,18 @@ fn stale_pruning_preserves_real_objects_and_removes_lineages() {
 
     let mut config =
         EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
+    let started = std::time::Instant::now();
     let ctx = config.build_context();
+    // Loading the ephemeris and the UT1 data may download them: a slow or broken
+    // download shows here, in the failure message below.
+    let build_context_time = started.elapsed();
+    let ut1_records = ctx.get_ephem().ut1_provider.as_slice().len();
 
     // ── Run 1: pruning disabled ──────────────────────────────────────────
     config.advance_params.max_lineage_lifetime_nights = 0;
+    let started = std::time::Instant::now();
     let disabled = run_and_summarize(&config, &ctx, &obs_dataset, &ground_truth, &night_ids);
+    let run_time = started.elapsed();
     let solid_disabled: Vec<TrajId> = disabled
         .recall_per_traj
         .iter()
@@ -193,7 +222,14 @@ fn stale_pruning_preserves_real_objects_and_removes_lineages() {
         .collect();
     assert!(
         !solid_disabled.is_empty(),
-        "the fixture should reconstruct some objects with pruning off"
+        "the fixture should reconstruct some objects with pruning off \
+         (build_context {build_context_time:?}, {ut1_records} UT1 records; \
+         run {run_time:?} over {} nights: {} lineages, {} objects touched, best recalls {:?}); \
+         see the captured warnings above for failed downloads",
+        night_ids.len(),
+        disabled.n_lineages,
+        disabled.recall_per_traj.len(),
+        disabled.top_recalls(),
     );
 
     // ── Run 2: mild, safe pruning — floor well below any real evidence ─────

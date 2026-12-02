@@ -119,6 +119,11 @@ def data_volume_name(env: str, volume: str) -> str:
     return f"{env_prefix(env)}-vol-{volume}"
 
 
+def premigrate_prefix(env: str) -> str:
+    """Return the start of the names of pre-migration snapshots, ``ffat-<env>-premigrate-``."""
+    return f"{env_prefix(env)}-premigrate-"
+
+
 def root_volume_name(env: str, role: Role) -> str:
     """Return the boot (root) volume name of a VM, e.g. ``ffat-prod-db-root``."""
     return f"{server_name(env, role)}-root"

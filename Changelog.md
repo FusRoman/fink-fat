@@ -5,7 +5,95 @@ All notable changes to this project will be documented in this file.
 This project follows the principles of [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and uses [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - Unreleased
+## [Unreleased]
+
+## [1.1.0] - 2026-12-02
+
+Version 1.1 puts Fink-FAT in production: the engine gains the commands an
+operator needs to check a configuration and manage the database schema, and
+`ff-ops` now deploys, updates, migrates, restores and repairs the production
+instance on OpenStack.
+
+### Added
+
+#### Command-line interface (`fink-fat`)
+- `fink-fat config check --engine <file> --stream <file> [--json]`: validate
+  engine and stream configuration files with the production loaders, without
+  running anything (the Kafka consumer properties are built exactly as the
+  consumer would, without contacting anything nor needing the password), and
+  list the engine parameters that take their default.
+- `fink-fat db status [--json]`: report the applied and pending schema
+  migrations, and the conflicts that would make a migration refuse to run;
+  read-only, it creates nothing.
+- `fink-fat db migrate`: apply the pending migrations explicitly.
+
+#### Database (`fink-fat-sql`)
+- `schema_status()`: compare the migrations embedded in a binary with those
+  applied to a database (applied, pending, and conflicts: divergent content,
+  database newer than the binary, migration skipped), without taking a lock.
+- `connect()`: a single entry point to open a connection, with an optional
+  connection timeout.
+
+#### Tracking engine (`fink-fat-engine`)
+- UT1 data kept on disk (`<user cache>/fink_fat/eop2/`): a copy younger than
+  a day is used without any network; otherwise the JPL file is downloaded (3
+  attempts of 30 s at most) and checked, a truncated or non-EOP2 answer being
+  refused; when the JPL cannot be reached, an older copy is used with a
+  warning giving its age. A process now starts during a JPL outage as long as
+  one copy exists.
+
+#### Deployment (`ff-ops`, `deploy/`)
+- Deployment of the production instance: Docker Compose files of the three
+  machines (Postgres, the stream, the explorer behind Caddy with a Let's
+  Encrypt certificate, pgAdmin), the production configuration, and the
+  commands `deploy`, `up` (the whole instance from scratch), `status`
+  (services, versions, configuration, disk, schema version, last synced night,
+  Kafka failures and backlog, certificate), `logs`, `tunnel pgadmin` and
+  `doctor`. Postgres settings are computed from the memory of its VM; Docker
+  waits for the data volume at boot; a deployment that changes nothing
+  restarts nothing.
+- Configuration management: `config edit / diff / push / history / rollback`,
+  with the risky parameters announced, a validation by the engine image that
+  will run the files (`fink-fat config check`), the last ten deployments kept
+  on each machine, and containers recreated when a mounted file changes.
+- Updates: `update [--tag]` (plan and diff, checks, then db → compute →
+  explorer; a machine that fails its health checks goes back to its previous
+  image and files), `rollback [--to <entry>]` and `vm upgrade` (system
+  packages, services stopped cleanly and checked after the reboot).
+- Database migrations within `update`: the stream is stopped, Postgres shut
+  down cleanly, a Cinder snapshot of its volume taken (quota checked first),
+  then `fink-fat db migrate` runs all or nothing; on failure the previous
+  version is started again. `deploy` and `rollback` refuse an image that does
+  not match the database schema.
+- `db restore <snapshot>`: a new volume created from the snapshot replaces the
+  one in use (kept, renamed), the Heat stacks adopt it, and the version that
+  suits the restored schema is started; refused when rows were written since
+  the snapshot (unless `--lose-recent-data`); resumes when run again.
+- `volume snapshots [--prune]`: the snapshots of this instance's volumes only
+  (the project is shared); the three newest pre-migration snapshots of each
+  machine are always kept.
+- `volume extend <role> [--no-snapshot] [--power-cycle]`: grow a data volume
+  to its `size_gb` in `infra.yaml` while it stays attached, then its
+  filesystem; `--power-cycle` stops and starts the VM, its services stopped
+  cleanly first, when the cloud does not pass the new size to a running VM.
+  The storage stack refuses to let Heat grow a volume itself, since Heat
+  would detach it from its VM.
+- `vm replace <role> [--no-stop] [--no-snapshot]`: replace a broken VM by a
+  new one with the same address and data volume (clean stop of its services,
+  snapshot, deletion, creation, first-boot checks, then the version it ran
+  deployed again); resumes when run again.
+- `DEPLOYMENT.md`, a walk-through of a production deployment.
+
+### Changed
+- `fink-fat stream` validates its configuration (Kafka consumer properties
+  included) before starting, with the same code as `fink-fat config check`.
+- The bulk loader (`fink-fat convert --format sql`) and the Postgres sink of
+  the stream open their connections through `fink_fat_sql::connect()`.
+- The `bad_track_pruning` integration test reports the engine's warnings (a
+  failed download of the ephemeris or of the UT1 data) and a summary of the
+  run when it fails.
+
+## [1.0.0] - 2026-11-24
 
 Version 1.0 is a complete rewrite of Fink-FAT in Rust. It replaces the Python
 package of the 0.x series (last release: v0.17.0); nothing of the former code,
@@ -113,4 +201,6 @@ configuration or command-line interface is kept.
   the Kalman filter banks and the `outfit` crate.
 - The notebooks, analysis scripts and Python CI of the 0.x series.
 
+[Unreleased]: https://github.com/FusRoman/fink-fat/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/FusRoman/fink-fat/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/FusRoman/fink-fat/compare/v0.17.0...v1.0.0

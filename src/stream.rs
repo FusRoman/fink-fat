@@ -14,6 +14,7 @@
 
 use std::sync::{Arc, atomic::AtomicBool};
 
+use camino::Utf8Path;
 use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
 use fink_fat_stream::{
     AlertSource, Driver, DriverConfig, ReplaySource, StreamConfig, source::KafkaSource,
@@ -23,6 +24,20 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::{init_cli::StreamCliArgs, logging::initialize_logs};
 
+/// Load and validate the stream configuration at `path`, then the engine
+/// configuration it names — shared with `fink-fat config check`.
+///
+/// # Errors
+/// Either file cannot be read, parsed or validated.
+pub fn load_configs(
+    path: &Utf8Path,
+) -> Result<(StreamConfig, EngineConfig), Box<dyn std::error::Error>> {
+    let config = StreamConfig::load(path)?;
+    config.validate()?;
+    let engine_config = EngineConfig::load_engine_config_validated(&config.engine_config)?;
+    Ok((config, engine_config))
+}
+
 /// Run `fink-fat stream` (see the [module doc](self)).
 ///
 /// # Errors
@@ -31,8 +46,7 @@ use crate::{init_cli::StreamCliArgs, logging::initialize_logs};
 /// unreadable, Kafka consumer refused), or the driver fails (see
 /// [`fink_fat_stream::StreamError`]).
 pub fn stream(args: StreamCliArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let config = StreamConfig::load(&args.config)?;
-    let engine_config = EngineConfig::load_engine_config_validated(&config.engine_config)?;
+    let (config, engine_config) = load_configs(&args.config)?;
     std::fs::create_dir_all(engine_config.storage_path())?;
 
     // Kept alive for the whole run: dropping it flushes the log file.

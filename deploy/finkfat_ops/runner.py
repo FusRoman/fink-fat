@@ -10,6 +10,7 @@ This is the only module of ff-ops that runs anything. Every other module builds
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shlex
@@ -203,6 +204,12 @@ class FakeResponse:
 
 class UnexpectedCommandError(AssertionError):
     """:class:`FakeRunner` received a command it has no response for."""
+
+
+def run_quietly(runner: Runner, command: Command) -> None:
+    """Run a command of a recovery: its failure must not hide what is being recovered from."""
+    with contextlib.suppress(CommandError):
+        runner.run(command, check=False)
 
 
 @dataclass

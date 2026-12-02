@@ -313,6 +313,28 @@ def test_volume_created_by_the_stack_is_not_adopted(deploy_dir: Path) -> None:
     assert spec.adoptions == ()
 
 
+def _sized(volume_id: str, name: str, size_gb: int) -> CommandResult:
+    return CommandResult(stdout=json.dumps([{"ID": volume_id, "Name": name, "Size": size_gb}]))
+
+
+def test_heat_is_not_left_to_extend_a_volume_it_created(deploy_dir: Path) -> None:
+    show = _storage_show({"vol_pgdata_existing_id": ""}, {"vol_pgdata_id": "v1"})
+    runner = _volume_lists(
+        FakeRunner().on([*OS, "stack", "show"], show), _sized("v1", "ffat-prod-vol-pgdata", 300)
+    )
+    with pytest.raises(infra.InfraError, match="ff-ops volume extend db"):
+        infra.resolve_spec(_session(deploy_dir, runner), Stack.STORAGE, AccessState())
+
+
+def test_the_size_of_an_adopted_volume_is_not_checked(deploy_dir: Path) -> None:
+    show = _storage_show({"vol_pgdata_existing_id": "v1"}, {"vol_pgdata_id": "v1"})
+    runner = _volume_lists(
+        FakeRunner().on([*OS, "stack", "show"], show), _sized("v1", "ffat-prod-vol-pgdata", 300)
+    )
+    spec = infra.resolve_spec(_session(deploy_dir, runner), Stack.STORAGE, AccessState())
+    assert [a.volume_id for a in spec.adoptions] == ["v1"]
+
+
 def test_ambiguous_volumes_refuse_the_storage_stack(deploy_dir: Path) -> None:
     runner = _volume_lists(
         FakeRunner().on([*OS, "stack", "show"], STORAGE_NOT_FOUND),

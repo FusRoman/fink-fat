@@ -9,7 +9,9 @@ from typer.testing import CliRunner
 
 from finkfat_ops.cli import AppContext, app
 from finkfat_ops.config import DeployPaths, load_deployment
+from finkfat_ops.deploy import health_checks
 from finkfat_ops.heat.net import build_net_template
+from finkfat_ops.naming import Role
 from finkfat_ops.runner import CommandResult, FakeRunner
 
 
@@ -55,7 +57,7 @@ def _cloud_runner() -> FakeRunner:
         FakeRunner()
         .on([*OS, "token"], TOKEN)
         .on([*OS, "project", "show"], PROJECT)
-        .on(["curl"], CommandResult(stdout="8.8.8.8\n"))
+        .on(["curl", "-4"], CommandResult(stdout="8.8.8.8\n"))
     )
 
 
@@ -172,7 +174,15 @@ STORAGE_SHOW = CommandResult(
 )
 PGDATA = CommandResult(
     stdout=json.dumps(
-        [{"ID": "v1", "Name": "ffat-prod-vol-pgdata", "Status": "in-use", "Size": 500}]
+        [
+            {
+                "ID": "v1",
+                "Name": "ffat-prod-vol-pgdata",
+                "Status": "in-use",
+                "Size": 500,
+                "Attached to": [{"server_id": "server-1", "device": "/dev/vdb"}],
+            }
+        ]
     )
 )
 
@@ -195,7 +205,7 @@ def test_volume_snapshot_targets_the_role_volume(deploy_dir: Path) -> None:
     runner = (
         _cloud_runner()
         .on([*OS, "volume", "list"], PGDATA)
-        .on([*OS, "volume", "snapshot", "create"], snapshot)
+        .on([*OS, "--os-volume-api-version", "3.66", "volume", "snapshot", "create"], snapshot)
     )
     result = _run(deploy_dir, runner, "volume", "snapshot", "db")
     assert result.exit_code == 0, result.output
@@ -208,6 +218,65 @@ def test_volume_snapshot_targets_the_role_volume(deploy_dir: Path) -> None:
 def test_volume_snapshot_of_a_role_without_volume_fails(deploy_dir: Path) -> None:
     result = _run(deploy_dir, _cloud_runner(), "volume", "snapshot", "explorer")
     assert result.exit_code == 1 and "no data volume" in result.output
+
+
+def _snapshots(*days: int) -> CommandResult:
+    """Pre-migration snapshots of pgdata, and one of another team's volume."""
+    item = {"Status": "available", "Size": 500, "Volume": "v1"}
+    ours = [
+        {
+            **item,
+            "ID": f"s{day}",
+            "Name": f"ffat-prod-premigrate-v1.{day}.0-202611{day:02}T093000Z",
+            "Created At": f"2026-11-{day:02}T09:30:00.000000",
+        }
+        for day in days
+    ]
+    foreign = {**ours[0], "ID": "foreign", "Name": "spark-data", "Volume": "other"}
+    return CommandResult(stdout=json.dumps([foreign, *ours]))
+
+
+def _snapshot_runner(*days: int) -> FakeRunner:
+    return (
+        _cloud_runner()
+        .on([*OS, "volume", "list"], PGDATA)
+        .on([*OS, "volume", "snapshot", "list"], _snapshots(*days))
+        .on([*OS, "volume", "snapshot", "delete"], CommandResult())
+    )
+
+
+def _deleted(runner: FakeRunner) -> list[str]:
+    return [c.argv[-1] for c in runner.calls if "delete" in c.argv]
+
+
+def test_volume_snapshots_lists_ours_and_deletes_nothing(deploy_dir: Path) -> None:
+    runner = _snapshot_runner(1, 2, 3, 4)
+    result = _run(deploy_dir, runner, "volume", "snapshots")
+    assert result.exit_code == 0, result.output
+    assert "spark-data" not in result.output and "v1.4.0" in result.output
+    assert "--prune" in result.output and _deleted(runner) == []
+
+
+@pytest.mark.parametrize(("accept", "deleted"), [(True, ["s2", "s1"]), (False, [])])
+def test_volume_snapshots_prune_asks_first(
+    deploy_dir: Path, accept: bool, deleted: list[str]
+) -> None:
+    runner = _snapshot_runner(1, 2, 3, 4, 5)
+    context = AppContext(
+        paths=DeployPaths(deploy_dir),
+        runner=runner,
+        openstack_binary="openstack",
+        confirm=lambda _: accept,
+    )
+    result = CliRunner().invoke(app, ["volume", "snapshots", "--prune"], obj=context)
+    assert result.exit_code == (0 if accept else 1), result.output
+    assert _deleted(runner) == deleted
+
+
+def test_volume_snapshots_prune_has_nothing_to_do_below_the_limit(deploy_dir: Path) -> None:
+    runner = _snapshot_runner(1, 2, 3)
+    assert _run(deploy_dir, runner, "volume", "snapshots", "--prune").exit_code == 0
+    assert _deleted(runner) == []
 
 
 def test_destroy_storage_reminds_that_volumes_are_kept(deploy_dir: Path) -> None:
@@ -280,6 +349,9 @@ def test_init_checks_the_bastion_first_and_stops_at_the_first_failure(deploy_dir
     db_commands = [c.argv[8] for c in runner.calls if c.argv[7] == "ffat-db"]
     assert db_commands == ["sudo", "systemctl"]  # cloud-init (with sudo), then docker fails
     assert "docker running: failed (exit status 3: inactive)" in result.output
+    assert "waiting: cloud-init finished without error (may take several minutes)" in (
+        result.output
+    )
 
 
 def test_vm_list_and_power(deploy_dir: Path) -> None:
@@ -405,3 +477,228 @@ def test_images_list_reports_unpublished_images_and_goes_on(deploy_dir: Path) ->
     assert result.exit_code == 0, result.output
     assert "fink-fat-engine: not published yet" in result.output
     assert "sha-2222222, main" in result.output  # the explorer is still listed
+
+
+# ------------------------------------------------- deploy, logs, tunnel, status, doctor
+
+
+def _state(deploy_dir: Path) -> Path:
+    state = deploy_dir / ".state"
+    state.mkdir(exist_ok=True)
+    config = state / "ssh_config"
+    config.write_text("Host ffat-explorer\n", encoding="utf-8")
+    return config
+
+
+def _ssh(deploy_dir: Path, role: str) -> list[str]:
+    """Start of every ssh command to a machine."""
+    config = str(deploy_dir / ".state" / "ssh_config")
+    return ["ssh", "-F", config, "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", f"ffat-{role}"]
+
+
+MEMINFO = CommandResult(stdout="MemTotal:       32763204 kB\n")
+
+
+def test_deploy_runs_the_roles_in_order(deploy_dir: Path) -> None:
+    _state(deploy_dir)
+    runner = (
+        FakeRunner()
+        .on(
+            [
+                "ssh",
+                "-F",
+                str(deploy_dir / ".state/ssh_config"),
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "LogLevel=ERROR",
+                "ffat-db",
+                "cat /proc/meminfo",
+            ],
+            MEMINFO,
+        )
+        .on(["ssh"], CommandResult())
+        .on(["curl"], CommandResult())
+    )
+    result = _run(deploy_dir, runner, "deploy", "explorer", "db")
+    assert result.exit_code == 0, result.output
+    ssh = [c.argv for c in runner.calls if c.argv[0] == "ssh"]
+    assert "docker pull" in ssh[0][-1]  # the only check before the first machine
+    hosts = [argv[7] for argv in ssh[1:]]
+    assert hosts.index("ffat-explorer") > max(i for i, h in enumerate(hosts) if h == "ffat-db")
+    assert "ffat-compute" not in hosts
+    assert "with images tagged v1.0.0" in result.output
+
+
+def test_deploy_stops_at_the_first_unhealthy_role(deploy_dir: Path) -> None:
+    _state(deploy_dir)
+    pull = "docker pull --quiet ghcr.io/fusroman/fink-fat-explorer:v1.0.0"
+    runner = (
+        FakeRunner()
+        .on([*_ssh(deploy_dir, "explorer"), pull], CommandResult())
+        .on(["ssh"], CommandResult(returncode=1, stdout="MemTotal: 1 kB"))
+    )
+    result = _run(deploy_dir, runner, "deploy", "db", "explorer")
+    assert result.exit_code == 1
+    assert len(runner.calls) > 1
+    assert all(c.argv[7] == "ffat-db" for c in runner.calls[1:])
+
+
+def test_deploy_refuses_a_configuration_the_target_version_refuses(deploy_dir: Path) -> None:
+    _state(deploy_dir)
+    report = {"path": "/config/engine_config.yaml", "valid": False, "error": "typo", "defaults": {}}
+    refused = CommandResult(returncode=1, stdout=json.dumps({"files": [report]}))
+    runner = FakeRunner()
+    for role, image in (("compute", "engine"), ("explorer", "explorer")):
+        pull = f"docker pull --quiet ghcr.io/fusroman/fink-fat-{image}:v9.9.9"
+        runner.on([*_ssh(deploy_dir, role), pull], CommandResult())
+    runner.on(["ssh"], refused)
+    result = _run(deploy_dir, runner, "deploy", "--tag", "v9.9.9")
+    assert result.exit_code == 1 and "no machine was touched" in result.output
+    assert "typo" in result.output
+    assert len(runner.calls) == 3
+    assert "fink-fat-engine:v9.9.9 config check" in runner.calls[-1].argv[-1]
+
+
+@pytest.mark.parametrize("roles", [["explorer"], []])
+def test_deploy_of_an_unpublished_tag_sends_nothing(deploy_dir: Path, roles: list[str]) -> None:
+    _state(deploy_dir)
+    script = "docker pull --quiet ghcr.io/fusroman/fink-fat-explorer:v9.9.9"
+    runner = (
+        FakeRunner()
+        .on(
+            [*_ssh(deploy_dir, "explorer"), script],
+            CommandResult(returncode=1, stderr="manifest unknown"),
+        )
+        .on(["ssh"], CommandResult())
+    )
+    result = _run(deploy_dir, runner, "deploy", *roles, "--tag", "v9.9.9")
+    assert result.exit_code == 1 and "manifest unknown" in result.output
+    assert all("docker pull" in call.argv[-1] for call in runner.calls)
+
+
+def test_deploy_unhealthy_db_stops_before_compute(deploy_dir: Path) -> None:
+    config = _state(deploy_dir)
+    ssh = ["ssh", "-F", str(config), "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", "ffat-db"]
+    (ready,) = health_checks(Role.DB)
+    runner = (
+        FakeRunner()
+        .on([*ssh, "cat /proc/meminfo"], MEMINFO)
+        .on([*ssh, *ready.command], CommandResult(returncode=1))
+        .on(["ssh"], CommandResult())
+    )
+    result = _run(deploy_dir, runner, "deploy")
+    assert result.exit_code == 1
+    assert "db is unhealthy: deployment stopped" in result.output
+    on_compute = [c.argv[-1] for c in runner.calls if c.argv[7] != "ffat-db"]
+    checks = ("docker pull", "config check", "db status")  # change nothing
+    assert on_compute and all(any(check in script for check in checks) for script in on_compute)
+    assert not any("cat > /opt/finkfat/deployed.json" in c.argv[-1] for c in runner.calls)
+
+
+def test_logs_and_tunnel_are_interactive(deploy_dir: Path) -> None:
+    _state(deploy_dir)
+    runner = FakeRunner().on(["ssh"], CommandResult())
+    assert _run(deploy_dir, runner, "logs", "compute", "stream", "-f").exit_code == 0
+    assert runner.calls[-1].interactive
+    assert runner.calls[-1].argv[-1].endswith("docker compose logs --tail 200 --follow stream")
+    result = _run(deploy_dir, runner, "tunnel", "pgadmin")
+    assert result.exit_code == 0 and "localhost:5050" in result.output
+    assert "-L" in runner.calls[-1].argv and "5050:127.0.0.1:5050" in runner.calls[-1].argv
+
+
+def test_status_reports_and_fails_on_errors(deploy_dir: Path) -> None:
+    _state(deploy_dir)
+    servers = CommandResult(
+        stdout=json.dumps(
+            [
+                {"ID": "1", "Name": "ffat-prod-db", "Status": "SHUTOFF"},
+                {"ID": "2", "Name": "ffat-prod-compute", "Status": "ACTIVE"},
+                {"ID": "3", "Name": "ffat-prod-explorer", "Status": "ACTIVE"},
+            ]
+        )
+    )
+    runner = (
+        _cloud_runner()
+        .on([*OS, "server", "list"], servers)
+        .on(["ssh"], CommandResult(stdout=""))
+        .on(
+            ["curl", "--silent", "--verbose"],
+            CommandResult(stderr="*  expire date: Jan 30 23:59:59 2099 GMT"),
+        )
+    )
+    result = _run(deploy_dir, runner, "status")
+    assert result.exit_code == 1, result.output
+    assert "db: VM SHUTOFF" in result.output
+    assert "compute: never deployed" in result.output
+    as_json = _run(deploy_dir, runner, "status", "--json")
+    assert '"vm_status": "SHUTOFF"' in as_json.output
+
+
+def test_doctor_lists_every_problem(deploy_dir: Path) -> None:
+    catalog = CommandResult(
+        stdout=json.dumps(
+            [
+                {
+                    "Name": "heat",
+                    "Type": "orchestration",
+                    "Endpoints": [{"interface": "public", "url": "https://heat.example.org:8004"}],
+                },
+                {
+                    "Name": "nova",
+                    "Type": "compute",
+                    "Endpoints": "region\n  public: https://nova.example.org:8774\n",
+                },
+            ]
+        )
+    )
+    runner = (
+        _cloud_runner()
+        .on(["git"], CommandResult())
+        .on(["openstack", "stack", "list", "--help"], CommandResult())
+        .on(["ssh", "-V"], CommandResult(stderr="OpenSSH_9.6"))
+        .on(["gh"], CommandResult(returncode=1, stderr="You are not logged into any GitHub hosts"))
+        .on([*OS, "catalog", "list"], catalog)
+        .on(
+            [
+                "curl",
+                "--silent",
+                "--output",
+                "/dev/null",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "10",
+                "https://heat.example.org:8004",
+            ],
+            CommandResult(returncode=28),
+        )
+        .on(["curl", "--silent", "--output"], CommandResult())
+    )
+    result = _run(deploy_dir, runner, "doctor")
+    assert result.exit_code == 1, result.output
+    assert "Heat unreachable" in result.output and "start sshuttle" in result.output
+    assert "Nova reachable" in result.output
+    assert "gh logged in" in result.output and "gh auth login" in result.output
+    assert "public IP 8.8.8.8 is not in the allowed SSH ranges" in result.output
+
+
+def test_deploy_checks_every_file_before_touching_a_machine(deploy_dir: Path) -> None:
+    _state(deploy_dir)
+    (deploy_dir / "config" / "stream.yaml").unlink()
+    runner = FakeRunner().on(["ssh"], CommandResult())
+    result = _run(deploy_dir, runner, "deploy")
+    assert result.exit_code == 1
+    assert "copy stream.example.yaml and fill it in" in result.output
+    assert runner.calls == []  # not even the db was redeployed
+    db_only = FakeRunner().on(["ssh"], MEMINFO)  # MemTotal for the db, ignored elsewhere
+    result = _run(deploy_dir, db_only, "deploy", "db")
+    assert result.exit_code == 0, result.output  # the db does not need stream.yaml
+
+
+def test_config_check_reports_a_missing_stream_config(deploy_dir: Path) -> None:
+    (deploy_dir / "config" / "stream.yaml").unlink()
+    result = _invoke(deploy_dir)
+    assert result.exit_code == 1
+    assert "config/stream.yaml is missing" in result.output
+    assert "cp " in result.output and "stream.example.yaml" in result.output

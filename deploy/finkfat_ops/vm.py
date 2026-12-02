@@ -87,6 +87,16 @@ def _networks_text(value: Any) -> str:
     return str(value or "")
 
 
+def show_command(cli: OpenStackCli, env: str, role: Role) -> Command:
+    """``openstack server show ffat-<env>-<role>``."""
+    return cli.command("server", "show", naming.server_name(env, role))
+
+
+def parse_status(data: Any) -> str:
+    """Read the Nova status in ``openstack server show -f json``; empty if unreadable."""
+    return str(data.get("status") or "") if isinstance(data, dict) else ""
+
+
 def power_command(cli: OpenStackCli, env: str, role: Role, action: Power) -> Command:
     """``openstack server reboot|stop|start ffat-<env>-<role>``."""
     return cli.command("server", str(action), naming.server_name(env, role), json_output=False)

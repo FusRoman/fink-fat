@@ -7,6 +7,10 @@
 //!   ([`crate::track`]);
 //! - `stream` — real-time tracking of an alert stream (Fink's Kafka, or the
 //!   replay of a Parquet dump), visit by visit ([`crate::stream`](mod@crate::stream));
+//! - `config check` — validation of configuration files
+//!   ([`crate::config_check`](mod@crate::config_check));
+//! - `db` — status and migration of the Postgres schema
+//!   ([`crate::db`](mod@crate::db));
 //! - `convert` — export of the tracking state to Parquet or Postgres
 //!   ([`crate::converter`]);
 //! - `submit` — submission of eligible lineages to the Minor Planet Center
@@ -55,7 +59,9 @@
 //! `fink-fat-engine`.
 //!
 
+pub mod config_check;
 pub mod converter;
+pub mod db;
 pub mod error;
 pub mod init_cli;
 pub mod logging;
@@ -64,9 +70,12 @@ pub mod submit;
 pub mod track;
 
 use crate::{
+    config_check::config_check,
     converter::convert,
+    db::db,
     init_cli::{
-        FinkFatCommands::{Convert, Stream, Submit, Track},
+        ConfigCommand,
+        FinkFatCommands::{Config, Convert, Db, Stream, Submit, Track},
         cli_builder,
     },
     stream::stream,
@@ -80,6 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Track(fink_fat_cli_args) => tracking(fink_fat_cli_args),
         Stream(stream_cli_args) => stream(stream_cli_args),
+        Config(ConfigCommand::Check(args)) => config_check(&args),
+        Db(command) => db(command),
         Convert {
             config,
             format,
@@ -117,7 +128,23 @@ mod main_fink_fat_tests {
     use clap::Parser;
     use fink_fat_engine::engine_config::log_level::LogLevel;
 
-    use crate::{init_cli::FinkFatCliArgs, logging::parse_log_target_override};
+    use crate::{
+        init_cli::{FinkFatCli, FinkFatCliArgs},
+        logging::parse_log_target_override,
+    };
+
+    #[test]
+    fn config_check_needs_at_least_one_file() {
+        let parse = |args: &[&str]| FinkFatCli::try_parse_from(args);
+        assert!(parse(&["fink-fat", "config", "check"]).is_err());
+        assert!(parse(&["fink-fat", "config", "check", "--json"]).is_err());
+        assert!(
+            parse(&[
+                "fink-fat", "config", "check", "--engine", "e.yaml", "--stream", "s.yaml",
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn parse_log_target_override_accepts_target_equals_level() {

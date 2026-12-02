@@ -67,9 +67,18 @@ spread over three machines:
 | [`finkfat_ops/stack.py`](finkfat_ops/stack.py) | Stack commands, parsing of their output, and the replacement guard. |
 | [`finkfat_ops/infra.py`](finkfat_ops/infra.py) | Stack orchestration: render, preview, guard, confirmation, apply. |
 | [`finkfat_ops/access.py`](finkfat_ops/access.py) | Source ranges allowed to SSH into the bastion (stable and dynamic). |
+| [`finkfat_ops/deploy.py`](finkfat_ops/deploy.py) | Per-role bundles (compose file, configuration, Caddyfile, `.env`), their upload, `docker compose pull/up`, health checks, deployment record. |
+| [`finkfat_ops/fink_config.py`](finkfat_ops/fink_config.py) | Changes of the fink-fat configuration: diff with the machines, risky parameters, validation by the engine image, history and rollback. |
+| [`finkfat_ops/release.py`](finkfat_ops/release.py) | Updates and rollbacks: plan, checks (images, configuration, database schema), application with undoing. |
+| [`finkfat_ops/upgrade.py`](finkfat_ops/upgrade.py) | System packages: clean stop, upgrade, reboot, restart. |
+| [`finkfat_ops/status.py`](finkfat_ops/status.py) | State of the instance: collection over SSH, parsing, warnings. |
+| [`finkfat_ops/doctor.py`](finkfat_ops/doctor.py) | Workstation diagnosis: tools, files, cloud endpoints, SSH key, public IP. |
 | [`finkfat_ops/cli.py`](finkfat_ops/cli.py) | Typer command-line interface (wiring only). |
 | [`tests/`](tests/) | pytest suite. It never contacts the cloud. |
 | [`infra.yaml`](infra.yaml) | Versioned deployment structure. |
+| [`compose/`](compose/) | One Docker Compose file per role (`db.yml`, `compute.yml`, `explorer.yml`). |
+| [`DEPLOYMENT.md`](DEPLOYMENT.md) | Bundles, image versions and update procedures. |
+| [`config/`](config/) | Production fink-fat configuration: `engine_config.yaml` (compute and explorer) and `stream.example.yaml`, the template of the gitignored `stream.yaml` (compute). No secret. |
 | [`infra.local.example.yaml`](infra.local.example.yaml), [`secrets.example.env`](secrets.example.env) | Templates of the two gitignored files. |
 
 ## Configuration
@@ -107,7 +116,17 @@ cd deploy
 pdm install                                   # creates deploy/.venv
 cp infra.local.example.yaml infra.local.yaml  # fill in cloud profile, project, SSH ranges, domain
 cp secrets.example.env secrets.env && chmod 600 secrets.env   # fill in the passwords
+cp config/stream.example.yaml config/stream.yaml && chmod 600 config/stream.yaml  # Kafka broker, group
 pdm run ff-ops config check
+pdm run ff-ops doctor                         # every check green, or the fix to apply
+```
+
+First deployment, once the three stacks are applied and `ff-ops init` is green:
+
+```bash
+pdm run ff-ops deploy                         # db, then compute, then explorer
+pdm run ff-ops status
+pdm run ff-ops logs compute stream -f         # until "caught up with the Kafka stream"
 ```
 
 If some OpenStack endpoints (Heat in particular) are only reachable from the institution
@@ -141,21 +160,28 @@ contact nothing (`infra render`, `--dry-run`).
 
 | Command | Status | Effect |
 | --- | --- | --- |
-| `ff-ops config check` | available | Validate the three files without contacting anything. Also checks that the sensitive files are untracked by git and private. |
-| `ff-ops doctor` | planned | Check the workstation (CLI, Heat plugin, cloud profile, project, endpoint reachability, SSH key, allowed IP) and print the fix for each problem. |
+| `ff-ops config check` | available | Validate the three files without contacting anything. Also checks that the sensitive files are untracked by git and private, and that the deployment files of the enabled roles exist (`compose/`, `config/`, local `config/stream.yaml`). |
+| `ff-ops doctor` | available | Check the workstation (CLI, Heat plugin, `ssh`, `gh`, configuration files and their modes, cloud profile, project, endpoint reachability, SSH key, allowed IP) and print the fix for each problem. |
 | `ff-ops infra render / plan / apply / show / destroy` | available | Generate the Heat templates, preview the changes (`stack update --dry-run`), apply them. A replacement guard refuses any change that would replace or delete a protected resource (network, volumes, `db` and `compute` VMs and their data attachments, floating IP) unless it is named with `--allow-replace` and retyped. `destroy` requires retyping the stack name. `plan` without a stack previews the three stacks in order; `apply` and `render` without a stack only print their help. |
 | `ff-ops access list / allow-me / revoke` | available | Manage the source ranges allowed to SSH into the bastion (see below). |
-| `ff-ops up` | planned | First deployment: `net` → `storage` → `servers` → first-boot checks → services. Idempotent. |
-| `ff-ops status` | planned | One table: VMs, containers, deployed version, configuration drift, disk usage, certificate expiry, tracking progress, schema version. |
-| `ff-ops update / rollback` | planned | Deploy an image tag or changed configuration in the safe order `db` → `compute` → `explorer`, with health checks and automatic rollback. |
-| `ff-ops config edit / diff / push` | planned | Change the production fink-fat configuration files, validated by `fink-fat config check` from the target image before anything is deployed. |
-| `ff-ops volume list / snapshot` | available | List the data volumes (size, status, attachment, created or adopted by the storage stack, or orphan); take a Cinder snapshot of a role's data volume, even while attached. |
+| `ff-ops up [--tag]` | available | Build the whole instance: `net` → `storage` → `servers` → first-boot checks → services, each step with its preview and confirmation. Run it again after a failure. |
+| `ff-ops deploy [roles…] [--tag]` | available | Send each role its compose file, configuration and `.env`, pull the images and start the containers, in the order db → compute → explorer, checking each role before the next one (see "Deploying the services"). |
+| `ff-ops status [--json]` | available | One table: VMs, containers, deployed version (on the db, the schema), configuration drift, disk usage; then the last nightly sync (an old one is only a warning if alerts were waiting, or after a week) and the certificate expiry. Exit status 1 when something is in error. |
+| `ff-ops update [roles…] [--tag]` | available | Update to an image tag and to the files of `deploy/`: plan and diff, checks, then `db` → `compute` → `explorer`. A machine that fails its health checks goes back to its previous image and files. When the target migrates the database, a snapshot of its volume is taken first (see "Database migrations"). |
+| `ff-ops rollback [roles…] [--to]` | available | Go back to the deployment before the last change, image and files together. |
+| `ff-ops vm upgrade <role>` | available | Stop the services, install every package update, reboot if needed, start and check the services. |
+| `ff-ops vm replace <role> [--no-stop] [--no-snapshot]` | available | Replace a broken VM by a new one, keeping its data volume: clean stop of its services (for `db`, the stream first), snapshot, Nova shutdown, deletion of the VM and its boot disk, then a new VM with the same IP and data volume, first-boot checks and the version it ran deployed again. `infra.yaml` is not modified; an interrupted replacement resumes when run again (record in `.state/`). Lost with the boot disk: the machine's deployment history and Docker volumes. `--no-stop` when the machine no longer answers. |
+| `ff-ops config edit / diff / push / history / rollback` | available | Change the production fink-fat configuration: diff with the machines, risky parameters announced, validation by the deployed engine image, then deployment of the machines that differ. |
+| `ff-ops volume list / snapshot / snapshots` | available | List the data volumes (size, status, attachment, created or adopted by the storage stack, or orphan); take a Cinder snapshot of a role's data volume, even while attached; list the snapshots of these volumes only, and delete the oldest pre-migration ones with `--prune` (after confirmation, the 3 newest are kept). |
+| `ff-ops volume extend <role> [--no-snapshot] [--power-cycle]` | available | Grow a role's data volume to its `size_gb` in `infra.yaml`: snapshot, Cinder extension while attached, then `resize2fs` on the VM, online. When the cloud does not pass the new size to the running VM, `--power-cycle` stops its services cleanly (the stream too, for `db`), stops and starts the VM, grows the filesystem and starts the services again. Run it again after an interruption; a volume cannot shrink. |
 | `ff-ops ssh <role> [-- command]` | available | Open a shell on a machine through the bastion, or run a command. `--refresh` rewrites `.state/ssh_config` from the servers stack. |
 | `ff-ops init [roles…]` | available | Wait for cloud-init on each machine (bastion first), then check Docker, the data volume mount and the clock synchronisation. |
 | `ff-ops vm list / console / reboot / stop / start` | available | List the VMs, show the end of a console log (boot messages, even without SSH), power actions (confirmation for reboot and stop). |
 | `ff-ops images list [engine\|explorer]` | available | Tags published on GHCR, newest first (through `gh api`; needs `gh` logged in with `read:packages`). |
 | `ff-ops images build [targets] [--push]` | available | Troubleshooting only: build the images from this machine, tagged `sha-<commit>`; `--push` publishes them (needs `docker login ghcr.io` with a token allowed to write packages, and a clean working tree). |
-| `ff-ops volume extend / logs / tunnel` | planned | Volume resizing, logs, pgAdmin tunnel. |
+| `ff-ops logs <role> [service] [-f] [--tail N]` | available | Logs of a machine's containers (`docker compose logs`). |
+| `ff-ops tunnel pgadmin [--port]` | available | Forward pgAdmin (loopback of the explorer) to `http://localhost:5050` until Ctrl-C. |
+| `ff-ops db restore <snapshot>` | available | Take the database back to a snapshot: a new volume replaces the one in use (renamed, kept), then the version that suits the schema is started. Refused when rows were written since. |
 
 `--dry-run` is a global option: it prints every external command instead of running it.
 
@@ -225,8 +251,12 @@ The template never depends on the cloud: `infra render storage` writes exactly t
 that `apply` sends, and only the parameters change. The outputs `vol_engine_id` and
 `vol_pgdata_id` are what the `servers` stack attaches.
 
-An adopted volume keeps its own size: `size_gb` in `infra.yaml` only applies when the
-stack creates the volume.
+`size_gb` in `infra.yaml` is the size wanted. The stack uses it when it creates a volume;
+to grow an existing one, raise it, then run `ff-ops volume extend <role>`. Heat is never
+left to grow a volume it created, since it would detach it from its running VM first: while
+such a volume is smaller than its `size_gb`, `infra plan|apply storage` refuse and point to
+`volume extend`. Once extended, Heat finds the volume already at that size and does nothing.
+The size of an adopted volume is not a property of the stack at all.
 
 ## The `servers` stack
 
@@ -306,6 +336,18 @@ are cached between runs (GitHub Actions cache, one scope per image). As with eve
 `workflow_run` workflow, GitHub runs the version of `images.yml` found on the default
 branch.
 
+## Deploying the services
+
+`ff-ops deploy` sends every enabled role a *bundle* (its compose file, configuration and a
+`.env` holding only its own secrets) through `ssh`, then runs `docker compose pull` and
+`up -d` in the order db → compute → explorer, with a health check after each role.
+`deployed.json` records what runs on each machine; `ff-ops status` compares it with
+`infra.yaml` and `deploy/`.
+
+**[DEPLOYMENT.md](DEPLOYMENT.md)** describes the bundles, how image versions reach the
+machines, the deployment sequence, and the procedures: first deployment, new version,
+rollback, configuration changes, pinned images, failures.
+
 ## SSH access to the bastion
 
 The allowed source ranges come from two places:
@@ -328,16 +370,19 @@ The Postgres schema is migrated by refinery (see the
 [`fink-fat-sql` README](../crates/fink-fat-sql/README.md)). The migrations are
 compiled into the `fink-fat` binary, and a binary refuses to run against a database that
 holds a migration it does not know. A migration therefore cannot be undone by rolling
-back the image. When an update carries pending migrations, `ff-ops update` will:
+back the image. When the target has pending migrations, `ff-ops update`:
 
-1. announce them in its plan;
-2. stop the stream and Postgres cleanly;
-3. take a Cinder snapshot of the database volume;
-4. migrate;
-5. restart the services.
+1. announces them in its plan;
+2. stops the stream and Postgres cleanly;
+3. takes a Cinder snapshot of the database volume;
+4. starts Postgres and migrates, with the new image;
+5. deploys the new version.
 
-Rolling back past a migration is an explicit restore from that snapshot. It is never
-automatic. Migrations must stay compatible with the previous release (expand / contract),
+A failure up to step 4 starts the previous version again (see
+[Migrations](DEPLOYMENT.md#migrations)).
+
+Rolling back past a migration is an explicit `ff-ops db restore` from that snapshot. It is
+never automatic. Migrations must stay compatible with the previous release (expand / contract),
 since the old explorer briefly runs against the new schema.
 
 ## Security

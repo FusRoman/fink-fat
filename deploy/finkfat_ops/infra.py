@@ -37,6 +37,7 @@ from finkfat_ops.heat.storage import (
     build_storage_template,
     data_volumes,
     resolve_adoptions,
+    size_conflicts,
 )
 from finkfat_ops.heat.storage import protected_resources as storage_protected
 from finkfat_ops.naming import Stack
@@ -146,9 +147,10 @@ def resolve_spec(session: InfraSession, stack: Stack, access: AccessState) -> St
 
     For the storage stack, the existing volumes are looked up by name and compared with
     the stack's current parameters and outputs to decide which ones to adopt (see
-    :func:`finkfat_ops.heat.storage.resolve_adoptions`). For the servers stack, the
-    outputs of the net and storage stacks become its parameters. The net stack needs no
-    lookup.
+    :func:`finkfat_ops.heat.storage.resolve_adoptions`), and a size that Heat would act
+    on badly is refused (:func:`finkfat_ops.heat.storage.size_conflicts`). For the servers
+    stack, the outputs of the net and storage stacks become its parameters. The net stack
+    needs no lookup.
 
     Parameters
     ----------
@@ -167,18 +169,19 @@ def resolve_spec(session: InfraSession, stack: Stack, access: AccessState) -> St
     Raises
     ------
     InfraError
-        The volumes found do not allow a safe adoption decision, or the net or storage
-        stack is missing or unhealthy (servers stack).
+        The volumes found do not allow a safe adoption decision, a size conflicts with
+        them, or the net or storage stack is missing or unhealthy (servers stack).
     """
     if stack == Stack.SERVERS:
         return build_stack_spec(
-            stack, session.deployment, access, upstream=_upstream_parameters(session)
+            stack, session.deployment, access, upstream=upstream_outputs(session)
         )
     if stack != Stack.STORAGE:
         return build_stack_spec(stack, session.deployment, access)
     volumes = data_volumes(session.deployment.infra)
     existing = get_stack(session, naming.stack_name(session.deployment.infra.env, stack))
-    found = {v.name: [info.id for info in find_volumes(session, v.name)] for v in volumes}
+    infos = {v.name: find_volumes(session, v.name) for v in volumes}
+    found = {name: [info.id for info in listed] for name, listed in infos.items()}
     try:
         adoptions = resolve_adoptions(
             volumes,
@@ -188,10 +191,18 @@ def resolve_spec(session: InfraSession, stack: Stack, access: AccessState) -> St
         )
     except AdoptionError as error:
         raise InfraError(f"refused: {error}") from error
+    sizes = {  # an unknown size (0) decides nothing
+        name: listed[0].size_gb
+        for name, listed in infos.items()
+        if len(listed) == 1 and listed[0].size_gb > 0
+    }
+    conflicts = size_conflicts(volumes, sizes, adoptions)
+    if conflicts:
+        raise InfraError(f"refused: {'; '.join(conflicts)}")
     return build_stack_spec(stack, session.deployment, access, adoptions)
 
 
-def _upstream_parameters(session: InfraSession) -> dict[str, str]:
+def upstream_outputs(session: InfraSession) -> dict[str, str]:
     """Read the outputs of the net and storage stacks as parameters of the servers stack."""
     env = session.deployment.infra.env
     outputs = {}
@@ -401,6 +412,8 @@ class Plan:
     in_place : tuple[str, ...]
         Resources that Heat's preview reported as replaced although every property that
         changes is updatable in place: counted as updated.
+    outputs : tuple[str, ...]
+        Outputs that change (a stack may have nothing else to update).
     """
 
     spec: StackSpec
@@ -409,6 +422,12 @@ class Plan:
     changes: ChangeSet
     ignored: tuple[str, ...] = ()
     in_place: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
+
+    @property
+    def up_to_date(self) -> bool:
+        """Whether an existing stack has nothing to update."""
+        return self.existing is not None and self.changes.is_empty and not self.outputs
 
 
 def plan(session: InfraSession, spec: StackSpec) -> Plan:
@@ -443,8 +462,9 @@ def plan(session: InfraSession, spec: StackSpec) -> Plan:
     changed = stack_ops.really_changed(
         deployed, spec.template, existing.parameters, dict(spec.parameters)
     )
+    outputs = stack_ops.changed_outputs(spec.template, existing.parameters, dict(spec.parameters))
     if deployed and not changed:
-        return Plan(spec, path, existing, stack_ops.ChangeSet())
+        return Plan(spec, path, existing, stack_ops.ChangeSet(), outputs=outputs)
     result = session.runner.run(
         stack_ops.preview_update_command(session.cli, spec.name, path, spec.parameters)
     )
@@ -457,7 +477,7 @@ def plan(session: InfraSession, spec: StackSpec) -> Plan:
     )
     allowed = _update_allowed(session, spec.template, candidates)
     kept, in_place = stack_ops.downgrade_replacements(kept, candidates, allowed)
-    return Plan(spec, path, existing, kept, ignored, in_place)
+    return Plan(spec, path, existing, kept, ignored, in_place, outputs)
 
 
 def _update_allowed(
@@ -503,6 +523,39 @@ def describe_ignored(planned: Plan) -> list[str]:
     return lines
 
 
+def check(
+    planned: Plan, *, allow_replace: Iterable[str] = (), only: Iterable[str] | None = None
+) -> None:
+    """Refuse a plan that destroys protected resources, or changes other ones (pure).
+
+    Parameters
+    ----------
+    planned : Plan
+        The plan.
+    allow_replace : Iterable[str]
+        Protected resources that may be replaced or deleted.
+    only : Iterable[str] | None
+        If given, the only resources that may change.
+
+    Raises
+    ------
+    InfraError
+        Guard violation, or change outside ``only``.
+    """
+    spec = planned.spec
+    if only is not None:
+        unexpected = planned.changes.changed() - set(only)
+        if unexpected:
+            raise InfraError(
+                f"refused: {spec.name} has other pending changes "
+                f"({', '.join(sorted(unexpected))}); "
+                f"review them with `ff-ops infra plan {spec.stack}` first"
+            )
+    violations = stack_ops.guard_violations(planned.changes, spec.protected, allow_replace)
+    if violations:
+        raise InfraError(describe_violations(spec, violations))
+
+
 def apply(
     session: InfraSession,
     spec: StackSpec,
@@ -539,22 +592,16 @@ def apply(
     """
     planned = plan(session, spec)
     changes = describe_changes(planned.changes, creating=planned.existing is None)
+    if planned.outputs and planned.existing is not None:
+        # "no change" is about the resources: untrue when an output changes.
+        changes = [] if planned.changes.is_empty else changes
+        changes.append(f"~ outputs: {', '.join(planned.outputs)}")
     for line in [*describe_adoptions(spec), *changes, *describe_ignored(planned)]:
         session.echo(f"  {line}")
-    if planned.existing is not None and planned.changes.is_empty:
+    if planned.up_to_date:
         session.echo(f"{spec.name} is up to date")
         return planned.existing
-    if only is not None:
-        unexpected = planned.changes.changed() - set(only)
-        if unexpected:
-            raise InfraError(
-                f"refused: {spec.name} has other pending changes "
-                f"({', '.join(sorted(unexpected))}); "
-                f"review them with `ff-ops infra plan {spec.stack}` first"
-            )
-    violations = stack_ops.guard_violations(planned.changes, spec.protected, allow_replace)
-    if violations:
-        raise InfraError(describe_violations(spec, violations))
+    check(planned, allow_replace=allow_replace, only=only)
     verb = "create" if planned.existing is None else "update"
     if not assume_yes and not session.confirm(f"{verb} {spec.name}?"):
         raise InfraError("cancelled")

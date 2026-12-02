@@ -18,6 +18,7 @@ from finkfat_ops.heat.storage import (
     data_volumes,
     protected_resources,
     resolve_adoptions,
+    size_conflicts,
 )
 from finkfat_ops.naming import Role
 
@@ -36,10 +37,14 @@ def _pgdata(volumes: list[DataVolume]) -> DataVolume:
     return next(v for v in volumes if v.role == Role.DB)
 
 
-def test_one_volume_per_role_with_data(volumes: list[DataVolume]) -> None:
+def test_one_volume_per_role_with_data(
+    volumes: list[DataVolume], infra_data: dict[str, Any]
+) -> None:
+    # The sizes are those of the committed infra.yaml, which grow over time.
+    size = {role: infra_data["roles"][role]["volume"]["size_gb"] for role in ("compute", "db")}
     assert [(v.role, v.resource, v.name, v.size_gb) for v in volumes] == [
-        (Role.COMPUTE, "vol_engine", "ffat-prod-vol-engine", 200),
-        (Role.DB, "vol_pgdata", "ffat-prod-vol-pgdata", 500),
+        (Role.COMPUTE, "vol_engine", "ffat-prod-vol-engine", size["compute"]),
+        (Role.DB, "vol_pgdata", "ffat-prod-vol-pgdata", size["db"]),
     ]
 
 
@@ -124,3 +129,27 @@ def test_swapped_adopted_volume_is_refused(volumes: list[DataVolume]) -> None:
     found = {"ffat-prod-vol-pgdata": ["v2"]}
     with pytest.raises(AdoptionError, match="check which one holds the data"):
         resolve_adoptions(volumes, found, {"vol_pgdata_existing_id": "v1"}, None)
+
+
+# ------------------------------------------------------------------------------- sizes
+
+ENGINE = DataVolume(Role.COMPUTE, "vol_engine", "ffat-prod-vol-engine", 200)
+PGDATA = DataVolume(Role.DB, "vol_pgdata", "ffat-prod-vol-pgdata", 800)
+
+
+def test_heat_never_extends_a_volume_it_created() -> None:
+    (conflict,) = size_conflicts([ENGINE, PGDATA], {PGDATA.name: 500, ENGINE.name: 200}, [])
+    assert "is 500 GB and infra.yaml asks for 800 GB" in conflict
+    assert "ff-ops volume extend db" in conflict
+
+
+def test_a_created_volume_never_shrinks() -> None:
+    (conflict,) = size_conflicts([PGDATA], {PGDATA.name: 900}, [])
+    assert "cannot shrink; set its size_gb back to 900 or more" in conflict
+
+
+def test_the_size_of_an_adopted_or_missing_volume_has_no_effect() -> None:
+    adopted = [Adoption(PGDATA, "v1")]
+    assert size_conflicts([PGDATA], {PGDATA.name: 500}, adopted) == []
+    assert size_conflicts([PGDATA], {}, []) == []
+    assert size_conflicts([PGDATA], {PGDATA.name: 800}, []) == []

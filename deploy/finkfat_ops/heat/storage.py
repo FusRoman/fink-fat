@@ -11,6 +11,11 @@ template gives each volume a parameter ``<resource>_existing_id``:
 
 The template itself never depends on the cloud; :func:`resolve_adoptions` decides the
 parameter values from what the cloud reports.
+
+A volume is never grown by Heat: to extend a volume it created, Heat detaches it from its
+running VM first. ``ff-ops volume extend`` grows it while attached, after which Heat finds
+it already at the size of the template and does nothing; :func:`size_conflicts` refuses
+the other order.
 """
 
 from __future__ import annotations
@@ -282,3 +287,51 @@ def adoption_parameters(
     """
     adopted = {adoption.volume.resource: adoption.volume_id for adoption in adoptions}
     return {volume.parameter: adopted.get(volume.resource, "") for volume in volumes}
+
+
+def size_conflicts(
+    volumes: Sequence[DataVolume],
+    sizes: Mapping[str, int],
+    adoptions: Sequence[Adoption],
+) -> list[str]:
+    """Find the volumes whose size in ``infra.yaml`` Heat would act on badly (pure).
+
+    Only the volumes the stack created itself are checked: an adopted volume is not a
+    resource of the stack, so its size in the template has no effect.
+
+    * ``size_gb`` above the volume's size — Heat would detach the volume from its VM to
+      extend it: ``ff-ops volume extend`` must grow it first, while attached;
+    * ``size_gb`` below — a volume cannot shrink, and the update would fail.
+
+    Parameters
+    ----------
+    volumes : Sequence[DataVolume]
+        Data volumes of ``infra.yaml``.
+    sizes : Mapping[str, int]
+        Size in GB of the Cinder volume carrying each volume name (absent: none, or several).
+    adoptions : Sequence[Adoption]
+        Output of :func:`resolve_adoptions`.
+
+    Returns
+    -------
+    list[str]
+        One message per conflict; empty when the stack may be updated.
+    """
+    adopted = {adoption.volume.resource for adoption in adoptions}
+    conflicts = []
+    for volume in volumes:
+        size = sizes.get(volume.name)
+        if size is None or volume.resource in adopted or size == volume.size_gb:
+            continue
+        if volume.size_gb > size:
+            conflicts.append(
+                f"{volume.name} is {size} GB and infra.yaml asks for {volume.size_gb} GB: "
+                f"Heat would detach it from its VM to extend it; run "
+                f"`ff-ops volume extend {volume.role}` first, which keeps it attached"
+            )
+        else:
+            conflicts.append(
+                f"{volume.name} is {size} GB and infra.yaml asks for {volume.size_gb} GB: "
+                f"a volume cannot shrink; set its size_gb back to {size} or more"
+            )
+    return conflicts

@@ -105,7 +105,9 @@ Other notable paths:
   used by `fink-fat stream`, is compiled from its bundled sources.
 - `libfontconfig1-dev` (used by the plotting code in `fink-fat-eval`).
 - Network access on first run: the Kalman context downloads the JPL ephemeris
-  and UT1 data, and the MPC observatory list.
+  and UT1 data, and the MPC observatory list. All three are then kept in the
+  user's cache directory; the UT1 data is refreshed once a day, and an older
+  copy is used while the JPL is unreachable.
 - Optional: PostgreSQL (or `docker compose`) for `convert --format sql`,
   `submit` and the explorer.
 
@@ -162,6 +164,21 @@ guarantees are described in the
 [`fink-fat-stream` README](crates/fink-fat-stream/README.md). To run the whole
 chain on one machine, see
 [Local end-to-end test](#local-end-to-end-test-kafka--postgres--explorer).
+
+### Check a configuration, inspect the database schema
+
+```bash
+fink-fat config check --engine config/engine_config.yaml --stream stream.yaml
+
+export FINK_FAT_DATABASE_URL=postgres://finkfat:finkfat@localhost:5432/finkfat_test
+fink-fat db status            # applied and pending migrations (--json for scripts); read-only
+fink-fat db migrate           # apply the pending ones now
+```
+
+`config check` uses the loaders of production and contacts nothing. It also lists
+the engine parameters absent from the file, with the default they take (`--json`
+for scripts). `db migrate`
+is optional: `stream`, `convert --format sql` and `submit` migrate when they start.
 
 ### Export results
 
