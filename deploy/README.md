@@ -172,6 +172,7 @@ contact nothing (`infra render`, `--dry-run`).
 | `ff-ops vm upgrade <role>` | available | Stop the services, install every package update, reboot if needed, start and check the services. |
 | `ff-ops config edit / diff / push / history / rollback` | available | Change the production fink-fat configuration: diff with the machines, risky parameters announced, validation by the deployed engine image, then deployment of the machines that differ. |
 | `ff-ops volume list / snapshot / snapshots` | available | List the data volumes (size, status, attachment, created or adopted by the storage stack, or orphan); take a Cinder snapshot of a role's data volume, even while attached; list the snapshots of these volumes only, and delete the oldest pre-migration ones with `--prune` (after confirmation, the 3 newest are kept). |
+| `ff-ops volume extend <role> [--no-snapshot] [--power-cycle]` | available | Grow a role's data volume to its `size_gb` in `infra.yaml`: snapshot, Cinder extension while attached, then `resize2fs` on the VM, online. When the cloud does not pass the new size to the running VM, `--power-cycle` stops its services cleanly (the stream too, for `db`), stops and starts the VM, grows the filesystem and starts the services again. Run it again after an interruption; a volume cannot shrink. |
 | `ff-ops ssh <role> [-- command]` | available | Open a shell on a machine through the bastion, or run a command. `--refresh` rewrites `.state/ssh_config` from the servers stack. |
 | `ff-ops init [roles…]` | available | Wait for cloud-init on each machine (bastion first), then check Docker, the data volume mount and the clock synchronisation. |
 | `ff-ops vm list / console / reboot / stop / start` | available | List the VMs, show the end of a console log (boot messages, even without SSH), power actions (confirmation for reboot and stop). |
@@ -180,7 +181,6 @@ contact nothing (`infra render`, `--dry-run`).
 | `ff-ops logs <role> [service] [-f] [--tail N]` | available | Logs of a machine's containers (`docker compose logs`). |
 | `ff-ops tunnel pgadmin [--port]` | available | Forward pgAdmin (loopback of the explorer) to `http://localhost:5050` until Ctrl-C. |
 | `ff-ops db restore <snapshot>` | available | Take the database back to a snapshot: a new volume replaces the one in use (renamed, kept), then the version that suits the schema is started. Refused when rows were written since. |
-| `ff-ops volume extend` | planned | Volume resizing. |
 
 `--dry-run` is a global option: it prints every external command instead of running it.
 
@@ -250,8 +250,12 @@ The template never depends on the cloud: `infra render storage` writes exactly t
 that `apply` sends, and only the parameters change. The outputs `vol_engine_id` and
 `vol_pgdata_id` are what the `servers` stack attaches.
 
-An adopted volume keeps its own size: `size_gb` in `infra.yaml` only applies when the
-stack creates the volume.
+`size_gb` in `infra.yaml` is the size wanted. The stack uses it when it creates a volume;
+to grow an existing one, raise it, then run `ff-ops volume extend <role>`. Heat is never
+left to grow a volume it created, since it would detach it from its running VM first: while
+such a volume is smaller than its `size_gb`, `infra plan|apply storage` refuse and point to
+`volume extend`. Once extended, Heat finds the volume already at that size and does nothing.
+The size of an adopted volume is not a property of the stack at all.
 
 ## The `servers` stack
 

@@ -508,7 +508,7 @@ def _role_findings(
             Finding(
                 Level.WARN,
                 f"{role}: disk {status.disk_percent}% full",
-                "free space, or raise the volume's size_gb in infra.yaml"
+                f"free space, or raise its size_gb in infra.yaml, then ff-ops volume extend {role}"
                 if role != Role.EXPLORER
                 else f"ff-ops ssh {role} -- docker system prune",
             )

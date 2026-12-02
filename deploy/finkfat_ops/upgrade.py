@@ -71,7 +71,7 @@ def start_command(config: Path, role: Role, infra: InfraConfig) -> Command:
     return ssh_command(config, role, (script,), timeout_s=UP_TIMEOUT_S)
 
 
-def _wait_for_reboot(
+def wait_for_reboot(
     runner: Runner, config: Path, role: Role, before: str, sleep: Callable[[float], None]
 ) -> None:
     """Wait until the machine answers with another boot identifier (I/O).
@@ -120,7 +120,7 @@ def upgrade_role(  # noqa: PLR0913 (I/O dependencies, keyword-only)
         if not runner.run(reboot_needed_command(config, role), check=False).ok:
             echo("  reboot")
             runner.run(reboot_command(config, role), check=False)
-            _wait_for_reboot(runner, config, role, boot_id, sleep)
+            wait_for_reboot(runner, config, role, boot_id, sleep)
         else:
             echo("  no reboot needed")
     except BaseException:  # Ctrl-C too: the services must not stay stopped

@@ -23,6 +23,7 @@ from rich.table import Table
 from finkfat_ops import access as access_ops
 from finkfat_ops import deploy as deploy_ops
 from finkfat_ops import doctor as doctor_ops
+from finkfat_ops import extend as extend_ops
 from finkfat_ops import fink_config as fink_config_ops
 from finkfat_ops import images as images_ops
 from finkfat_ops import infra as infra_ops
@@ -643,6 +644,147 @@ def volume_snapshot(
         )
         check = volume_ops.snapshot_show_command(session.cli, name).display()
         console.print(f"    check it reaches 'available': {check}", style="dim", markup=False)
+
+
+@volume_app.command("extend")
+def volume_extend(
+    ctx: typer.Context,
+    role: Annotated[Role, typer.Argument(help="Machine whose data volume is grown.")],
+    no_snapshot: Annotated[
+        bool, typer.Option("--no-snapshot", help="Do not take a snapshot first.")
+    ] = False,
+    power_cycle: Annotated[
+        bool,
+        typer.Option(
+            "--power-cycle",
+            help="If the running VM does not see the new size, stop it and start it again "
+            "(its services stopped cleanly first).",
+        ),
+    ] = False,
+    yes: Annotated[bool, typer.Option("--yes", help="Do not ask for confirmation.")] = False,
+) -> None:
+    """Grow a role's data volume to the size_gb of infra.yaml, while it stays in use.
+
+    Raise size_gb in infra.yaml first. A snapshot is taken, the Cinder volume is extended
+    while attached, then its filesystem is grown on the VM: nothing is stopped. A command
+    that stopped half-way is run again; a volume cannot shrink.
+
+    When the cloud does not tell the running VM about the new size, --power-cycle stops its
+    services cleanly (for db, the stream too), stops the VM, starts it again, grows the
+    filesystem and starts the services: a few minutes without them.
+
+    Examples: ff-ops volume extend db    ·    ff-ops volume extend db --power-cycle
+    """
+    app_ctx: AppContext = ctx.obj
+    with _fail_nicely():
+        _refuse_dry_run(app_ctx)
+        session = _session(app_ctx)
+        deployment = session.deployment
+        data = infra_ops.volume_of_role(deployment, role)
+        config = deployment.infra.roles.of(role)
+        mount = config.volume.mount if config.volume else ""
+        info = _single_volume(app_ctx, session, data.name)
+        extension = extend_ops.plan_extension(data, info, mount)
+        if extension.grows:
+            _extend_volume(app_ctx, session, extension, snapshot=not no_snapshot, yes=yes)
+        else:
+            console.print(f"[green]✔[/] {data.name} is already {extension.current_gb} GB")
+        if not (extension.attached and config.enabled):
+            console.print(
+                f"[yellow]⚠[/] {data.name} is not attached to its VM: its filesystem is "
+                f"grown when `ff-ops volume extend {role}` runs again, once it is"
+            )
+            return
+        ssh_config = _ssh_config(app_ctx, refresh=False)
+        console.print(f"grow the filesystem on {role} (online)…")
+        wait_s = extend_ops.PROBE_WAIT_S if power_cycle else extend_ops.DEVICE_WAIT_S
+        try:
+            line = extend_ops.grow_filesystem(app_ctx.runner, ssh_config, extension, wait_s)
+        except extend_ops.SizeNotSeenError:
+            if not power_cycle:
+                raise
+            console.print("[yellow]⚠[/] the running VM does not see the new size")
+            line = _power_cycle(app_ctx, session, ssh_config, extension, yes=yes)
+        console.print(f"[green]✔[/] {extension.mount}: {line}", highlight=False)
+
+
+def _power_cycle(
+    app_ctx: AppContext,
+    session: infra_ops.InfraSession,
+    ssh_config: Path,
+    extension: extend_ops.Extension,
+    *,
+    yes: bool,
+) -> str:
+    """Stop and start the VM of the volume, after confirmation; check its health after."""
+    deployment = session.deployment
+    role = extension.volume.role
+    machines = [role, *extend_ops.stopped_first(role)]
+    # The services are started again from the files in place: those of a deployment that
+    # failed may name an image that does not exist.
+    for machine, deployed in _fetch_deployed(app_ctx, ssh_config, machines).items():
+        if not deployed.complete:
+            raise ValueError(
+                f"the last deployment of {machine} failed: run ff-ops update {machine} first, "
+                "or its services may not start again"
+            )
+    console.print(
+        f"stops the services of {', '.join(machines)} cleanly, then the {role} VM, starts it "
+        "again, grows the filesystem and starts the services (a few minutes)"
+    )
+    _confirmed(app_ctx, yes=yes)
+    line = extend_ops.power_cycle(
+        app_ctx.runner,
+        session.cli,
+        ssh_config,
+        extension,
+        deployment.infra,
+        echo=lambda text: console.print(text, style="dim", markup=False),
+        sleep=app_ctx.sleep,
+    )
+    context = _deploy_context(app_ctx, deployment, ssh_config, deployment.infra.images.tag)
+    findings = [f for machine in machines for f in deploy_ops.role_findings(context, machine)]
+    _print_findings(findings)
+    if _any_error(findings):
+        raise ValueError(f"the filesystem is grown ({line}), but a service is unhealthy")
+    return line
+
+
+def _extend_volume(
+    app_ctx: AppContext,
+    session: infra_ops.InfraSession,
+    extension: extend_ops.Extension,
+    *,
+    snapshot: bool,
+    yes: bool,
+) -> None:
+    """Check the quotas, ask, take the snapshot, then extend the Cinder volume."""
+    data = extension.volume
+    quotas = parse_json(app_ctx.runner.run(volume_ops.quota_command(session.cli)))
+    findings = extend_ops.quota_findings(
+        volume_ops.parse_quotas(quotas), extension, snapshot=snapshot
+    )
+    _print_findings(findings)
+    if _any_error(findings):
+        raise infra_ops.InfraError("refused: not enough quota")
+    console.print(
+        f"{data.name}: {extension.current_gb} GB → {extension.target_gb} GB, "
+        f"{'after a snapshot' if snapshot else 'WITHOUT a snapshot'}"
+    )
+    if not yes and not app_ctx.confirm(f"Extend {data.name}? It cannot shrink back."):
+        raise infra_ops.InfraError("cancelled")
+    if snapshot:
+        name = volume_ops.snapshot_name(data, datetime.now(UTC))
+        command = volume_ops.snapshot_command(
+            session.cli, extension.volume_id, name, "taken by ff-ops volume extend"
+        )
+        console.print(f"snapshot {name}…", highlight=False)
+        volume_ops.create_snapshot(app_ctx.runner, command, name, session.cli, app_ctx.sleep)
+    console.print("extend the Cinder volume…")
+    command = volume_ops.extend_command(session.cli, extension.volume_id, extension.target_gb)
+    app_ctx.runner.run(command)
+    extend_ops.wait_extended(app_ctx.runner, session.cli, extension, app_ctx.sleep)
+    console.print(f"[green]✔[/] {data.name} is {extension.target_gb} GB")
 
 
 def _find_snapshots(session: infra_ops.InfraSession) -> list[volume_ops.SnapshotInfo]:

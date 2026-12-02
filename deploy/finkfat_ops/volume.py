@@ -1,21 +1,22 @@
 """Cinder volume commands and the parsing of their results.
 
-All functions are pure: they build :class:`~finkfat_ops.runner.Command` values or
-interpret JSON already returned by ``openstack``.
+All functions are pure — they build :class:`~finkfat_ops.runner.Command` values or
+interpret JSON already returned by ``openstack`` — except :func:`create_snapshot`, which
+runs them.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from finkfat_ops.heat.storage import DataVolume
 from finkfat_ops.naming import Role, premigrate_prefix
-from finkfat_ops.openstack import OpenStackCli
-from finkfat_ops.runner import Command
+from finkfat_ops.openstack import OpenStackCli, parse_json
+from finkfat_ops.runner import Command, Runner
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,15 @@ SNAPSHOT_API_VERSION = "3.66"
 It has to be asked for: left to itself, the client drops ``--force`` as soon as the server
 knows 3.66, but may send its request with an older version, in which ``force`` is required.
 """
+
+
+def device_path(volume_id: str) -> str:
+    """Return the stable path of an attached volume on its VM.
+
+    Virtio exposes the first 20 characters of the Cinder ID as the disk's serial; the
+    mount script written by cloud-init uses the same path.
+    """
+    return f"/dev/disk/by-id/virtio-{volume_id[:20]}"
 
 
 def describe_attachments(value: Any) -> str:
@@ -157,6 +167,61 @@ def snapshot_show_command(
 ) -> Command:
     """``openstack volume snapshot show <name or ID>`` (status of a snapshot)."""
     return cli.command("volume", "snapshot", "show", name_or_id, json_output=json_output)
+
+
+SNAPSHOT_POLL_S = 3.0
+"""Time between two reads of the state of a snapshot."""
+
+SNAPSHOT_ATTEMPTS = 200
+"""Reads of the state of a snapshot before it is given up (10 minutes)."""
+
+
+class SnapshotError(ValueError):
+    """A snapshot did not become usable."""
+
+
+def create_snapshot(
+    runner: Runner,
+    command: Command,
+    name: str,
+    cli: OpenStackCli,
+    sleep: Callable[[float], None],
+) -> str:
+    """Take a snapshot, wait until it is usable, and return its ID (I/O).
+
+    Parameters
+    ----------
+    runner : Runner
+        Runs the commands.
+    command : Command
+        The creation, from :func:`snapshot_command`.
+    name : str
+        Its name, for the messages.
+    cli : OpenStackCli
+        Command builder, to read its state.
+    sleep : Callable[[float], None]
+        Waits (seconds).
+
+    Raises
+    ------
+    CommandError
+        OpenStack refused it.
+    SnapshotError
+        It gave no ID, or did not become usable within :data:`SNAPSHOT_ATTEMPTS`.
+    """
+    data = parse_json(runner.run(command)) or {}
+    snapshot_id, status = str(data.get("id", "")), str(data.get("status", ""))
+    if not snapshot_id:
+        raise SnapshotError(f"openstack gave no ID for the snapshot {name}")
+    for _ in range(SNAPSHOT_ATTEMPTS):
+        if status == "available":
+            return snapshot_id
+        if status.startswith("error"):
+            break
+        sleep(SNAPSHOT_POLL_S)
+        show = snapshot_show_command(cli, snapshot_id, json_output=True)
+        status = str((parse_json(runner.run(show)) or {}).get("status", ""))
+    raise SnapshotError(f"the snapshot {name} ({snapshot_id}) is {status or 'unreadable'}")
 
 
 # -------------------------------------------------------------------------- snapshots
@@ -320,12 +385,15 @@ class VolumeDetail:
         Cinder status.
     snapshot_id : str
         Snapshot it was created from; empty for none.
+    size_gb : int
+        Current size; 0 when not given.
     """
 
     id: str
     name: str
     status: str
     snapshot_id: str = ""
+    size_gb: int = 0
 
 
 def show_command(cli: OpenStackCli, volume_id: str) -> Command:
@@ -342,6 +410,23 @@ def parse_volume_show(data: Any) -> VolumeDetail | None:
         str(data.get("name") or ""),
         str(data.get("status") or ""),
         str(data.get("snapshot_id") or ""),
+        int(data.get("size") or 0),
+    )
+
+
+EXTEND_API_VERSION = "3.42"
+"""Block storage API version from which a volume can be extended while attached.
+
+Before it, Cinder only extends a detached volume.
+"""
+
+
+def extend_command(cli: OpenStackCli, volume_id: str, size_gb: int) -> Command:
+    """``openstack volume set --size <size_gb> <id>``, allowed on a volume in use."""
+    return cli.command(
+        *("--os-volume-api-version", EXTEND_API_VERSION, "volume", "set"),
+        *("--size", str(size_gb), volume_id),
+        json_output=False,
     )
 
 
@@ -374,6 +459,24 @@ class Quota:
 def quota_command(cli: OpenStackCli) -> Command:
     """``openstack quota show --volume --usage`` (of the profile's project)."""
     return cli.command("quota", "show", "--volume", "--usage")
+
+
+def short_quotas(quotas: Iterable[Quota], needed: Mapping[str, int]) -> list[tuple[Quota, int]]:
+    """Return the quotas without room for what is needed, each with its need (pure).
+
+    Parameters
+    ----------
+    quotas : Iterable[Quota]
+        Quotas of the project (shared by everyone in it).
+    needed : Mapping[str, int]
+        Amount needed per resource, e.g. ``{"snapshots": 1, "gigabytes": 500}``. A
+        resource without a known quota is not checked: the cloud decides.
+    """
+    return [
+        (quota, needed[quota.resource])
+        for quota in quotas
+        if quota.resource in needed and not quota.has_room(needed[quota.resource])
+    ]
 
 
 def parse_quotas(data: Any) -> list[Quota]:

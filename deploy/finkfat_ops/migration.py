@@ -26,18 +26,12 @@ from pathlib import Path
 from finkfat_ops import deploy, insertions, schema, upgrade, volume
 from finkfat_ops.checks import Finding, Level
 from finkfat_ops.naming import Role, premigrate_prefix
-from finkfat_ops.openstack import OpenStackCli, parse_json
+from finkfat_ops.openstack import OpenStackCli
 from finkfat_ops.runner import Command, CommandError, Runner, run_quietly
 from finkfat_ops.ssh import ssh_command
 
 MIGRATE_TIMEOUT_S = 3600.0
 """Longest migration."""
-
-SNAPSHOT_POLL_S = 3.0
-"""Time between two reads of the state of a snapshot."""
-
-SNAPSHOT_ATTEMPTS = 200
-"""Reads of the state of a snapshot before it is given up (10 minutes)."""
 
 
 class MigrationError(ValueError):
@@ -87,16 +81,14 @@ def quota_findings(quotas: Sequence[volume.Quota], size_gb: int) -> list[Finding
     The quotas are shared by everyone in the project. Cinder may count the size of a
     snapshot as disk space; an unknown quota is not an error, the snapshot itself decides.
     """
-    needed = {"snapshots": 1, "gigabytes": size_gb}
     findings = [
         Finding(
             Level.ERROR,
             f"no room for a snapshot: {quota.resource} quota {quota.used}/{quota.limit}, "
-            f"{needed[quota.resource]} needed",
+            f"{need} needed",
             "ff-ops volume snapshots --prune, or ask for a larger quota",
         )
-        for quota in quotas
-        if quota.resource in needed and not quota.has_room(needed[quota.resource])
+        for quota, need in volume.short_quotas(quotas, {"snapshots": 1, "gigabytes": size_gb})
     ]
     if findings:
         return findings
@@ -151,7 +143,8 @@ def take_snapshot(
     CommandError
         OpenStack refused it.
     MigrationError
-        It did not become usable within :data:`SNAPSHOT_ATTEMPTS`.
+        It did not become usable within
+        :data:`~finkfat_ops.volume.SNAPSHOT_ATTEMPTS`.
     """
     command = volume.snapshot_command(
         point.cli,
@@ -160,19 +153,10 @@ def take_snapshot(
         "taken by ff-ops update before a migration",
         insertions.as_properties(inserted),
     )
-    data = parse_json(runner.run(command)) or {}
-    snapshot_id, status = str(data.get("id", "")), str(data.get("status", ""))
-    if not snapshot_id:
-        raise MigrationError(f"openstack gave no ID for the snapshot {point.name}")
-    for _ in range(SNAPSHOT_ATTEMPTS):
-        if status == "available":
-            return snapshot_id
-        if status.startswith("error"):
-            break
-        sleep(SNAPSHOT_POLL_S)
-        show = volume.snapshot_show_command(point.cli, snapshot_id, json_output=True)
-        status = str((parse_json(runner.run(show)) or {}).get("status", ""))
-    raise MigrationError(f"the snapshot {point.name} ({snapshot_id}) is {status or 'unreadable'}")
+    try:
+        return volume.create_snapshot(runner, command, point.name, point.cli, sleep)
+    except volume.SnapshotError as error:
+        raise MigrationError(str(error)) from error
 
 
 def migrate_database(

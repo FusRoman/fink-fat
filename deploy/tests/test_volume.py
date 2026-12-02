@@ -4,21 +4,31 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from finkfat_ops.heat.storage import DataVolume
 from finkfat_ops.naming import Role
 from finkfat_ops.openstack import OpenStackCli
+from finkfat_ops.runner import CommandResult, FakeRunner
 from finkfat_ops.volume import (
     ORPHAN,
     Quota,
+    SnapshotError,
     SnapshotInfo,
+    VolumeDetail,
     VolumeInfo,
+    create_snapshot,
+    device_path,
+    extend_command,
     list_by_name_command,
     management,
     parse_quotas,
     parse_snapshot_list,
     parse_volume_list,
+    parse_volume_show,
     premigrate_target,
     prunable,
+    short_quotas,
     snapshot_command,
     snapshot_delete_command,
     snapshot_list_command,
@@ -136,3 +146,49 @@ def test_quotas_are_read_and_compared() -> None:
     assert snapshots.has_room(1) and not snapshots.has_room(2)
     assert gigabytes.has_room(10**9)
     assert parse_quotas(None) == []
+
+
+# ---------------------------------------------------------------------------- extension
+
+
+def test_device_path_is_the_virtio_serial() -> None:
+    assert device_path("0123456789abcdefghij-rest") == "/dev/disk/by-id/virtio-0123456789abcdefghij"
+
+
+def test_an_attached_volume_is_extended_with_the_api_that_allows_it() -> None:
+    assert extend_command(CLI, "v1", 800).argv == (
+        *("openstack", "--os-cloud", "test-cloud", "--os-volume-api-version", "3.42"),
+        *("volume", "set", "--size", "800", "v1"),
+    )
+
+
+def test_volume_show_gives_the_size() -> None:
+    data = {"id": "v1", "name": "n", "status": "in-use", "size": 800}
+    assert parse_volume_show(data) == VolumeDetail("v1", "n", "in-use", "", 800)
+    assert parse_volume_show({"id": "v1"}) == VolumeDetail("v1", "", "", "", 0)
+
+
+def test_short_quotas_lists_only_what_does_not_fit() -> None:
+    quotas = [Quota("gigabytes", 1000, 900), Quota("snapshots", -1, 50), Quota("volumes", 1, 1)]
+    needed = {"gigabytes": 200, "snapshots": 1}
+    assert short_quotas(quotas, needed) == [(quotas[0], 200)]
+
+
+def test_a_snapshot_is_waited_for() -> None:
+    show = [*CLI.command("volume", "snapshot", "show").argv[:5]]
+    runner = (
+        FakeRunner()
+        .on(["openstack"], CommandResult(stdout='{"id": "s1", "status": "creating"}'), times=1)
+        .on(show, CommandResult(stdout='{"status": "creating"}'), times=1)
+        .on(show, CommandResult(stdout='{"status": "available"}'))
+    )
+    command = snapshot_command(CLI, "v1", "name")
+    assert create_snapshot(runner, command, "name", CLI, lambda _: None) == "s1"
+    assert len(runner.calls) == 3
+
+
+def test_a_snapshot_in_error_is_reported() -> None:
+    runner = FakeRunner().on(["openstack"], CommandResult(stdout='{"id": "s1", "status": "error"}'))
+    command = snapshot_command(CLI, "v1", "name")
+    with pytest.raises(SnapshotError, match="is error"):
+        create_snapshot(runner, command, "name", CLI, lambda _: None)

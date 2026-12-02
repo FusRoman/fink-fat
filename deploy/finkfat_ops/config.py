@@ -75,7 +75,7 @@ class VolumeConfig(_Strict):
     name : str
         Short name, used in the volume name ``ffat-<env>-vol-<name>``.
     size_gb : int
-        Size in GB (can only grow).
+        Size in GB. It can only grow: raise it, then ``ff-ops volume extend <role>``.
     mount : str
         Absolute mount point on the VM, under ``/srv/``.
     """

@@ -159,11 +159,6 @@ def choose_snapshot(snapshots: Sequence[SnapshotInfo], wanted: str) -> SnapshotI
 # ---------------------------------------------------------------------------- commands
 
 
-def _device(volume_id: str) -> str:
-    """Return the stable path of an attached volume."""
-    return f"/dev/disk/by-id/virtio-{volume_id[:20]}"
-
-
 def _forget_mount(mount: str) -> str:
     """Remove a mount point from ``/etc/fstab``."""
     return f"sudo sed -i '\\#^[^ ]* {mount} #d' /etc/fstab && sudo systemctl daemon-reload"
@@ -173,7 +168,7 @@ def mounted_command(config: Path, volume_id: str, mount: str) -> Command:
     """Succeed when a volume is the one mounted on ``mount``, on the db."""
     script = (
         f'test "$(findmnt -n -o SOURCE {shlex.quote(mount)})" = '
-        f'"$(readlink -f {shlex.quote(_device(volume_id))})"'
+        f'"$(readlink -f {shlex.quote(volume.device_path(volume_id))})"'
     )
     return ssh_command(config, Role.DB, (script,), timeout_s=30.0)
 
@@ -190,7 +185,7 @@ def mount_command(config: Path, volume_id: str, mount: str) -> Command:
 
     The mount script of the machine formats a blank disk: one is refused here.
     """
-    device = shlex.quote(_device(volume_id))
+    device = shlex.quote(volume.device_path(volume_id))
     script = (
         f"for _ in $(seq {DEVICE_WAIT_S}); do test -b {device} && break; sleep 1; done; "
         f'test -n "$(sudo blkid -o value -s TYPE {device})" || '

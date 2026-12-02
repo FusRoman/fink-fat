@@ -37,6 +37,7 @@ from finkfat_ops.heat.storage import (
     build_storage_template,
     data_volumes,
     resolve_adoptions,
+    size_conflicts,
 )
 from finkfat_ops.heat.storage import protected_resources as storage_protected
 from finkfat_ops.naming import Stack
@@ -146,9 +147,10 @@ def resolve_spec(session: InfraSession, stack: Stack, access: AccessState) -> St
 
     For the storage stack, the existing volumes are looked up by name and compared with
     the stack's current parameters and outputs to decide which ones to adopt (see
-    :func:`finkfat_ops.heat.storage.resolve_adoptions`). For the servers stack, the
-    outputs of the net and storage stacks become its parameters. The net stack needs no
-    lookup.
+    :func:`finkfat_ops.heat.storage.resolve_adoptions`), and a size that Heat would act
+    on badly is refused (:func:`finkfat_ops.heat.storage.size_conflicts`). For the servers
+    stack, the outputs of the net and storage stacks become its parameters. The net stack
+    needs no lookup.
 
     Parameters
     ----------
@@ -167,8 +169,8 @@ def resolve_spec(session: InfraSession, stack: Stack, access: AccessState) -> St
     Raises
     ------
     InfraError
-        The volumes found do not allow a safe adoption decision, or the net or storage
-        stack is missing or unhealthy (servers stack).
+        The volumes found do not allow a safe adoption decision, a size conflicts with
+        them, or the net or storage stack is missing or unhealthy (servers stack).
     """
     if stack == Stack.SERVERS:
         return build_stack_spec(
@@ -178,7 +180,8 @@ def resolve_spec(session: InfraSession, stack: Stack, access: AccessState) -> St
         return build_stack_spec(stack, session.deployment, access)
     volumes = data_volumes(session.deployment.infra)
     existing = get_stack(session, naming.stack_name(session.deployment.infra.env, stack))
-    found = {v.name: [info.id for info in find_volumes(session, v.name)] for v in volumes}
+    infos = {v.name: find_volumes(session, v.name) for v in volumes}
+    found = {name: [info.id for info in listed] for name, listed in infos.items()}
     try:
         adoptions = resolve_adoptions(
             volumes,
@@ -188,6 +191,14 @@ def resolve_spec(session: InfraSession, stack: Stack, access: AccessState) -> St
         )
     except AdoptionError as error:
         raise InfraError(f"refused: {error}") from error
+    sizes = {  # an unknown size (0) decides nothing
+        name: listed[0].size_gb
+        for name, listed in infos.items()
+        if len(listed) == 1 and listed[0].size_gb > 0
+    }
+    conflicts = size_conflicts(volumes, sizes, adoptions)
+    if conflicts:
+        raise InfraError(f"refused: {'; '.join(conflicts)}")
     return build_stack_spec(stack, session.deployment, access, adoptions)
 
 

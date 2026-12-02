@@ -17,7 +17,6 @@ from finkfat_ops.config import DeployPaths, load_deployment
 from finkfat_ops.deploy import DeployContext, health_checks
 from finkfat_ops.fink_config import history_command
 from finkfat_ops.migration import (
-    SNAPSHOT_ATTEMPTS,
     MigrationError,
     RestorePoint,
     migrate_command,
@@ -33,7 +32,7 @@ from finkfat_ops.openstack import OpenStackCli
 from finkfat_ops.runner import CommandResult, FakeRunner
 from finkfat_ops.schema import schema_command
 from finkfat_ops.upgrade import start_command
-from finkfat_ops.volume import Quota, SnapshotInfo, premigrate_target
+from finkfat_ops.volume import SNAPSHOT_ATTEMPTS, Quota, SnapshotInfo, premigrate_target
 
 CONFIG = Path("/c")
 OS = ["openstack", "--os-cloud", "test-cloud"]
