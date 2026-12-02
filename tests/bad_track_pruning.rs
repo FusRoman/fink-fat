@@ -158,6 +158,18 @@ fn run_and_summarize(
 
 #[test]
 fn stale_pruning_preserves_real_objects_and_removes_lineages() {
+    // TEMPORARY CI DEBUG: surface engine/UT1 warnings and phase timings.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(
+                    "warn,fink_fat_engine::topocentric_kf::ut1_cache=debug",
+                )
+            }),
+        )
+        .with_test_writer()
+        .try_init();
+    let t0 = std::time::Instant::now();
     let paths: Vec<PathBuf> = sorted_night_paths().into_iter().take(N_NIGHTS).collect();
     assert!(!paths.is_empty(), "tests/data must contain night fixtures");
 
@@ -181,10 +193,31 @@ fn stale_pruning_preserves_real_objects_and_removes_lineages() {
     let mut config =
         EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
     let ctx = config.build_context();
+    eprintln!("[debug] build_context took {:?}", t0.elapsed());
+    {
+        let ut1 = ctx.get_ephem().ut1_provider.as_slice();
+        eprintln!(
+            "[debug] ut1 records={} first={:?} last={:?}",
+            ut1.len(),
+            ut1.first(),
+            ut1.last()
+        );
+    }
 
     // ── Run 1: pruning disabled ──────────────────────────────────────────
     config.advance_params.max_lineage_lifetime_nights = 0;
+    let t1 = std::time::Instant::now();
     let disabled = run_and_summarize(&config, &ctx, &obs_dataset, &ground_truth, &night_ids);
+    let mut recalls: Vec<f64> = disabled.recall_per_traj.values().copied().collect();
+    recalls.sort_by(|a, b| b.total_cmp(a));
+    eprintln!(
+        "[debug] disabled run took {:?}: n_nights={} n_lineages={} n_traj_touched={} top_recalls={:?}",
+        t1.elapsed(),
+        night_ids.len(),
+        disabled.n_lineages,
+        recalls.len(),
+        &recalls[..recalls.len().min(10)]
+    );
     let solid_disabled: Vec<TrajId> = disabled
         .recall_per_traj
         .iter()
