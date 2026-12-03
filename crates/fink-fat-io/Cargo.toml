@@ -1,0 +1,33 @@
+[package]
+name = "fink-fat-io"
+description = "I/O of the Fink-FAT engine, kept out of the pure fink-fat-engine: branch-collection snapshots, append-only framed logs, the archive of closed trajectories, the configuration file, the JPL ephemeris and UT1 data, and the log files."
+readme = "README.md"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+
+[dependencies]
+fink-fat-engine = { workspace = true }
+camino = { workspace = true }
+# Snapshots are memory-mapped rather than read into a heap buffer.
+memmap2 = { workspace = true }
+rkyv = { workspace = true, features = ["pointer_width_64"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# Daily-rotated log files of the binaries (`logging`).
+tracing-subscriber = { workspace = true }
+tracing-appender = { workspace = true }
+# JPL ephemeris (downloaded into outfit's cache) and UT1 data (`ephem`, `ut1`).
+outfit = { workspace = true }
+hifitime = { workspace = true }
+# UT1 download from the JPL and the user cache directory it is kept in.
+ureq = { version = "3.0.10", default-features = false, features = ["rustls"] }
+directories = "6.0.0"
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -3029,6 +3029,7 @@ dependencies = [
  "fink-fat-ades",
  "fink-fat-engine",
  "fink-fat-eval",
+ "fink-fat-io",
  "fink-fat-sql",
  "fink-fat-stream",
  "futures-executor",
@@ -3074,9 +3075,7 @@ dependencies = [
  "camino",
  "cdshealpix",
  "config",
- "directories",
  "hifitime",
- "memmap2",
  "nalgebra 0.34.2",
  "outfit",
  "photom",
@@ -3086,12 +3085,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "tempfile",
  "thiserror 2.0.21",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
- "ureq",
 ]
 
 [[package]]
@@ -3104,6 +3100,7 @@ dependencies = [
  "camino",
  "clap",
  "fink-fat-engine",
+ "fink-fat-io",
  "hifitime",
  "indicatif",
  "nalgebra 0.34.2",
@@ -3135,6 +3132,7 @@ dependencies = [
  "dotenvy",
  "fink-fat-ades",
  "fink-fat-engine",
+ "fink-fat-io",
  "fink-fat-sql",
  "gloo-timers",
  "hifitime",
@@ -3162,6 +3160,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fink-fat-io"
+version = "1.1.0"
+dependencies = [
+ "camino",
+ "directories",
+ "fink-fat-engine",
+ "hifitime",
+ "memmap2",
+ "outfit",
+ "rkyv",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
 name = "fink-fat-sql"
 version = "1.1.0"
 dependencies = [
@@ -3185,6 +3202,7 @@ dependencies = [
  "apache-avro",
  "camino",
  "fink-fat-engine",
+ "fink-fat-io",
  "fink-fat-sql",
  "photom",
  "polars",

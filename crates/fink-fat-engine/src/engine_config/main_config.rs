@@ -1,5 +1,5 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use config::{Config, Environment, File};
+use config::{Config, Environment, File, FileFormat};
 use photom::MJDTT;
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +9,7 @@ use crate::engine_config::{
     CONFIGURATION_VERSION, Validate,
     error::{ConfigError, FieldError, ValidationErrors, prefix_errors},
     grid_population::GridConfig,
-    kalman_context::{KalmanContext, KalmanContextConfig},
+    kalman_context::KalmanContextConfig,
     kf_bank_config::KFBankConfig,
     log_level::LogLevel,
     night_advance_params::NightAdvanceParams,
@@ -67,8 +67,8 @@ pub struct EngineConfig {
     pub triplets: TripletConfig,
 
     /// Shared ephemeris/UT1 state and per-hypothesis Kalman filter tuning,
-    /// built once at startup via [`EngineConfig::build_context`]. See
-    /// [`KalmanContextConfig`].
+    /// built once at startup by `fink_fat_io::ephem::build_kalman_context`.
+    /// See [`KalmanContextConfig`].
     pub kalman_shared_context: KalmanContextConfig,
 
     /// Hypothesis-bank pruning, merging and search-region tuning. See
@@ -219,9 +219,13 @@ impl Default for EngineConfig {
 }
 
 impl EngineConfig {
-    pub fn build_context(&self) -> KalmanContext {
-        self.kalman_shared_context.build()
-    }
+    /// Prefix of the environment variables that override the YAML file
+    /// (matched case-insensitively), e.g. `FINK_FAT__PAIRS__MAX_DT`.
+    pub const ENV_PREFIX: &'static str = "FINK_FAT";
+
+    /// Separator after [`Self::ENV_PREFIX`] and between the nested keys of
+    /// an environment override.
+    pub const ENV_SEPARATOR: &'static str = "__";
 
     /// Return the storage root as a borrowed UTF-8 path.
     ///
@@ -245,22 +249,40 @@ impl EngineConfig {
     }
 
     /// Path to the append-only log of archived trajectories — see
-    /// [`crate::topocentric_kf::branching::write_archived_batch`]/
-    /// [`crate::topocentric_kf::branching::read_archived_log`]. Sibling of
+    /// [`crate::topocentric_kf::branching::ARCHIVE_LOG_FILENAME`]. Sibling of
     /// [`Self::snapshot_path`] under `storage_path`.
     pub fn archive_log_path(&self) -> Utf8PathBuf {
         self.storage_path_buf()
             .join(crate::topocentric_kf::branching::ARCHIVE_LOG_FILENAME)
     }
 
-    /// Load and validate an [`EngineConfig`] from a YAML file plus optional environment overrides.
+    /// Parse and validate an [`EngineConfig`] from YAML text, without any
+    /// environment override.
+    ///
+    /// Equivalent to [`Self::from_yaml_and_env`] with an empty environment.
+    ///
+    /// # Errors
+    /// See [`Self::from_yaml_and_env`].
+    pub fn from_yaml_str(yaml: &str) -> Result<Self, ConfigError> {
+        Self::from_yaml_and_env(yaml, std::iter::empty())
+    }
+
+    /// Parse and validate an [`EngineConfig`] from YAML text overlaid by
+    /// environment overrides.
+    ///
+    /// The environment is given as `(name, value)` pairs, so this function
+    /// reads nothing from the process: `fink_fat_io::config` passes the
+    /// real environment, tests pass their own.
     ///
     /// Behavior
     /// --------
-    /// This function builds a `config::Config` by merging the following sources:
+    /// A `config::Config` is built from two sources, the later one winning:
     ///
-    /// 1) A YAML file at `path` (required).
-    /// 2) Environment overrides with prefix `FINK_FAT`, nested separator `__`.
+    /// 1) the YAML text;
+    /// 2) the variables named [`Self::ENV_PREFIX`] + [`Self::ENV_SEPARATOR`] +
+    ///    key path (nested keys separated by [`Self::ENV_SEPARATOR`], names
+    ///    case-insensitive, values parsed as numbers or booleans when they
+    ///    can be). Other variables are ignored.
     ///
     /// The merged config is deserialized into [`EngineConfig`], then validated with
     /// [`EngineConfig::validate`].
@@ -268,9 +290,9 @@ impl EngineConfig {
     /// Missing sections/fields fall back to their Rust [`Default`] purely
     /// through each type's `#[serde(default)]` attribute — there is
     /// deliberately **no** separate "defaults" source merged in ahead of the
-    /// YAML file (unlike an earlier version of this function). Layering a
+    /// YAML (unlike an earlier version of this loader). Layering a
     /// `Config::try_from(&EngineConfig::default())` source ahead of the YAML
-    /// file made every externally-tagged enum field (e.g.
+    /// made every externally-tagged enum field (e.g.
     /// `kfbank_config.cap_schedule`, `advance_params.top_k`,
     /// `advance_params.radius_strategy`) impossible to override to a
     /// different variant: `config` merges nested tables key-by-key rather
@@ -282,16 +304,18 @@ impl EngineConfig {
     ///
     /// Arguments
     /// ---------
-    /// - `path`: path to a required YAML file.
+    /// - `yaml`: the configuration file's content.
+    /// - `env`: environment variables, as `(name, value)` pairs.
     ///
     /// Return
     /// ------
-    /// - `Ok(EngineConfig)` if loading + deserialization + validation succeed.
+    /// - `Ok(EngineConfig)` if parsing + deserialization + validation succeed.
     /// - `Err(ConfigError)` otherwise.
     ///
     /// Errors
     /// ------
-    /// - [`ConfigError::ConfigRs`] for load/parse/deserialization failures.
+    /// - [`ConfigError::ConfigRs`] for parse/merge/deserialization failures
+    ///   (including an override value of the wrong type).
     /// - [`ConfigError::Validation`] for any semantic invariant violated
     ///   anywhere in the configuration tree (schema version, numeric ranges,
     ///   cross-field consistency, ...) — see [`ValidationErrors`] for every
@@ -301,17 +325,17 @@ impl EngineConfig {
     /// -----
     /// - Unknown keys in YAML (or env) are rejected because `EngineConfig` and
     ///   every nested struct use `deny_unknown_fields`.
-    /// - This function is intended to be the single entry point for config loading
-    ///   in binaries to ensure consistent validation behavior.
-    pub fn load_engine_config_validated(path: impl AsRef<Utf8Path>) -> Result<Self, ConfigError> {
+    pub fn from_yaml_and_env(
+        yaml: &str,
+        env: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, ConfigError> {
         let cfg: EngineConfig = Config::builder()
-            // YAML file
-            .add_source(File::from(path.as_ref().as_std_path()).required(true))
-            // optional env overrides
+            .add_source(File::from_str(yaml, FileFormat::Yaml))
             .add_source(
-                Environment::with_prefix("FINK_FAT")
-                    .separator("__")
-                    .try_parsing(true),
+                Environment::with_prefix(Self::ENV_PREFIX)
+                    .separator(Self::ENV_SEPARATOR)
+                    .try_parsing(true)
+                    .source(Some(env.into_iter().collect())),
             )
             .build()?
             .try_deserialize()?;
@@ -428,93 +452,25 @@ mod engine_config_tests {
 
     use super::*;
 
-    use std::{
-        collections::HashMap,
-        env, fs,
-        sync::{Mutex, OnceLock},
-    };
-
     use approx::{assert_relative_eq, assert_ulps_eq};
-    use camino::Utf8PathBuf;
     use proptest::prelude::*;
 
     use crate::engine_config::hypothesis_cap::HypothesisCapSchedule;
     use crate::topocentric_kf::kalman_bank::ellipse_region_finder::top_k::TopK;
 
     /* --------------------------------------------------------------------- */
-    /*  Global env lock (env vars are process-global; tests must not race)    */
-    /* --------------------------------------------------------------------- */
-
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    /// RAII guard: temporarily set env vars and restore previous values on drop.
-    struct EnvGuard {
-        saved: HashMap<String, Option<String>>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&str, &str)]) -> Self {
-            let mut saved = HashMap::new();
-            for (k, v) in vars {
-                let key = (*k).to_string();
-                let prev = env::var(k).ok();
-                saved.insert(key.clone(), prev);
-                unsafe { env::set_var(k, v) };
-            }
-            Self { saved }
-        }
-
-        /// Clear all env vars with a given prefix (e.g. "FINK_FAT__") and restore on drop.
-        fn clear(prefix: &str) -> Self {
-            let mut saved = HashMap::new();
-            for (k, v) in env::vars() {
-                if k.starts_with(prefix) {
-                    saved.insert(k.clone(), Some(v));
-                    unsafe { env::remove_var(k) };
-                }
-            }
-            Self { saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (k, prev) in self.saved.drain() {
-                match prev {
-                    Some(v) => unsafe { env::set_var(k, v) },
-                    None => unsafe { env::remove_var(k) },
-                }
-            }
-        }
-    }
-
-    /* --------------------------------------------------------------------- */
     /*  Helpers                                                              */
     /* --------------------------------------------------------------------- */
 
-    fn write_tmp_yaml(contents: &str) -> Utf8PathBuf {
-        let mut p = std::env::temp_dir();
-        let fname = format!(
-            "fink_fat_engine_config_test_{}_{}.yaml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        p.push(fname);
-        fs::write(&p, contents).expect("write temp yaml");
-        Utf8PathBuf::from_path_buf(p).expect("temp path should be valid UTF-8")
+    fn load_from_yaml_str(yaml: &str) -> Result<EngineConfig, ConfigError> {
+        EngineConfig::from_yaml_str(yaml)
     }
 
-    fn load_from_yaml_str(yaml: &str) -> Result<EngineConfig, ConfigError> {
-        let _guard = env_lock().lock().unwrap();
-        let _clear = EnvGuard::clear("FINK_FAT__");
-        let path = write_tmp_yaml(yaml);
-        EngineConfig::load_engine_config_validated(&path)
+    /// `(name, value)` environment pairs, as `from_yaml_and_env` takes them.
+    fn env(vars: &[(&str, &str)]) -> Vec<(String, String)> {
+        vars.iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
     }
 
     /* --------------------------------------------------------------------- */
@@ -662,7 +618,7 @@ triplets:
         // Regression test: overriding an externally-tagged enum field to a
         // variant *other* than its Rust default used to fail with "value of
         // enum ... should be represented by either string or table with
-        // exactly one key", because `load_engine_config_validated` used to
+        // exactly one key", because the configuration loader used to
         // merge a `Config::try_from(&EngineConfig::default())` source ahead
         // of the YAML file. `config` merges nested tables key-by-key rather
         // than replacing them, so the default's single-key table (e.g.
@@ -740,46 +696,60 @@ kfbank_config:
 
     #[test]
     fn env_overrides_yaml_and_defaults() {
-        let _guard = env_lock().lock().unwrap();
-        let _clear = EnvGuard::clear("FINK_FAT__");
-
         let yaml = r#"
 version: 1
 pairs:
   max_dt: 0.06
 "#;
-        let path = write_tmp_yaml(yaml);
-
         // env > yaml > defaults
-        let _env = EnvGuard::set(&[
-            ("FINK_FAT__PAIRS__MAX_DT", "0.05"),
-            ("FINK_FAT__PAIRS__ALLOW_SAME_TIMEBIN", "false"),
-        ]);
-
-        let cfg = EngineConfig::load_engine_config_validated(&path)
-            .expect("config should load with env overrides");
+        let cfg = EngineConfig::from_yaml_and_env(
+            yaml,
+            env(&[
+                ("FINK_FAT__PAIRS__MAX_DT", "0.05"),
+                ("FINK_FAT__PAIRS__ALLOW_SAME_TIMEBIN", "false"),
+            ]),
+        )
+        .expect("config should load with env overrides");
 
         assert_relative_eq!(cfg.pairs.max_dt, 0.05, epsilon = 1e-15);
         assert!(!cfg.pairs.allow_same_timebin);
     }
 
     #[test]
+    fn env_prefix_is_case_insensitive_and_other_variables_are_ignored() {
+        let cfg = EngineConfig::from_yaml_and_env(
+            "version: 1\n",
+            env(&[
+                ("fink_fat__pairs__max_dt", "0.04"),
+                ("PATH", "/usr/bin"),
+                ("FINK_FAT_PAIRS__MAX_DT", "0.03"),
+            ]),
+        )
+        .expect("config should load");
+
+        assert_relative_eq!(cfg.pairs.max_dt, 0.04, epsilon = 1e-15);
+    }
+
+    #[test]
     fn env_bad_value_fails_to_load() {
-        let _guard = env_lock().lock().unwrap();
-        let _clear = EnvGuard::clear("FINK_FAT__");
-
-        let yaml = r#"
-version: 1
-"#;
-        let path = write_tmp_yaml(yaml);
-
-        let _env = EnvGuard::set(&[("FINK_FAT__PAIRS__MAX_DT", "not-a-number")]);
-
-        let err = EngineConfig::load_engine_config_validated(&path).unwrap_err();
+        let err = EngineConfig::from_yaml_and_env(
+            "version: 1\n",
+            env(&[("FINK_FAT__PAIRS__MAX_DT", "not-a-number")]),
+        )
+        .unwrap_err();
         match err {
             ConfigError::ConfigRs(_) => {}
             _ => panic!("expected ConfigError::ConfigRs, got {err:?}"),
         }
+    }
+
+    #[test]
+    fn invalid_yaml_fails_to_load() {
+        let err = load_from_yaml_str("version: [1\n").unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConfigRs(_)),
+            "expected ConfigError::ConfigRs, got {err:?}"
+        );
     }
 
     #[test]

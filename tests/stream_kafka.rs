@@ -46,10 +46,8 @@ use common::{
     load_fixture, night_fingerprint,
     stream::{engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
-};
+use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_io::{archive, snapshot};
 use fink_fat_stream::{
     AlertRecord, AlertSource, Driver, DriverConfig, DriverStats, ReplaySource, StreamPaths,
     record::UNIX_EPOCH_MJD,
@@ -70,12 +68,11 @@ const PARTITIONS: i32 = 4;
 /// `stream_resume.rs`).
 fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = BranchCollection::load_snapshot_from_disk(&paths.snapshot, ctx, config)
-        .expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
-    let archived = read_archived_log(&paths.archive).expect("read archive");
+    let archived = archive::read_log(&paths.archive).expect("read archive");
     (
         night_fingerprint(last_closed, &collection),
         format!("{:?}", collection.ids),
@@ -129,11 +126,14 @@ fn assert_kafka_run_matches_the_replay(partitions: i32) {
     produce_alerts(&bootstrap, &topic, &alerts, partitions);
 
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = reference_config.build_context();
+    let reference_ctx =
+        fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
+            .expect("load the ephemeris");
     let reference = replay_reference(&alerts, &reference_ctx, &reference_config);
 
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let mut driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
         &ctx,
@@ -190,12 +190,15 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
     let group = unique_name("group");
 
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = reference_config.build_context();
+    let reference_ctx =
+        fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
+            .expect("load the ephemeris");
     replay_reference(&alerts, &reference_ctx, &reference_config);
 
     // First run: stop gracefully mid-night.
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let mut first = kafka_driver(kafka_config(&bootstrap, &topic, &group), &ctx, &config);
     step_until(&mut first, "a mid-night stop point", |driver| {
         driver.stats().n_nights_closed >= STOP_AFTER_NIGHTS && driver.open_night_id().is_some()
@@ -370,7 +373,8 @@ fn a_raised_stop_flag_stops_without_closing_the_night() {
     let Some(bootstrap) = bootstrap() else { return };
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let topic = unique_name("stop");
     let driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),

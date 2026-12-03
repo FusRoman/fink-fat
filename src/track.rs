@@ -1,9 +1,4 @@
-use std::io::{BufWriter, Write};
-
-use fink_fat_engine::{
-    engine_config::EngineConfig,
-    topocentric_kf::branching::{BranchCollection, write_archived_batch},
-};
+use fink_fat_io::{archive, snapshot};
 use photom::{
     NightId,
     io::polars::{ContiguousChoice, FromPolarsArgs},
@@ -32,7 +27,7 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
         .clone()
         .expect("required unless --list-log-targets");
 
-    let engine_config = EngineConfig::load_engine_config_validated(config)?;
+    let engine_config = fink_fat_io::config::load_engine_config(&config)?;
 
     std::fs::create_dir_all(engine_config.storage_path())?;
 
@@ -59,15 +54,12 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
             contiguous_choice: Some(ContiguousChoice::ContiguousNight),
         },
     )?;
-    let kalman_context = engine_config.build_context();
+    let kalman_context =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
     let snapshot_path = engine_config.snapshot_path();
 
-    let mut collection = if snapshot_path.exists() {
-        BranchCollection::load_snapshot_from_disk(&snapshot_path, &kalman_context, &engine_config)?
-    } else {
-        BranchCollection::empty()
-    };
+    let mut collection = snapshot::load_or_empty(&snapshot_path, &kalman_context, &engine_config)?;
 
     // Kept open and appended to for the whole run, independently of
     // `--snapshot-every`: archived trajectories are small (see
@@ -76,13 +68,7 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
     // expensive) branch-collection snapshot cadence — this also means an
     // archived trajectory survives a crash as soon as it's written, rather
     // than only at the next snapshot as before.
-    let archive_log_path = engine_config.archive_log_path();
-    let mut archive_log_writer = BufWriter::new(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&archive_log_path)?,
-    );
+    let mut archive_log = archive::Appender::open(&engine_config.archive_log_path())?;
 
     // A dataset tagged with more than one `night_id` is processed one night
     // at a time, in chronological order; anything else (no night index, or
@@ -142,12 +128,12 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
         // `collection.archived` is only this night's fresh batch (see
         // `BranchCollection::archived`'s doc) — flush it to the on-disk log
         // and drop it immediately rather than let it ride along in RAM.
-        write_archived_batch(&mut archive_log_writer, &collection.archived)?;
-        archive_log_writer.flush()?;
+        archive_log.append(&collection.archived)?;
+        archive_log.flush()?;
         collection.archived.clear();
 
         if should_write_snapshot(i + 1, n_batches, cli_args.snapshot_every) {
-            collection.save_snapshot_to_disk(&snapshot_path)?;
+            snapshot::save(&snapshot_path, &collection)?;
         }
     }
 

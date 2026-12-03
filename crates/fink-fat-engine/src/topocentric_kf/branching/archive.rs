@@ -25,19 +25,16 @@
 //! off a finished trajectory is its observation list, so that — plus enough
 //! provenance to rank, group and audit it — is all this keeps.
 
-use std::io::Write;
-
-use camino::Utf8Path;
 use photom::observation_dataset::ObsId;
 
-use crate::error::EngineError;
-use crate::framed_log::{read_frames, write_frame};
 use crate::topocentric_kf::branching::branch_id::BranchId;
 use crate::topocentric_kf::single_kalman::KFStateSnapshot;
 
 /// Filename (sibling of [`super::SNAPSHOT_FILENAME`] under `storage_path`) of
-/// the append-only log of archived trajectories — see
-/// [`write_archived_batch`]/[`read_archived_log`].
+/// the append-only log of archived trajectories: a
+/// [`framed_log`](crate::framed_log) with one `Vec<ArchivedTrajectory>` frame
+/// per night that archived something. Read and appended by
+/// `fink_fat_io::archive`.
 pub const ARCHIVE_LOG_FILENAME: &str = "archived_trajectories.rkyvlog";
 
 /// A lineage's final reconstruction, retained after the lineage itself
@@ -105,55 +102,4 @@ pub struct ArchivedTrajectory {
     pub absolute_magnitude_estimate: Option<f64>,
     /// How many observations were folded into `absolute_magnitude_estimate`.
     pub absolute_magnitude_sample_count: u32,
-}
-
-/// Append one night's freshly archived trajectories to an open writer, as a
-/// single [`framed_log`](crate::framed_log) frame (`u64` little-endian byte
-/// length, then the `rkyv`-serialized `batch`). A no-op if `batch` is empty,
-/// so a quiet night never grows the file.
-///
-/// One frame per *night* rather than per trajectory: `rkyv` archives carry a
-/// small fixed overhead each, and a night's batch is typically a handful of
-/// trajectories, so batching amortizes that cost and keeps write syscalls
-/// down over a whole run.
-///
-/// The caller owns the writer's lifetime (see [`read_archived_log`]'s doc for
-/// why this crate does not open the file itself) — typically a `BufWriter`
-/// over a file opened with `.append(true)`, kept open for the whole run and
-/// flushed by the caller after each call so an archived batch survives a
-/// crash as soon as it's written, independently of the (much less frequent)
-/// `BranchCollection` snapshot cadence.
-pub fn write_archived_batch<W: Write>(
-    writer: &mut W,
-    batch: &[ArchivedTrajectory],
-) -> Result<(), EngineError> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    write_frame(writer, &batch.to_vec())
-}
-
-/// Read every batch previously written by [`write_archived_batch`] from the
-/// log file at `path`, in the order they were appended, and flatten them into
-/// one `Vec`.
-///
-/// Missing file is treated as "no trajectory archived yet" (`Ok(vec![])`),
-/// not an error — a run that hasn't archived anything yet (or hasn't reached
-/// its first archival) simply has no log file.
-///
-/// Tolerant of a truncated trailing record (see
-/// [`framed_log`](crate::framed_log#crash-tolerance)): if the process was
-/// killed while `write_archived_batch` was writing (e.g. an OOM kill —
-/// precisely the failure mode this format exists to survive), everything
-/// read up to that point is returned rather than failing the whole read.
-///
-/// This is an offline/batch reader (used by `fink-fat convert` and
-/// `tracking_analysis`, not by the live `track` loop, which never reads this
-/// file back), so materializing the whole result in memory is fine.
-pub fn read_archived_log(path: &Utf8Path) -> Result<Vec<ArchivedTrajectory>, EngineError> {
-    Ok(read_frames::<Vec<ArchivedTrajectory>>(path)?
-        .frames
-        .into_iter()
-        .flatten()
-        .collect())
 }

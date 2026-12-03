@@ -257,6 +257,8 @@ jobs:
             kafka: true
           - crate: fink-fat-engine
             cargo_flags: -p fink-fat-engine --all-features
+          - crate: fink-fat-io
+            cargo_flags: -p fink-fat-io --all-features
           - crate: fink-fat-sql
             cargo_flags: -p fink-fat-sql --all-features
           - crate: fink-fat-ades

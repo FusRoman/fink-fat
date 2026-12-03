@@ -1,9 +1,7 @@
 //! Error type of the streaming driver.
 
 use camino::Utf8PathBuf;
-use fink_fat_engine::{
-    engine_config::error::ConfigError, error::EngineError, logging::subscriber::LogInitError,
-};
+use fink_fat_engine::{engine_config::error::ConfigError, error::EngineError};
 use photom::{
     io::lsst_alert::LsstAlertError,
     observation_dataset::{ObsDatasetError, ObsId},
@@ -44,9 +42,14 @@ pub enum StreamError {
     #[error(transparent)]
     Polars(#[from] PolarsError),
 
-    /// Filesystem error (journal, archive log, storage directory).
+    /// Filesystem error (storage directory, legacy logs).
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// The engine's state files (snapshot, archive log) or the driver's own
+    /// logs (journal, SQL outbox) could not be read or written.
+    #[error(transparent)]
+    File(#[from] fink_fat_io::IoError),
 
     /// The stream configuration file could not be read or parsed.
     #[error("stream configuration {path}: {message}")]
@@ -76,10 +79,6 @@ pub enum StreamError {
         /// The current-format log it is the predecessor of.
         current: Utf8PathBuf,
     },
-
-    /// The logging subscriber could not be installed.
-    #[error(transparent)]
-    Logging(#[from] LogInitError),
 }
 
 /// `Result` with [`StreamError`].

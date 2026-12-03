@@ -133,9 +133,7 @@ async fn get_engine_config() -> &'static fink_fat_engine::engine_config::EngineC
                 std::env::var("KALMAN_CONFIG_PATH").expect("KALMAN_CONFIG_PATH must be set");
 
             tokio::task::spawn_blocking(move || {
-                use fink_fat_engine::engine_config::EngineConfig;
-
-                EngineConfig::load_engine_config_validated(camino::Utf8Path::new(&config_path))
+                fink_fat_io::config::load_engine_config(camino::Utf8Path::new(&config_path))
                     .expect("failed to load/validate KALMAN_CONFIG_PATH")
             })
             .await
@@ -157,9 +155,12 @@ async fn get_kalman_context(
     KALMAN_CONTEXT
         .get_or_init(|| async {
             let engine_config = get_engine_config().await;
-            tokio::task::spawn_blocking(|| engine_config.build_context())
-                .await
-                .expect("KalmanContext build task panicked")
+            tokio::task::spawn_blocking(|| {
+                fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)
+                    .expect("failed to load the ephemeris or the UT1 data")
+            })
+            .await
+            .expect("KalmanContext build task panicked")
         })
         .await
 }

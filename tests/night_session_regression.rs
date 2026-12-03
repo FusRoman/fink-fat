@@ -60,6 +60,7 @@ use fink_fat_engine::{
         visit::group_observations_into_visits,
     },
 };
+use fink_fat_io::snapshot;
 use fink_fat_stream::LiveNight;
 use photom::{NightId, observation_dataset::ObsDataset};
 
@@ -128,9 +129,10 @@ fn assert_fresh_ids_only(before: &IdsBefore, next: &BranchCollection, night_id: 
 #[test]
 fn night_pipeline_matches_golden_fingerprint() {
     let (_tmp, obs_dataset, night_ids) = load_fixture();
-    let config =
-        EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
-    let ctx = config.build_context();
+    let config = fink_fat_io::config::load_engine_config(camino::Utf8Path::new(CONFIG_PATH))
+        .expect("load engine config");
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
 
     let mut lines = Vec::with_capacity(night_ids.len());
     let mut collection = BranchCollection::empty();
@@ -145,9 +147,10 @@ fn night_pipeline_matches_golden_fingerprint() {
 #[test]
 fn resume_from_snapshot_matches_golden_fingerprint() {
     let (tmp, obs_dataset, night_ids) = load_fixture();
-    let config =
-        EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
-    let ctx = config.build_context();
+    let config = fink_fat_io::config::load_engine_config(camino::Utf8Path::new(CONFIG_PATH))
+        .expect("load engine config");
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let snapshot_path =
         Utf8PathBuf::from_path_buf(tmp.path().join(SNAPSHOT_FILENAME)).expect("utf8 tempdir");
     let (first, rest) = night_ids.split_at(RESUME_AFTER.min(night_ids.len()));
@@ -165,16 +168,13 @@ fn resume_from_snapshot_matches_golden_fingerprint() {
     }
 
     // Persist, then resume from disk exactly as a restarted process would.
-    collection
-        .save_snapshot_to_disk(&snapshot_path)
-        .expect("save snapshot");
+    snapshot::save(&snapshot_path, &collection).expect("save snapshot");
     let saved_ids: IdCounters = collection.ids;
     let saved_last_closed = collection.last_closed_night_id;
     let saved_step = collection.current_step;
     let saved_branches = collection.branches.len();
     drop(collection);
-    let mut collection = BranchCollection::load_snapshot_from_disk(&snapshot_path, &ctx, &config)
-        .expect("load snapshot");
+    let mut collection = snapshot::load(&snapshot_path, &ctx, &config).expect("load snapshot");
     assert_eq!(collection.ids, saved_ids);
     assert_eq!(collection.last_closed_night_id, saved_last_closed);
     assert_eq!(collection.current_step, saved_step);
@@ -214,9 +214,10 @@ fn resume_from_snapshot_matches_golden_fingerprint() {
 #[test]
 fn streamed_visits_match_golden_fingerprint() {
     let (_tmp, obs_dataset, night_ids) = load_fixture();
-    let config =
-        EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
-    let ctx = config.build_context();
+    let config = fink_fat_io::config::load_engine_config(camino::Utf8Path::new(CONFIG_PATH))
+        .expect("load engine config");
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let error_model = *obs_dataset
         .get_error_model()
         .expect("the fixture dataset carries an error model");

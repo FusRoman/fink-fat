@@ -19,7 +19,7 @@
 //!         night_obs, &obs_dataset, &engine_config, &kalman_context, step, Some(*night_id),
 //!     )?;
 //! }
-//! collection.save_snapshot_to_disk(&snapshot_path)?;
+//! fink_fat_io::snapshot::save(&snapshot_path, &collection)?;
 //! ```
 //!
 //! A streaming caller that receives a night visit by visit drives the same
@@ -27,18 +27,20 @@
 //!
 //! # Snapshot file format
 //!
-//! [`BranchCollection::save_snapshot_to_disk`] writes a
+//! [`encode_snapshot_into`] writes a
 //! [`SNAPSHOT_HEADER_LEN`]-byte header — the [`SNAPSHOT_MAGIC`], the format
 //! version ([`SNAPSHOT_VERSION`], little-endian `u32`) and zero padding —
 //! followed by the rkyv-encoded [`BranchCollectionSnapshot`]. The header
 //! length is a multiple of 16 so the payload keeps rkyv's alignment inside
 //! the memory-mapped file. A file without the magic is a legacy, pre-header
 //! snapshot and is still readable (see [`parse_snapshot_header`]).
+//!
+//! Only the encoding lives here: reading the file (memory map) and writing it
+//! durably (temporary file, fsync, atomic rename) is `fink_fat_io::snapshot`.
 
 use std::collections::HashSet;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 
-use camino::{Utf8Path, Utf8PathBuf};
 use photom::{
     NightId,
     observation_dataset::{ObsDataset, ObsId, observation::Observation},
@@ -46,7 +48,7 @@ use photom::{
 
 use crate::{
     engine_config::{kalman_context::KalmanContext, main_config::EngineConfig},
-    error::{EngineError, FinkFatError, SnapshotError},
+    error::{EngineError, SnapshotError},
     spacetime_bucket::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchSnapshot,
@@ -162,16 +164,16 @@ pub struct BranchCollection<'state_lf, 'bank_config> {
     /// returns only this night's fresh batch here (like `last_night_*`), not
     /// the run's full archive — the caller (`fink-fat track`'s loop) is
     /// expected to append it to the on-disk log
-    /// ([`super::write_archived_batch`]) and drop it before the next call,
+    /// (`fink_fat_io::archive::Appender`) and drop it before the next call,
     /// rather than let it accumulate in RAM for the whole run (that
     /// accumulation, plus a full clone of it every night, is exactly what
     /// this field's contract used to cost before archived trajectories
     /// moved to a dedicated append-only log — see
-    /// [`super::read_archived_log`]).
+    /// [`super::ARCHIVE_LOG_FILENAME`]).
     ///
     /// Offline consumers (`fink-fat convert`, `tracking_analysis`) that need
     /// the *full* run's archive should instead load it explicitly with
-    /// [`super::read_archived_log`] and assign it to this field themselves
+    /// `fink_fat_io::archive::read_log` and assign it to this field themselves
     /// after loading a snapshot — at that point it *is* the cumulative
     /// history, since nothing else populates it. This dual meaning
     /// (per-night delta during tracking vs. explicit cumulative load
@@ -260,70 +262,38 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<BranchCollectionSnapshot, Snapsho
     }
 }
 
-/// Read and decode the snapshot file at `path` (see [`decode_snapshot`]).
+/// Encode `snapshot` into `writer` in the current format
+/// ([`SNAPSHOT_VERSION`]): the header, then the rkyv payload (see the
+/// [module doc](self#snapshot-file-format)).
 ///
-/// The file is memory-mapped rather than read into a heap-allocated
-/// `Vec<u8>`: at the scale this snapshot can reach, that would be an extra
-/// full-size copy of the file sitting in memory for the duration of the
-/// (already memory-heavy) deserialization step.
-pub fn read_snapshot_file(path: &Utf8Path) -> Result<BranchCollectionSnapshot, EngineError> {
-    let file = std::fs::File::open(path).map_err(FinkFatError::Io)?;
-    // SAFETY: `path` is fink-fat's own snapshot file, not modified by any
-    // other process while a run holds it open (it is only ever replaced by
-    // an atomic rename), so the mapped bytes stay valid and stable for the
-    // lifetime of this read-only mapping.
-    let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(FinkFatError::Io)?;
-    Ok(decode_snapshot(&mmap)?)
-}
-
-/// Durably write `snapshot` to `path` in the current format
-/// ([`SNAPSHOT_VERSION`]).
+/// The payload is streamed into `writer` instead of first materializing the
+/// whole serialized buffer on the heap (a multi-GB allocation at scale).
+/// The caller owns buffering and durability: wrap a file in a `BufWriter`,
+/// and fsync it once this returns.
 ///
-/// The payload is streamed into the file instead of first materializing the
-/// whole serialized buffer on the heap (a multi-GB allocation at scale). It
-/// goes to a `.tmp` sibling that is fsynced, then atomically renamed over
-/// `path`, and the parent directory is fsynced so the rename itself survives
-/// a crash: at any instant `path` holds either the previous snapshot or the
-/// new one, complete.
-pub fn write_snapshot_file(
+/// # Arguments
+/// * `snapshot` – The collection state to encode.
+/// * `writer` – Destination, positioned where the snapshot starts.
+///
+/// # Returns
+/// `writer`, handed back so the caller can flush and sync it.
+///
+/// # Errors
+/// [`SnapshotError::Write`] when writing the header fails,
+/// [`SnapshotError::Encode`] when serializing (or writing) the payload fails.
+pub fn encode_snapshot_into<W: Write>(
     snapshot: &BranchCollectionSnapshot,
-    path: &Utf8Path,
-) -> Result<(), EngineError> {
-    let io_err = |e: std::io::Error| EngineError::from(FinkFatError::Io(e));
-    let tmp_path = Utf8PathBuf::from(format!("{path}.tmp"));
-
-    let mut out = BufWriter::new(std::fs::File::create(&tmp_path).map_err(io_err)?);
-    out.write_all(&snapshot_header(SNAPSHOT_VERSION))
-        .map_err(io_err)?;
-    let out = rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
+    mut writer: W,
+) -> Result<W, SnapshotError> {
+    writer
+        .write_all(&snapshot_header(SNAPSHOT_VERSION))
+        .map_err(SnapshotError::Write)?;
+    Ok(rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
         snapshot,
-        rkyv::ser::writer::IoWriter::new(out),
+        rkyv::ser::writer::IoWriter::new(writer),
     )
     .map_err(|e| SnapshotError::Encode(e.to_string()))?
-    .into_inner();
-    let file = out.into_inner().map_err(|e| io_err(e.into_error()))?;
-    file.sync_all().map_err(io_err)?;
-    drop(file);
-
-    std::fs::rename(&tmp_path, path).map_err(io_err)?;
-    sync_parent_dir(path).map_err(io_err)
-}
-
-/// Fsync the directory holding `path`, making a rename into it durable.
-#[cfg(unix)]
-fn sync_parent_dir(path: &Utf8Path) -> std::io::Result<()> {
-    let dir = match path.parent() {
-        Some(parent) if !parent.as_str().is_empty() => parent,
-        _ => Utf8Path::new("."),
-    };
-    std::fs::File::open(dir)?.sync_all()
-}
-
-/// Directories cannot be opened for fsync outside Unix; the rename is still
-/// atomic, only its durability across a power loss is not guaranteed.
-#[cfg(not(unix))]
-fn sync_parent_dir(_path: &Utf8Path) -> std::io::Result<()> {
-    Ok(())
+    .into_inner())
 }
 
 use crate::logging::LogTarget;
@@ -387,7 +357,7 @@ impl CollectionEvent {
 impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
     /// Convert to an owned, borrow-free snapshot suitable for on-disk
     /// persistence (see [`BranchCollectionSnapshot`] and
-    /// [`Self::save_snapshot_to_disk`]).
+    /// [`encode_snapshot_into`]).
     pub fn to_snapshot(&self) -> BranchCollectionSnapshot {
         BranchCollectionSnapshot {
             branches: self.branches.iter().map(Branch::to_snapshot).collect(),
@@ -425,28 +395,6 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             // instead.
             archived: Vec::new(),
         }
-    }
-
-    /// Read+deserialize+reconstruct a [`BranchCollection`] from the
-    /// snapshot file at `path` ([`read_snapshot_file`], then
-    /// [`Self::from_snapshot`]). Legacy header-less files are upgraded on the
-    /// fly (see [`decode_snapshot`]).
-    ///
-    /// # Errors
-    /// The file is missing or unreadable, or its header or payload is invalid.
-    pub fn load_snapshot_from_disk(
-        path: &Utf8Path,
-        kalman_context: &'state_lf KalmanContext,
-        engine_config: &'bank_config EngineConfig,
-    ) -> Result<Self, EngineError> {
-        let snapshot = read_snapshot_file(path)?;
-        Ok(Self::from_snapshot(snapshot, kalman_context, engine_config))
-    }
-
-    /// Durably persist this collection to `path` (see
-    /// [`write_snapshot_file`] for the crash-safety guarantees).
-    pub fn save_snapshot_to_disk(&self, path: &Utf8Path) -> Result<(), EngineError> {
-        write_snapshot_file(&self.to_snapshot(), path)
     }
 
     /// Whether `night_id` was already advanced into this collection — it is
@@ -639,53 +587,48 @@ mod tests {
         ));
     }
 
+    /// `bytes` copied to a 16-byte-aligned buffer, as a memory map is.
+    fn aligned(bytes: &[u8]) -> rkyv::util::AlignedVec<16> {
+        let mut out = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+        out.extend_from_slice(bytes);
+        out
+    }
+
     #[test]
-    fn v1_snapshot_round_trips_through_disk() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = Utf8PathBuf::from_path_buf(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
+    fn v1_snapshot_round_trips_through_encoding() {
         let snapshot = sample_snapshot();
-
-        write_snapshot_file(&snapshot, &path).unwrap();
-
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = encode_snapshot_into(&snapshot, Vec::new()).unwrap();
         assert_eq!(
             parse_snapshot_header(&bytes),
             SnapshotFormat::Versioned {
                 version: SNAPSHOT_VERSION
             }
         );
-        assert!(
-            !Utf8PathBuf::from(format!("{path}.tmp")).exists(),
-            "the temporary file must be renamed away"
+        assert_same(&decode_snapshot(&aligned(&bytes)).unwrap(), &snapshot);
+    }
+
+    #[test]
+    fn the_payload_follows_the_header_unchanged() {
+        let snapshot = sample_snapshot();
+        let bytes = encode_snapshot_into(&snapshot, Vec::new()).unwrap();
+        let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).unwrap();
+        assert_eq!(
+            &bytes[..SNAPSHOT_HEADER_LEN],
+            &snapshot_header(SNAPSHOT_VERSION)
         );
-        assert_same(&read_snapshot_file(&path).unwrap(), &snapshot);
+        assert_eq!(&bytes[SNAPSHOT_HEADER_LEN..], &payload[..]);
     }
 
     #[test]
-    fn rewriting_a_snapshot_replaces_it() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = Utf8PathBuf::from_path_buf(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
-        write_snapshot_file(&sample_snapshot(), &path).unwrap();
-        let mut next = sample_snapshot();
-        next.current_step += 1;
-        next.last_closed_night_id = Some(60_313);
-        write_snapshot_file(&next, &path).unwrap();
-        assert_same(&read_snapshot_file(&path).unwrap(), &next);
-    }
-
-    #[test]
-    fn legacy_v0_file_is_upgraded_on_read() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = Utf8PathBuf::from_path_buf(dir.path().join(SNAPSHOT_FILENAME)).unwrap();
+    fn legacy_v0_bytes_are_upgraded_on_decode() {
         let legacy = BranchCollectionSnapshotV0 {
             branches: Vec::new(),
             last_night_consumed_then_pruned_ids: HashSet::from([4]),
             current_step: 5,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&legacy).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
 
-        let upgraded = read_snapshot_file(&path).unwrap();
+        let upgraded = decode_snapshot(&bytes).unwrap();
         assert_eq!(upgraded.current_step, 5);
         assert_eq!(
             upgraded.last_night_consumed_then_pruned_ids,

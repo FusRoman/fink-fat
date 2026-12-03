@@ -27,6 +27,8 @@ base64 = { version = "0.22", optional = true }
 camino = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 fink-fat-engine = { workspace = true, optional = true }
+# Loads the engine configuration and the ephemeris of the lineage replays.
+fink-fat-io = { workspace = true, optional = true }
 nalgebra = { workspace = true, optional = true }
 outfit = { workspace = true, optional = true }
 photom = { workspace = true, optional = true, features = ["polars"] }
@@ -102,6 +104,7 @@ server = [
     "dep:camino",
     "dep:chrono",
     "dep:fink-fat-engine",
+    "dep:fink-fat-io",
     "dep:nalgebra",
     "dep:outfit",
     "dep:photom",

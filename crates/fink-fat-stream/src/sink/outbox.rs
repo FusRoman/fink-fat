@@ -11,7 +11,8 @@
 //! # Format and lifecycle
 //!
 //! A [`framed_log`](fink_fat_engine::framed_log) of [`OutboxEntry`]
-//! batches, mirrored in memory (so a flush never re-reads the file):
+//! batches, written through a [`framed_file::Appender`] and mirrored in
+//! memory (so a flush never re-reads the file):
 //!
 //! ```text
 //! append(entry) ×N ─► sync() ─► … ─► [flush succeeded] ─► clear()
@@ -23,16 +24,9 @@
 //! committed but before [`SqlOutbox::clear`], the next flush inserts the
 //! same rows again and they are skipped. No cursor to keep consistent.
 
-use std::{
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
-};
-
 use camino::Utf8Path;
-use fink_fat_engine::{
-    framed_log::{read_frames, write_frame},
-    topocentric_kf::branching::ArchivedTrajectory,
-};
+use fink_fat_engine::topocentric_kf::branching::ArchivedTrajectory;
+use fink_fat_io::framed_file;
 use fink_fat_sql::rows::ObservationRow;
 
 use crate::{error::Result, log_format::check_legacy_logs};
@@ -59,8 +53,8 @@ pub enum OutboxEntry {
 /// The durable queue (see the [module doc](self)).
 #[derive(Debug)]
 pub struct SqlOutbox {
-    /// The outbox file, in append mode.
-    writer: BufWriter<File>,
+    /// The outbox file, one frame per entry.
+    log: framed_file::Appender<OutboxEntry>,
     /// Every entry in the file, in append order.
     pending: Vec<OutboxEntry>,
 }
@@ -81,17 +75,8 @@ impl SqlOutbox {
     /// errors, or a corrupt complete frame.
     pub fn open(path: &Utf8Path) -> Result<Self> {
         check_legacy_logs(path, LEGACY_SQL_OUTBOX_FILENAMES)?;
-        let read = read_frames::<OutboxEntry>(path)?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        if read.torn_tail {
-            tracing::warn!(%path, "SQL outbox ends with a torn frame, truncated");
-            file.set_len(read.valid_len)?;
-            file.sync_all()?;
-        }
-        Ok(Self {
-            writer: BufWriter::new(file),
-            pending: read.frames,
-        })
+        let (log, pending) = framed_file::Appender::open(path)?;
+        Ok(Self { log, pending })
     }
 
     /// Queue `entry` (buffered: durable after [`Self::sync`]). An empty
@@ -105,7 +90,7 @@ impl SqlOutbox {
             OutboxEntry::Archived(trajectories) => trajectories.is_empty(),
         };
         if !is_empty {
-            write_frame(&mut self.writer, &entry)?;
+            self.log.append(&entry)?;
             self.pending.push(entry);
         }
         Ok(())
@@ -116,9 +101,7 @@ impl SqlOutbox {
     /// # Errors
     /// I/O error.
     pub fn sync(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_data()?;
-        Ok(())
+        Ok(self.log.sync()?)
     }
 
     /// Every pending entry, in append order.
@@ -136,10 +119,7 @@ impl SqlOutbox {
     /// # Errors
     /// I/O error.
     pub fn clear(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        let file = self.writer.get_ref();
-        file.set_len(0)?;
-        file.sync_all()?;
+        self.log.truncate()?;
         self.pending.clear();
         Ok(())
     }
@@ -228,7 +208,7 @@ mod tests {
         drop(outbox);
 
         let len = std::fs::metadata(&path).unwrap().len();
-        OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .unwrap()
