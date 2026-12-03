@@ -1,5 +1,4 @@
 use camino::Utf8PathBuf;
-use fink_fat_engine::engine_config::EngineConfig;
 use fink_fat_io::{archive, snapshot};
 
 use crate::{
@@ -20,10 +19,11 @@ pub fn convert(
     database_url: Option<String>,
     path_observation: Option<Utf8PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let engine_config = EngineConfig::load_engine_config_validated(config_path)?;
+    let engine_config = fink_fat_io::config::load_engine_config(&config_path)?;
     let snapshot_path = engine_config.snapshot_path();
 
-    let kalman_context = engine_config.build_context();
+    let kalman_context =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
     if !snapshot_path.exists() {
         return Err(FinkFatError::NoSnapshot.into());

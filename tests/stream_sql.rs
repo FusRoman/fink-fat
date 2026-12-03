@@ -153,7 +153,8 @@ fn replay(
     database: DatabaseConfig,
     config: &EngineConfig,
 ) -> DriverStats {
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let driver_config = DriverConfig {
         database: Some(database),
         ..DriverConfig::default()
@@ -252,7 +253,8 @@ fn a_replay_publishes_what_convert_would_load() {
     );
     assert_eq!(file_len(&StreamPaths::under(&config).sql_outbox), 0);
 
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let collection = final_collection(&ctx, &config);
     let last_synced = night_sync::last_synced_night(&mut client).expect("sync state");
     assert_eq!(
@@ -332,7 +334,8 @@ fn a_database_outage_is_caught_up_at_restart() {
     assert_eq!(up.n_observations_inserted, alerts.len() as u64);
     assert_eq!(file_len(&outbox), 0);
 
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let collection = final_collection(&ctx, &config);
     assert_eq!(
         count(&mut client, "SELECT count(*) FROM observations"),
@@ -493,7 +496,8 @@ fn an_interrupted_replay_publishes_the_same_identifiers() {
     // Interrupted mid-night (batches of one alert), then restarted.
     reset_database(&mut client);
     let config = engine_config(&storage_dir(&tmp, "interrupted"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let mut first = sink_driver(alerts.clone(), 1, database(&database_url()), &ctx, &config);
     // Stop inside a night, after a few closed ones, at an arbitrary alert.
     let stop_here = |driver: &Driver<'_, '_, ReplaySource>| {

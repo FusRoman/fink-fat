@@ -16,9 +16,6 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 camino = { workspace = true }
 tracing = { workspace = true }
-# Global subscriber shared by the engine binaries (`logging::subscriber`).
-tracing-subscriber = { workspace = true }
-tracing-appender = { workspace = true }
 ahash = { workspace = true }
 photom = { workspace = true, features = ["serde"] }
 outfit = { workspace = true, features = ["serde"] }
@@ -26,15 +23,12 @@ rkyv = { workspace = true, features = ["pointer_width_64"] }
 nalgebra = { workspace = true }
 rayon = { workspace = true }
 
-hifitime = { version = "4.2.0", default-features = false, features = [
-    "ut1",
-    "std",
-] }
-
-directories = "6.0.0"
-ureq = { version = "3.0.10", default-features = false, features = ["rustls"] }
+hifitime = { workspace = true }
 
 cdshealpix = "0.7.3"
+# Merges the YAML text and the environment overrides given to
+# `EngineConfig::from_yaml_and_env`; the engine never lets it read a file or
+# the process environment.
 config = "0.15.19"
 serde_json = "1.0.145"
 
@@ -43,7 +37,9 @@ approx = "0.5.1"
 # criterion = "0.8.1"
 proptest = "1.9.0"
 serde_yaml = { workspace = true }
-tempfile = { workspace = true }
+# Test-only: checks that `logging::registry` directives parse as real
+# `EnvFilter`s.
+tracing-subscriber = { workspace = true }
 # Test-only: `serde` and `ObsDataset::from_mpc_80_col` (MPC 80-column
 # parsing) for building test observations through the real parsing path.
 photom = { workspace = true, features = ["serde", "mpc_80_col"] }

@@ -22,8 +22,8 @@
 //! [`params::CalibrationParams::build_context`] clones the caller's
 //! `KalmanContext` (its ephemeris is `Arc`-shared, so this is O(1)) and only
 //! overrides `q0`/`dt_ref` on the copy. Calling
-//! `EngineConfig::build_context`/`KalmanContextConfig::build` instead — which
-//! reloads the ephemeris from disk/network — inside a per-candidate hot loop
+//! `fink_fat_io::ephem::build_kalman_context` instead — which reloads the
+//! ephemeris from disk/network — inside a per-candidate hot loop
 //! would make calibration prohibitively slow; every function in this module
 //! is written to avoid it.
 

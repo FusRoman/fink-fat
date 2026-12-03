@@ -200,10 +200,11 @@ fn stale_pruning_preserves_real_objects_and_removes_lineages() {
         .collect();
     night_ids.sort_unstable();
 
-    let mut config =
-        EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
+    let mut config = fink_fat_io::config::load_engine_config(camino::Utf8Path::new(CONFIG_PATH))
+        .expect("load engine config");
     let started = std::time::Instant::now();
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     // Loading the ephemeris and the UT1 data may download them: a slow or broken
     // download shows here, in the failure message below.
     let build_context_time = started.elapsed();

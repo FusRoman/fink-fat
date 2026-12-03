@@ -129,9 +129,10 @@ fn assert_fresh_ids_only(before: &IdsBefore, next: &BranchCollection, night_id: 
 #[test]
 fn night_pipeline_matches_golden_fingerprint() {
     let (_tmp, obs_dataset, night_ids) = load_fixture();
-    let config =
-        EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
-    let ctx = config.build_context();
+    let config = fink_fat_io::config::load_engine_config(camino::Utf8Path::new(CONFIG_PATH))
+        .expect("load engine config");
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
 
     let mut lines = Vec::with_capacity(night_ids.len());
     let mut collection = BranchCollection::empty();
@@ -146,9 +147,10 @@ fn night_pipeline_matches_golden_fingerprint() {
 #[test]
 fn resume_from_snapshot_matches_golden_fingerprint() {
     let (tmp, obs_dataset, night_ids) = load_fixture();
-    let config =
-        EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
-    let ctx = config.build_context();
+    let config = fink_fat_io::config::load_engine_config(camino::Utf8Path::new(CONFIG_PATH))
+        .expect("load engine config");
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let snapshot_path =
         Utf8PathBuf::from_path_buf(tmp.path().join(SNAPSHOT_FILENAME)).expect("utf8 tempdir");
     let (first, rest) = night_ids.split_at(RESUME_AFTER.min(night_ids.len()));
@@ -212,9 +214,10 @@ fn resume_from_snapshot_matches_golden_fingerprint() {
 #[test]
 fn streamed_visits_match_golden_fingerprint() {
     let (_tmp, obs_dataset, night_ids) = load_fixture();
-    let config =
-        EngineConfig::load_engine_config_validated(CONFIG_PATH).expect("load engine config");
-    let ctx = config.build_context();
+    let config = fink_fat_io::config::load_engine_config(camino::Utf8Path::new(CONFIG_PATH))
+        .expect("load engine config");
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let error_model = *obs_dataset
         .get_error_model()
         .expect("the fixture dataset carries an error model");

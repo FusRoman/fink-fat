@@ -3189,8 +3189,9 @@ fn main() -> Result<()> {
 
     let obs_dataset = load_data(&cli.alerts, cli.override_obs_error_arcsec);
 
-    let engine_config = EngineConfig::load_engine_config_validated(cli.config)?;
-    let kalman_ctx = engine_config.build_context();
+    let engine_config = fink_fat_io::config::load_engine_config(&cli.config)?;
+    let kalman_ctx =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
     println!(
         "Scanning the dataset and running the MOT candidate-contamination study on every trackable trajectory…"

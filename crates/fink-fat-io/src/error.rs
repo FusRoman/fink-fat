@@ -1,7 +1,17 @@
-//! Error type of `fink-fat-io`: every failure names the file it concerns.
+//! Error type of `fink-fat-io`'s files: every failure names the file it
+//! concerns.
+//!
+//! The ephemeris, UT1 and logging modules, which also deal with the network
+//! or a global subscriber, have their own errors
+//! ([`EphemError`](crate::ephem::EphemError),
+//! [`Ut1LoadError`](crate::ut1::Ut1LoadError),
+//! [`LogInitError`](crate::logging::LogInitError)).
 
 use camino::{Utf8Path, Utf8PathBuf};
-use fink_fat_engine::error::{FrameError, SnapshotError};
+use fink_fat_engine::{
+    engine_config::error::ConfigError,
+    error::{FrameError, SnapshotError},
+};
 use thiserror::Error;
 
 /// Failure to read or write one of the engine's files.
@@ -35,6 +45,28 @@ pub enum IoError {
         /// The engine's encoding error.
         #[source]
         source: FrameError,
+    },
+
+    /// The engine configuration file at `path` is invalid, or so is one of
+    /// its environment overrides.
+    #[error("{path}: {source}")]
+    Config {
+        /// Configuration file.
+        path: Utf8PathBuf,
+        /// The engine's parsing or validation error (boxed: it is far
+        /// larger than the other variants).
+        #[source]
+        source: Box<ConfigError>,
+    },
+
+    /// An environment override of the configuration at `path` is not valid
+    /// Unicode.
+    #[error("{path}: environment variable {key} is not valid Unicode")]
+    NonUnicodeEnv {
+        /// Configuration file the override applies to.
+        path: Utf8PathBuf,
+        /// Name of the variable.
+        key: String,
     },
 }
 

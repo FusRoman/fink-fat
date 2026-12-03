@@ -1,31 +1,24 @@
 //! UT1 (Earth orientation) data of the JPL, kept on disk.
 //!
-//! The observer's position needs UT1, whose difference with atomic time is
-//! measured and published by the JPL as EOP2 files. They are read once, when
-//! an [`EphemState`](super::observer_state::EphemState) is built, so a process
-//! that could only download them would not start while the JPL is
-//! unreachable. [`load`] therefore keeps the last good file:
+//! The observer's position needs UT1, published by the JPL as EOP2 files.
+//! They are read once, when the [`EphemState`] is built, so a process that
+//! could only download them would not start while the JPL is unreachable.
+//! [`load`] therefore keeps the last good file, following the policy of
+//! [`fink_fat_engine::topocentric_kf::ut1`]:
 //!
-//! 1. a copy younger than [`FRESH_AGE`] is used as it is, without any network;
+//! 1. a [`Freshness::Fresh`] copy is used as it is, without any network;
 //! 2. otherwise the file is downloaded ([`DOWNLOAD_ATTEMPTS`] times at most),
-//!    checked, stored, and used;
+//!    checked with [`ut1::parse`], stored, and used;
 //! 3. if that fails, an older copy is used, with a warning giving its age;
 //! 4. without any copy, loading fails.
-//!
-//! # Why an old copy is good enough
-//!
-//! EOP2 files hold about three months of predictions, and
-//! [`Ut1Provider`] holds the last value after them. UT1 drifts by about 1 ms
-//! per day at most, during which the Earth's surface turns by less than
-//! 0.5 m: even months of it stay far below the astrometric errors of the
-//! alerts. Copies older than [`OLD_AGE`], whose predictions are about to
-//! end, are only reported more loudly.
 //!
 //! # Where
 //!
 //! In `<user cache directory>/fink_fat/eop2/`, next to the JPL ephemeris that
 //! `outfit` caches there. A copy is replaced by a rename, so that processes
 //! starting together never read half a file, and only by a complete one.
+//!
+//! [`EphemState`]: fink_fat_engine::topocentric_kf::observer_state::EphemState
 
 use std::{
     fs, io,
@@ -36,19 +29,14 @@ use std::{
 
 use camino::{Utf8Path, Utf8PathBuf};
 use directories::BaseDirs;
-use hifitime::{HifitimeError, ut1::Ut1Provider};
+use fink_fat_engine::topocentric_kf::ut1::{self, Freshness, Ut1Error};
+use hifitime::ut1::Ut1Provider;
 use thiserror::Error;
+
+use crate::error::IoError;
 
 /// Directory of the JPL's EOP2 files.
 const JPL_URL: &str = "https://eop2-external.jpl.nasa.gov/eop2";
-
-/// Age below which a copy is used without asking the JPL (which publishes
-/// about one file a day).
-pub const FRESH_AGE: Duration = Duration::from_secs(24 * 3600);
-
-/// Age from which using a copy deserves attention: its predictions, about
-/// three months long, are about to end.
-pub const OLD_AGE: Duration = Duration::from_secs(60 * 24 * 3600);
 
 /// Downloads tried before an older copy is used.
 pub const DOWNLOAD_ATTEMPTS: u32 = 3;
@@ -59,12 +47,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Wait between two downloads.
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// Line ending the data of an EOP2 file.
-const END_MARKER: &str = "$END";
-
-/// Why UT1 data could not be read, stored or downloaded.
+/// Why no UT1 data could be loaded.
 #[derive(Debug, Error)]
-pub enum Ut1Error {
+pub enum Ut1LoadError {
     /// The download failed.
     #[error("cannot download the UT1 data from {url}: {source}")]
     Download {
@@ -73,20 +58,9 @@ pub enum Ut1Error {
         /// Transport error, or HTTP status.
         source: Box<ureq::Error>,
     },
-    /// A line of the file is not valid.
-    #[error("invalid UT1 data: {0}")]
-    Invalid(HifitimeError),
-    /// The file is cut, or is not an EOP2 file at all (an HTML page, say).
-    #[error("incomplete UT1 data: {0}")]
-    Incomplete(&'static str),
-    /// The copy could not be read or written.
-    #[error("UT1 data copy {path}: {source}")]
-    Copy {
-        /// File of the cache.
-        path: Utf8PathBuf,
-        /// Error of the file system.
-        source: io::Error,
-    },
+    /// The downloaded file is not usable UT1 data.
+    #[error(transparent)]
+    Data(#[from] Ut1Error),
 }
 
 /// A copy found on disk, already checked.
@@ -97,9 +71,8 @@ struct Copy {
 }
 
 impl Copy {
-    /// Whether it can be used without asking the JPL.
-    fn is_fresh(&self) -> bool {
-        self.age.is_some_and(|age| age < FRESH_AGE)
+    fn freshness(&self) -> Freshness {
+        Freshness::of(self.age)
     }
 }
 
@@ -108,12 +81,12 @@ impl Copy {
 ///
 /// # Arguments
 ///
-/// * `version` — name of the file, e.g. `latest_eop2.long`.
+/// * `version` — name of the file, e.g. [`ut1::DEFAULT_VERSION`].
 ///
 /// # Errors
 ///
 /// The error of the last download, when there is no usable copy either.
-pub fn load(version: &str) -> Result<Ut1Provider, Ut1Error> {
+pub fn load(version: &str) -> Result<Ut1Provider, Ut1LoadError> {
     let copy = copy_path(version);
     if copy.is_none() {
         tracing::warn!("no user cache directory: the UT1 data will not be kept");
@@ -137,11 +110,14 @@ pub fn load(version: &str) -> Result<Ut1Provider, Ut1Error> {
 fn load_with(
     path: Option<&Utf8Path>,
     now: SystemTime,
-    download: impl FnMut() -> Result<String, Ut1Error>,
+    download: impl FnMut() -> Result<String, Ut1LoadError>,
     sleep: impl FnMut(Duration),
-) -> Result<Ut1Provider, Ut1Error> {
+) -> Result<Ut1Provider, Ut1LoadError> {
     let copy = path.and_then(|path| read_copy(path, now));
-    if let Some(copy) = copy.as_ref().filter(|copy| copy.is_fresh()) {
+    if let Some(copy) = copy
+        .as_ref()
+        .filter(|copy| copy.freshness() == Freshness::Fresh)
+    {
         tracing::debug!(age = ?copy.age, "UT1 data read from its copy");
         return Ok(copy.provider.clone());
     }
@@ -164,9 +140,9 @@ fn load_with(
 }
 
 /// Says that an older copy is used (the JPL being unreachable).
-fn warn_about(copy: &Copy, error: &Ut1Error) {
+fn warn_about(copy: &Copy, error: &Ut1LoadError) {
     let days = copy.age.map(|age| age.as_secs() / (24 * 3600));
-    if copy.age.is_some_and(|age| age >= OLD_AGE) {
+    if copy.freshness() == Freshness::Old {
         tracing::warn!(%error, ?days, "VERY OLD UT1 data used, its predictions are about to end");
     } else {
         tracing::warn!(%error, ?days, "older UT1 data used");
@@ -183,13 +159,13 @@ fn warn_about(copy: &Copy, error: &Ut1Error) {
 ///
 /// The error of the last of [`DOWNLOAD_ATTEMPTS`].
 fn download_checked(
-    mut download: impl FnMut() -> Result<String, Ut1Error>,
+    mut download: impl FnMut() -> Result<String, Ut1LoadError>,
     mut sleep: impl FnMut(Duration),
-) -> Result<(String, Ut1Provider), Ut1Error> {
+) -> Result<(String, Ut1Provider), Ut1LoadError> {
     let mut attempt = 1;
     loop {
         let outcome = download().and_then(|content| {
-            let provider = parse(&content)?;
+            let provider = ut1::parse(&content)?;
             Ok((content, provider))
         });
         match outcome {
@@ -201,21 +177,6 @@ fn download_checked(
             outcome => return outcome,
         }
     }
-}
-
-/// Parses an EOP2 file, refusing an incomplete one.
-///
-/// [`Ut1Provider::from_eop_data`] accepts any text: without a data section it
-/// returns no record, and a cut file returns the records before the cut.
-fn parse(content: &str) -> Result<Ut1Provider, Ut1Error> {
-    if !content.lines().any(|line| line.trim() == END_MARKER) {
-        return Err(Ut1Error::Incomplete("no end marker"));
-    }
-    let provider = Ut1Provider::from_eop_data(content.to_owned()).map_err(Ut1Error::Invalid)?;
-    if provider.as_slice().is_empty() {
-        return Err(Ut1Error::Incomplete("no record"));
-    }
-    Ok(provider)
 }
 
 /// File of the copy of an EOP2 file; `None` without a user cache directory.
@@ -241,7 +202,7 @@ fn read_copy(path: &Utf8Path, now: SystemTime) -> Option<Copy> {
             return None;
         }
     };
-    let provider = match parse(&content) {
+    let provider = match ut1::parse(&content) {
         Ok(provider) => provider,
         Err(error) => {
             tracing::warn!(%error, %path, "UT1 data copy ignored");
@@ -263,16 +224,12 @@ fn store(path: &Utf8Path, content: &str) {
 }
 
 /// Replaces a file by a rename: a reader sees the old content, or the new one.
-fn replace(path: &Utf8Path, content: &str) -> Result<(), Ut1Error> {
+fn replace(path: &Utf8Path, content: &str) -> Result<(), IoError> {
     /// Distinguishes the writers of one process.
     static WRITERS: AtomicU64 = AtomicU64::new(0);
 
-    let copy_error = |source| Ut1Error::Copy {
-        path: path.to_owned(),
-        source,
-    };
     if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory).map_err(copy_error)?;
+        fs::create_dir_all(directory).map_err(IoError::file(directory))?;
     }
     let writer = WRITERS.fetch_add(1, Ordering::Relaxed);
     let temporary = Utf8PathBuf::from(format!("{path}.{}-{writer}.tmp", std::process::id()));
@@ -281,11 +238,11 @@ fn replace(path: &Utf8Path, content: &str) -> Result<(), Ut1Error> {
         // Best effort: the error that matters is the first one.
         let _ = fs::remove_file(&temporary);
     }
-    outcome.map_err(copy_error)
+    outcome.map_err(IoError::file(path))
 }
 
 /// Downloads an EOP2 file from the JPL.
-fn download(version: &str) -> Result<String, Ut1Error> {
+fn download(version: &str) -> Result<String, Ut1LoadError> {
     let url = format!("{JPL_URL}/{version}");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(DOWNLOAD_TIMEOUT))
@@ -295,7 +252,7 @@ fn download(version: &str) -> Result<String, Ut1Error> {
         .get(&url)
         .call()
         .and_then(|response| response.into_body().read_to_string())
-        .map_err(|source| Ut1Error::Download {
+        .map_err(|source| Ut1LoadError::Download {
             url,
             source: Box::new(source),
         })
@@ -321,8 +278,8 @@ mod tests {
         provider.as_slice()[0].delta_tai_minus_ut1.to_seconds() * 1e3
     }
 
-    fn failure() -> Ut1Error {
-        Ut1Error::Incomplete("test failure")
+    fn failure() -> Ut1LoadError {
+        Ut1LoadError::Data(Ut1Error::Incomplete("test failure"))
     }
 
     /// A cache directory, whose copy (if any) holds 1 ms.
@@ -357,8 +314,8 @@ mod tests {
         fn load(
             &self,
             age: Duration,
-            answers: Vec<Result<String, Ut1Error>>,
-        ) -> (Result<Ut1Provider, Ut1Error>, usize, usize) {
+            answers: Vec<Result<String, Ut1LoadError>>,
+        ) -> (Result<Ut1Provider, Ut1LoadError>, usize, usize) {
             let now = match fs::metadata(&self.path) {
                 Ok(metadata) => metadata.modified().unwrap() + age,
                 Err(_) => SystemTime::now(),
@@ -440,7 +397,10 @@ mod tests {
         let cache = Cache::empty();
         let answers = (0..DOWNLOAD_ATTEMPTS).map(|_| Err(failure())).collect();
         let (outcome, ..) = cache.load(Duration::ZERO, answers);
-        assert!(matches!(outcome, Err(Ut1Error::Incomplete(_))));
+        assert!(matches!(
+            outcome,
+            Err(Ut1LoadError::Data(Ut1Error::Incomplete(_)))
+        ));
     }
 
     #[test]

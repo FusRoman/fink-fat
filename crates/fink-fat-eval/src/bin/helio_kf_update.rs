@@ -6,7 +6,7 @@ use clap::Parser;
 use fink_fat_engine::{
     engine_config::{kalman_context::KalmanContext, single_kalman_config::KalmanConfig},
     error::{EngineError, FinkFatError},
-    topocentric_kf::single_kalman::KFState,
+    topocentric_kf::{single_kalman::KFState, ut1::DEFAULT_VERSION},
 };
 use fink_fat_eval::cli::{Cli, load_data};
 use hifitime::ut1::Ut1Provider;
@@ -123,7 +123,10 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
-    let kalman_ctx = KalmanContext::new(kalman_config, "naif:DE440", None);
+    let kalman_ctx = KalmanContext::new(
+        kalman_config,
+        fink_fat_io::ephem::load_state("naif:DE440", DEFAULT_VERSION)?,
+    );
 
     let obs_dataset = load_data(&cli.alerts, None);
 

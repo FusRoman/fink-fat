@@ -1,9 +1,7 @@
 //! Error type of the streaming driver.
 
 use camino::Utf8PathBuf;
-use fink_fat_engine::{
-    engine_config::error::ConfigError, error::EngineError, logging::subscriber::LogInitError,
-};
+use fink_fat_engine::{engine_config::error::ConfigError, error::EngineError};
 use photom::{
     io::lsst_alert::LsstAlertError,
     observation_dataset::{ObsDatasetError, ObsId},
@@ -81,10 +79,6 @@ pub enum StreamError {
         /// The current-format log it is the predecessor of.
         current: Utf8PathBuf,
     },
-
-    /// The logging subscriber could not be installed.
-    #[error(transparent)]
-    Logging(#[from] LogInitError),
 }
 
 /// `Result` with [`StreamError`].

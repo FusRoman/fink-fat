@@ -18,7 +18,6 @@
 use std::collections::BTreeMap;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use fink_fat_engine::engine_config::EngineConfig;
 use serde_json::{Value, json};
 
 use crate::{error::FinkFatError, init_cli::ConfigCheckArgs, stream::load_configs};
@@ -85,7 +84,7 @@ pub fn config_check(args: &ConfigCheckArgs) -> Result<(), Box<dyn std::error::Er
 /// # Errors
 /// The file cannot be read, parsed or validated.
 fn check_engine(path: &Utf8Path) -> Result<Defaults, Box<dyn std::error::Error>> {
-    let effective = EngineConfig::load_engine_config_validated(path)?;
+    let effective = fink_fat_io::config::load_engine_config(path)?;
     let file: Value = serde_yaml::from_str(&std::fs::read_to_string(path)?)?;
     Ok(defaulted(&serde_json::to_value(&effective)?, &file))
 }

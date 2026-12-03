@@ -1,4 +1,3 @@
-use fink_fat_engine::engine_config::EngineConfig;
 use fink_fat_io::{archive, snapshot};
 use photom::{
     NightId,
@@ -28,7 +27,7 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
         .clone()
         .expect("required unless --list-log-targets");
 
-    let engine_config = EngineConfig::load_engine_config_validated(config)?;
+    let engine_config = fink_fat_io::config::load_engine_config(&config)?;
 
     std::fs::create_dir_all(engine_config.storage_path())?;
 
@@ -55,7 +54,8 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
             contiguous_choice: Some(ContiguousChoice::ContiguousNight),
         },
     )?;
-    let kalman_context = engine_config.build_context();
+    let kalman_context =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
     let snapshot_path = engine_config.snapshot_path();
 

@@ -14,7 +14,7 @@ use camino::Utf8Path;
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use fink_fat_engine::{engine_config::EngineConfig, topocentric_kf::branching::BranchCollection};
+use fink_fat_engine::topocentric_kf::branching::BranchCollection;
 use fink_fat_eval::{
     cli::{Cli, load_data},
     seed_bank_report::{
@@ -46,8 +46,9 @@ fn main() -> Result<()> {
 
     let obs_dataset = load_data(&cli.alerts, None);
 
-    let engine_config = EngineConfig::load_engine_config_validated(cli.config)?;
-    let kalman_ctx = engine_config.build_context();
+    let engine_config = fink_fat_io::config::load_engine_config(&cli.config)?;
+    let kalman_ctx =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
     let ground_truth = ObsTrajLookup::build(&obs_dataset);
 

@@ -64,7 +64,9 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
 
     // Reference: start to finish.
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = reference_config.build_context();
+    let reference_ctx =
+        fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
+            .expect("load the ephemeris");
     let reference: DriverStats = driver(&alerts, &reference_ctx, &reference_config)
         .run()
         .expect("reference run");
@@ -83,7 +85,8 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
 
     // Interrupted: stop mid-night, once a visit of the open night was advanced.
     let config = engine_config(&storage_dir(&tmp, "interrupted"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let mut first = driver(&alerts, &ctx, &config);
     let mut visits_at_last_close = 0;
     loop {
@@ -143,7 +146,8 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
 fn a_damaged_snapshot_stops_the_driver() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let config = engine_config(&storage_dir(&tmp, "damaged"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let paths = StreamPaths::under(&config);
     std::fs::write(&paths.snapshot, b"FFATSNAP\x01\x00\x00\x00damaged").expect("write snapshot");
 

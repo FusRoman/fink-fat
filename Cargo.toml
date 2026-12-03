@@ -64,6 +64,7 @@ polars = { version = "0.53.0", default-features = false, features = [
 ] }
 rkyv = "0.8.17"
 memmap2 = "0.9.10"
+hifitime = { version = "4.2.0", default-features = false, features = ["ut1", "std"] }
 # `with-chrono-0_4`: `fink-fat submit`'s eligibility check reads
 # `orbit_fits.fitted_at`/`orbit_fit_failures.attempted_at` (`TIMESTAMPTZ`) to
 # reproduce `fink_fat_ades::quality_tier::assign_quality_tier`'s cascade —

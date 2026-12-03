@@ -107,7 +107,8 @@ fn main() -> Result<()> {
 
     let obs_dataset = load_data(&cli.common.alerts, None);
     let engine_config = load_config(&cli.common.config)?;
-    let kalman_ctx = engine_config.build_context();
+    let kalman_ctx =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
     let obs_counts = ObsTrajLookup::build(&obs_dataset).obs_counts_by_traj();
     let all_ids: Vec<TrajId> = obs_dataset

@@ -848,7 +848,7 @@ mod tests {
     // below via `collect_lineage_designations`-style pure-function coverage
     // where possible; the read/parse/validate glue itself needs a real file
     // and isn't unit tested here (matches other file-loading code in this
-    // codebase, e.g. `EngineConfig::load_engine_config_validated`).
+    // codebase, e.g. `fink_fat_io::config::load_engine_config`).
 
     fn night_obs(id: i64, night_id: i64) -> NightObservation {
         NightObservation {

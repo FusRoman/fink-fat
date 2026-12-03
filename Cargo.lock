@@ -3075,7 +3075,6 @@ dependencies = [
  "camino",
  "cdshealpix",
  "config",
- "directories",
  "hifitime",
  "nalgebra 0.34.2",
  "outfit",
@@ -3086,12 +3085,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "tempfile",
  "thiserror 2.0.21",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
- "ureq",
 ]
 
 [[package]]
@@ -3136,6 +3132,7 @@ dependencies = [
  "dotenvy",
  "fink-fat-ades",
  "fink-fat-engine",
+ "fink-fat-io",
  "fink-fat-sql",
  "gloo-timers",
  "hifitime",
@@ -3167,12 +3164,18 @@ name = "fink-fat-io"
 version = "1.1.0"
 dependencies = [
  "camino",
+ "directories",
  "fink-fat-engine",
+ "hifitime",
  "memmap2",
+ "outfit",
  "rkyv",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]

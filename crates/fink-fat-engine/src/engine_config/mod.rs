@@ -4,10 +4,13 @@
 //! at [`EngineConfig`]. Loading and validating a configuration file is a
 //! three-stage pipeline:
 //!
-//! 1. **Load / merge** — [`EngineConfig::load_engine_config_validated`] builds a
-//!    `config::Config` from the YAML file at the given path, overlaid by
-//!    `FINK_FAT__`-prefixed environment variables (nested separator `__`),
-//!    and deserializes the result into [`EngineConfig`]. There is
+//! 1. **Parse / merge** — [`EngineConfig::from_yaml_and_env`] builds a
+//!    `config::Config` from YAML text, overlaid by `FINK_FAT__`-prefixed
+//!    environment variables (nested separator `__`) given as `(name, value)`
+//!    pairs, and deserializes the result into [`EngineConfig`]. Nothing is
+//!    read from the file system or the process environment here:
+//!    `fink_fat_io::config::load_engine_config` reads the file and the
+//!    environment and calls it. There is
 //!    deliberately no separate "Rust defaults" source merged in ahead of the
 //!    YAML file — see that function's doc for why (short version: `config`
 //!    merges nested tables key-by-key, which breaks overriding

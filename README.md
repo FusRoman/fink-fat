@@ -79,8 +79,8 @@ A few principles guide the design:
 | Crate | Path | Role |
 | --- | --- | --- |
 | `fink-fat` | [`src/`](src/) | Main CLI: `track`, `stream`, `convert`, `submit`. |
-| `fink-fat-engine` | [`crates/fink-fat-engine/`](crates/fink-fat-engine/README.md) | Core library: configuration, seeding, space-time bucketing, topocentric Kalman filters, branching / MHT, archive, snapshot encoding. |
-| `fink-fat-io` | [`crates/fink-fat-io/`](crates/fink-fat-io/README.md) | File I/O of the engine: memory-mapped reads and atomic writes of the snapshot, append-only framed logs with torn-tail repair, archive of closed trajectories. |
+| `fink-fat-engine` | [`crates/fink-fat-engine/`](crates/fink-fat-engine/README.md) | Pure core library (no I/O): configuration schema, seeding, space-time bucketing, topocentric Kalman filters, branching / MHT, archive, snapshot encoding. |
+| `fink-fat-io` | [`crates/fink-fat-io/`](crates/fink-fat-io/README.md) | I/O of the engine: memory-mapped reads and atomic writes of the snapshot, append-only framed logs with torn-tail repair, archive of closed trajectories, configuration file and environment overrides, JPL ephemeris and UT1 download and cache, log files. |
 | `fink-fat-ades` | [`crates/fink-fat-ades/`](crates/fink-fat-ades/README.md) | Pure ADES / MPC logic: document building, local `submit.xsd` validation, submission and status API parsing, quality tiers. |
 | `fink-fat-sql` | [`crates/fink-fat-sql/`](crates/fink-fat-sql/README.md) | Postgres sink: table schema (`sql/`), row shapes and `COPY` loaders shared by `convert` and the streaming pipeline. |
 | `fink-fat-stream` | [`crates/fink-fat-stream/`](crates/fink-fat-stream/README.md) | Streaming driver library behind `fink-fat stream`: advances the engine visit by visit as Rubin alerts arrive from Fink's Kafka stream or a replayed Parquet dump (visit assembly, night clock, crash-safe night journal, Postgres outbox). |

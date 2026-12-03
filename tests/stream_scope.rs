@@ -78,7 +78,8 @@ fn alerts_without_dia_object_are_rejected_and_counted_apart() {
     let (alerts, n_known) = mixed_alerts(&synthetic_alerts(&obs_dataset));
     assert!(n_known > 0 && n_known < alerts.len());
     let config = engine_config(&storage_dir(&tmp, "mixed"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
 
     let stats = driver(&alerts, &ctx, &config)
         .expect("start driver")
@@ -104,7 +105,8 @@ fn a_stream_of_known_objects_only_tracks_nothing() {
         })
         .collect();
     let config = engine_config(&storage_dir(&tmp, "known_only"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
 
     let stats = driver(&alerts, &ctx, &config)
         .expect("start driver")
@@ -126,7 +128,8 @@ fn the_journal_holds_only_in_scope_alerts_with_their_dia_object_id() {
     let (tmp, obs_dataset, _) = load_fixture();
     let (alerts, _) = mixed_alerts(&synthetic_alerts(&obs_dataset));
     let config = engine_config(&storage_dir(&tmp, "journal"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
 
     let mut running = driver(&alerts, &ctx, &config).expect("start driver");
     while running.open_night_id().is_none() || running.stats().n_visits == 0 {
@@ -171,7 +174,8 @@ fn a_non_empty_journal_of_the_previous_format_stops_the_start() {
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = synthetic_alerts(&obs_dataset);
     let config = engine_config(&storage_dir(&tmp, "legacy"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let journal = StreamPaths::under(&config).journal;
     let legacy = journal
         .parent()

@@ -126,11 +126,14 @@ fn assert_kafka_run_matches_the_replay(partitions: i32) {
     produce_alerts(&bootstrap, &topic, &alerts, partitions);
 
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = reference_config.build_context();
+    let reference_ctx =
+        fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
+            .expect("load the ephemeris");
     let reference = replay_reference(&alerts, &reference_ctx, &reference_config);
 
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let mut driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
         &ctx,
@@ -187,12 +190,15 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
     let group = unique_name("group");
 
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = reference_config.build_context();
+    let reference_ctx =
+        fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
+            .expect("load the ephemeris");
     replay_reference(&alerts, &reference_ctx, &reference_config);
 
     // First run: stop gracefully mid-night.
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let mut first = kafka_driver(kafka_config(&bootstrap, &topic, &group), &ctx, &config);
     step_until(&mut first, "a mid-night stop point", |driver| {
         driver.stats().n_nights_closed >= STOP_AFTER_NIGHTS && driver.open_night_id().is_some()
@@ -367,7 +373,8 @@ fn a_raised_stop_flag_stops_without_closing_the_night() {
     let Some(bootstrap) = bootstrap() else { return };
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let topic = unique_name("stop");
     let driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),

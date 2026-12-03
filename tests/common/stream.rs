@@ -110,7 +110,7 @@ pub fn engine_config(storage: &Utf8Path) -> EngineConfig {
     let path = storage.join("engine_config.yaml");
     std::fs::create_dir_all(storage).expect("create storage");
     std::fs::write(&path, yaml).expect("write engine config");
-    EngineConfig::load_engine_config_validated(&path).expect("load engine config")
+    fink_fat_io::config::load_engine_config(&path).expect("load engine config")
 }
 
 pub fn storage_dir(tmp: &TempDir, name: &str) -> Utf8PathBuf {

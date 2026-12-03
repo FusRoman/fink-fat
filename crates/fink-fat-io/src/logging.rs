@@ -1,18 +1,15 @@
 //! Installation of the global `tracing` subscriber shared by the engine's
 //! binaries (`fink-fat track`, `fink-fat-stream`).
 //!
-//! The filter is built from the [`EngineConfig`]'s `log_level` /
-//! `log_targets`, plus per-target overrides from the command line
-//! (`--log-target TARGET=LEVEL`, see [`parse_log_target_override`]). Events
-//! always go to a daily-rotated file under the engine's `storage_path`, and
-//! optionally to the terminal.
+//! The filter comes from the engine
+//! ([`filter_directive`]: the [`EngineConfig`]'s levels plus the
+//! `--log-target TARGET=LEVEL` overrides). Events always go to a
+//! daily-rotated file under the engine's `storage_path`, and optionally to
+//! the terminal.
 
+use fink_fat_engine::{engine_config::EngineConfig, logging::filter::filter_directive};
+use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-
-use crate::{
-    engine_config::{EngineConfig, log_level::LogLevel},
-    logging::registry::{all_targets, build_env_filter_directive},
-};
 
 /// Failure to install the global subscriber (see [`init_subscriber`]).
 #[derive(Debug, thiserror::Error)]
@@ -47,52 +44,6 @@ pub struct SubscriberOptions<'a> {
     pub stdout: bool,
 }
 
-/// Parse one `--log-target TARGET=LEVEL` argument into `(target, level)`.
-///
-/// # Errors
-/// A human-readable message when the `=` is missing or the level unknown.
-pub fn parse_log_target_override(arg: &str) -> Result<(String, LogLevel), String> {
-    let (target, level) = arg
-        .split_once('=')
-        .ok_or_else(|| format!("invalid --log-target {arg:?}, expected TARGET=LEVEL"))?;
-    let level: LogLevel = level
-        .parse()
-        .map_err(|e| format!("invalid --log-target {arg:?}: {e}"))?;
-    Ok((target.to_string(), level))
-}
-
-/// Print every engine tracing target's name, levels and description, one
-/// per line (the `--list-log-targets` output).
-pub fn print_log_targets() {
-    for target in all_targets() {
-        println!(
-            "{:<24} {:?}  {}",
-            target.name, target.levels, target.description
-        );
-    }
-}
-
-/// `EnvFilter` directive of `engine_config`'s levels with `overrides` merged
-/// over its `log_targets`.
-///
-/// # Errors
-/// [`LogInitError::InvalidTargetOverride`] for a malformed override.
-pub fn filter_directive(
-    engine_config: &EngineConfig,
-    overrides: &[String],
-) -> Result<String, LogInitError> {
-    let mut log_targets = engine_config.log_targets.clone();
-    for arg in overrides {
-        let (target, level) =
-            parse_log_target_override(arg).map_err(LogInitError::InvalidTargetOverride)?;
-        log_targets.insert(target, level);
-    }
-    Ok(build_env_filter_directive(
-        engine_config.log_level,
-        &log_targets,
-    ))
-}
-
 /// Install the process-wide `tracing` subscriber.
 ///
 /// Logs go to `storage_path` (next to the branch-collection snapshot, so
@@ -109,8 +60,9 @@ pub fn filter_directive(
 pub fn init_subscriber(
     engine_config: &EngineConfig,
     options: &SubscriberOptions<'_>,
-) -> Result<tracing_appender::non_blocking::WorkerGuard, LogInitError> {
-    let directive = filter_directive(engine_config, options.target_overrides)?;
+) -> Result<WorkerGuard, LogInitError> {
+    let directive = filter_directive(engine_config, options.target_overrides)
+        .map_err(LogInitError::InvalidTargetOverride)?;
     let filter = tracing_subscriber::EnvFilter::try_new(&directive)?;
 
     let retention_days = options
@@ -148,33 +100,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_log_target_override_accepts_target_equals_level() {
-        assert_eq!(
-            parse_log_target_override("propagation=trace").unwrap(),
-            ("propagation".to_string(), LogLevel::Trace)
-        );
-    }
-
-    #[test]
-    fn parse_log_target_override_rejects_malformed_input() {
-        assert!(parse_log_target_override("propagation").is_err());
-        assert!(parse_log_target_override("propagation=verbose").is_err());
-    }
-
-    #[test]
-    fn overrides_win_over_the_configuration() {
-        let mut config = EngineConfig::default();
-        config.log_level = LogLevel::Warn;
-        config
-            .log_targets
-            .insert("update".to_string(), LogLevel::Info);
-        let directive = filter_directive(&config, &["update=trace".to_string()]).unwrap();
-        assert_eq!(directive, "warn,update=trace");
-    }
-
-    #[test]
-    fn a_malformed_override_is_reported() {
-        let err = filter_directive(&EngineConfig::default(), &["nope".to_string()]).unwrap_err();
+    fn a_malformed_override_is_reported_before_anything_is_installed() {
+        let options = SubscriberOptions {
+            file_prefix: "test",
+            target_overrides: &["nope".to_string()],
+            retention_days: None,
+            stdout: false,
+        };
+        let err = init_subscriber(&EngineConfig::default(), &options).unwrap_err();
         assert!(matches!(err, LogInitError::InvalidTargetOverride(_)));
     }
 }
