@@ -60,7 +60,7 @@ fn test_database_url() -> &'static str {
         let mut client = config
             .connect(postgres::NoTls)
             .expect("connect to the test database");
-        fink_fat_sql::schema::prepare_schema(&mut client).expect("create the schema");
+        fink_fat_sql::schema::migrate(&mut client).expect("create the schema");
 
         let (base, query) = match server.split_once('?') {
             Some((base, query)) => (base, format!("?{query}")),

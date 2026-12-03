@@ -95,7 +95,7 @@
 //! database through a [`SqlSink`] (see [`crate::sink`]): accepted alerts
 //! are queued for `observations` at every batch and flushed when Postgres
 //! is reachable; at every night close the archived trajectories are queued
-//! and the trajectory tables are swapped for the new collection. The
+//! and the trajectory tables are synced to the new collection. The
 //! database is a *view* of the driver's local state: its failures are
 //! logged and counted ([`DriverStats`]), never fatal, and caught up later.
 //!
@@ -590,12 +590,14 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         match sink.sync_night(collection) {
             SyncOutcome::UpToDate => {}
             SyncOutcome::Synced {
+                kind,
                 n_branches,
                 duration,
             } => {
                 stats.n_nights_synced += 1;
                 StreamEvent::NightSynced {
                     night_id,
+                    kind,
                     n_branches,
                     duration,
                 }

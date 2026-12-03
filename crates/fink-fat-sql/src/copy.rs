@@ -1,9 +1,9 @@
 //! `COPY ... FROM STDIN BINARY` into every table this crate loads, one
 //! function per table, plus the shared progress bar.
 //!
-//! Table names are unqualified, so the trajectory loaders write into the
-//! first schema of the `search_path` (`public` for `convert`, the staging
-//! schema for the nightly sync, see [`crate::night_sync`]). The two loaders
+//! The trajectory loaders write into the tables of their fixed names,
+//! shared by `convert` and the nightly sync (see [`crate::night_sync`]).
+//! The two loaders
 //! the streaming pipeline also uses for incremental inserts
 //! ([`copy_observations`], [`copy_archived_trajectories`]) take the target
 //! table as an argument, so they can fill a temporary table first (see

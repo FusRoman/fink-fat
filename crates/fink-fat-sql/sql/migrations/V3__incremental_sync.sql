@@ -1,32 +1,78 @@
--- squawk-ignore-file prefer-bigint-over-int, prefer-bigint-over-smallint
--- INTEGER/SMALLINT are deliberate: `filter`, `position` and
--- `absolute_magnitude_sample_count` are written by the binary COPY as
--- INT2/INT4 (src/copy.rs) and read as i16/i32 by the explorer; widening them
--- would break both, and no value comes near the 32-bit limit.
+-- squawk-ignore-file ban-drop-table, prefer-bigint-over-int, prefer-bigint-over-smallint
+-- squawk-ignore-file require-concurrent-index-creation
+-- squawk-ignore-file ban-drop-schema, ban-drop-not-null
+-- ban-drop-table: the trajectory tables dropped below hold derived data only
+-- (see "1."). ban-drop-schema: fink_fat_staging / fink_fat_retired were
+-- private to the former full rebuild, read by no client. ban-drop-not-null:
+-- fink-fat is the only writer of fink_fat_sync_state, and its readers (the
+-- stream, `ff-ops status`) handle a NULL night. INTEGER/SMALLINT are
+-- deliberate: `filter`, `position` and `absolute_magnitude_sample_count` are
+-- written by the binary COPY as INT2/INT4 (src/copy.rs) and read as i16/i32
+-- by the explorer; no value comes near the 32-bit limit. Plain CREATE INDEX:
+-- the tables are created empty in this very transaction.
+
+-- V3 — the trajectory tables become persistent, migrated tables; the nightly
+-- sync writes them by delta.
+--
+-- FROZEN once released, like every applied migration (refinery checksum):
+-- write `V4__<description>.sql` for any further change.
+--
+-- The streaming pipeline used to rebuild the 6 trajectory tables every night
+-- (staging schema + atomic swap), so they were UNLOGGED and created from a
+-- script of their own, outside the migrations. It now writes only each
+-- night's changes (`src/night_sync.rs`): their rows outlive every sync, like
+-- those of any persistent table. Hence:
+--
+-- 1. The 6 tables are created here, LOGGED, and from now on evolve by
+--    migration only. Tables left by an older fink-fat (UNLOGGED, created
+--    outside the migrations, possibly of an older shape) are dropped first:
+--    they hold nothing but a projection of the engine's snapshot. Their
+--    content comes back at the stream's next sync (see 3.), or with the next
+--    `convert`.
+-- 2. `archived_trajectories` becomes LOGGED: the streaming pipeline has
+--    always appended to it, never rebuilt it, so an UNLOGGED table lost its
+--    rows for good on a Postgres crash.
+-- 3. `fink_fat_sync_state` becomes LOGGED and gains what readers need to
+--    notice a change (`sync_generation`), what `fink-fat db resync` sets
+--    (`resync_requested`) and summary counts. Its `last_synced_night` is
+--    cleared, so the next sync fills the tables recreated in 1.
 
 -- Lock/statement limits (SET LOCAL: they hold until the end of the
--- enclosing transaction, i.e. also for the statements that run after this
--- script in it). lock_timeout: fail after 1 min instead of queueing behind a
--- long explorer query, which would also block every query queued behind
--- this one. statement_timeout = 0 (no limit) on purpose: the bulk COPYs and
--- index rebuilds that follow legitimately run for minutes.
+-- migration transaction). statement_timeout = 0 (no limit) on purpose:
+-- switching `archived_trajectories` to LOGGED rewrites it.
 SET LOCAL lock_timeout = '1min';
 SET LOCAL statement_timeout = 0;
 
--- The 6 trajectory tables (the live branches of one BranchCollection) and
--- their indexes. UNLOGGED: they are fully regenerated from the engine's
--- snapshot by every `convert` run and every nightly sync, never modified in
--- between, so skipping WAL costs nothing (a Postgres crash empties them;
--- the next load restores them).
---
--- Names are deliberately NOT schema-qualified: `convert` runs this script
--- against `public`, the nightly sync against `fink_fat_staging` (with
--- `search_path = fink_fat_staging, public`, see `src/night_sync.rs`).
--- `REFERENCES observations` then resolves to `public.observations`, the
--- only copy of that table, and every index name stays the same in both
--- schemas (index names are unique per schema).
+-- ==========================================================================
+-- Leftovers of the former nightly swap
+-- ==========================================================================
 
-CREATE UNLOGGED TABLE IF NOT EXISTS branches (
+DROP SCHEMA IF EXISTS fink_fat_staging CASCADE;
+DROP SCHEMA IF EXISTS fink_fat_retired CASCADE;
+
+-- ==========================================================================
+-- 1. Trajectory tables
+-- ==========================================================================
+
+-- One statement for the 6 tables, so their foreign keys never get in the way.
+DROP TABLE IF EXISTS
+branch_best_state,
+kf_state,
+hypotheses,
+branch_observations,
+kf_bank,
+branches;
+
+-- The live branches of the engine's BranchCollection. A branch_id is never
+-- reused, and its rows never change except two columns of `branches` (see
+-- `src/delta.rs`): the nightly sync deletes the branches the tracker
+-- replaced and inserts the new ones.
+--
+-- The autovacuum thresholds are lowered (from 20 % / 10 % of the table):
+-- every night deletes as many rows as it inserts, so dead rows pile up
+-- quickly and the statistics drift.
+
+CREATE TABLE branches (
     branch_id BIGINT PRIMARY KEY,
     lineage_id BIGINT NOT NULL,
     parent_branch_id BIGINT NOT NULL,
@@ -45,31 +91,31 @@ CREATE UNLOGGED TABLE IF NOT EXISTS branches (
     -- explorer never aggregates those two tables to rank or filter branches.
     n_observations BIGINT NOT NULL,
     well_sampled_nights BIGINT NOT NULL
-);
+) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
 
-CREATE UNLOGGED TABLE IF NOT EXISTS kf_bank (
+CREATE TABLE kf_bank (
     branch_id BIGINT PRIMARY KEY REFERENCES branches (branch_id),
     n_steps BIGINT NOT NULL,
     absolute_magnitude_estimate DOUBLE PRECISION,
     absolute_magnitude_sample_count INTEGER NOT NULL
-);
+) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
 
-CREATE UNLOGGED TABLE IF NOT EXISTS branch_observations (
+CREATE TABLE branch_observations (
     branch_id BIGINT NOT NULL REFERENCES branches (branch_id),
     position INTEGER NOT NULL,
     obs_id BIGINT NOT NULL REFERENCES observations (id),
     PRIMARY KEY (branch_id, position)
-);
+) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
 
-CREATE UNLOGGED TABLE IF NOT EXISTS hypotheses (
+CREATE TABLE hypotheses (
     hypothesis_id BIGINT PRIMARY KEY,
     branch_id BIGINT NOT NULL REFERENCES branches (branch_id),
     local_hyp_id BIGINT NOT NULL,
     log_weight DOUBLE PRECISION NOT NULL,
     recent_log_liks DOUBLE PRECISION[] NOT NULL
-);
+) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
 
-CREATE UNLOGGED TABLE IF NOT EXISTS kf_state (
+CREATE TABLE kf_state (
     hypothesis_id BIGINT PRIMARY KEY REFERENCES hypotheses (hypothesis_id),
     ra DOUBLE PRECISION NOT NULL,
     dec DOUBLE PRECISION NOT NULL,
@@ -91,7 +137,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS kf_state (
     dynamic_family TEXT NOT NULL,
     semi_major_axis DOUBLE PRECISION NOT NULL,
     eccentricity DOUBLE PRECISION NOT NULL
-);
+) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
 
 -- Each branch's best hypothesis (largest log_weight): its family, (a, e)
 -- and attributable state, copied from its kf_state row. Denormalized on
@@ -99,7 +145,7 @@ CREATE UNLOGGED TABLE IF NOT EXISTS kf_state (
 -- reading it from hypotheses + kf_state means one index probe and one heap
 -- probe per branch into tables tens of GB large. Covariance and Kalman gain
 -- are left out: nothing reads them across all branches.
-CREATE UNLOGGED TABLE IF NOT EXISTS branch_best_state (
+CREATE TABLE branch_best_state (
     branch_id BIGINT PRIMARY KEY REFERENCES branches (branch_id),
     hypothesis_id BIGINT NOT NULL,
     dynamic_family TEXT NOT NULL,
@@ -118,24 +164,24 @@ CREATE UNLOGGED TABLE IF NOT EXISTS branch_best_state (
     v_obs_x DOUBLE PRECISION NOT NULL,
     v_obs_y DOUBLE PRECISION NOT NULL,
     v_obs_z DOUBLE PRECISION NOT NULL
-);
+) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
 
-CREATE INDEX IF NOT EXISTS idx_hypotheses_branch_log_weight
+CREATE INDEX idx_hypotheses_branch_log_weight
 ON hypotheses (branch_id, log_weight DESC);
 
 -- The explorer's lineage page resolves a lineage by its designation
 -- (`WHERE lineage_designation = $1`) from four different queries per
 -- page load; without this each one is a full scan of `branches`.
-CREATE INDEX IF NOT EXISTS idx_branches_lineage_designation
+CREATE INDEX idx_branches_lineage_designation
 ON branches (lineage_designation);
 
-CREATE INDEX IF NOT EXISTS idx_branches_lineage_id
+CREATE INDEX idx_branches_lineage_id
 ON branches (lineage_id);
 
 -- Postgres does not index foreign-key columns on its own, and this one
--- backs both `JOIN observations o ON o.id = bo.obs_id` and the FK
--- checks that TRUNCATE ... CASCADE performs.
-CREATE INDEX IF NOT EXISTS idx_branch_observations_obs_id
+-- backs both `JOIN observations o ON o.id = bo.obs_id` and the lookup
+-- of the branches holding a given observation.
+CREATE INDEX idx_branch_observations_obs_id
 ON branch_observations (obs_id);
 
 -- Documentation of the table(s) above, read by `psql \d+`, pgAdmin and the
@@ -144,7 +190,9 @@ ON branch_observations (obs_id);
 COMMENT ON TABLE branches IS
 'One row per live branch of the multi-hypothesis tracker: one candidate association history '
 'of one tracked object (its lineage), with its score and precomputed observation statistics. '
-'Replaced as a whole by every load (convert, or the streaming pipeline''s nightly swap).';
+'A branch_id is never reused and its row never changes, except its two ancestor columns: '
+'the streaming pipeline''s nightly delta deletes the branches the tracker replaced and inserts '
+'the new ones (convert, and `fink-fat db resync`, rewrite the table as a whole).';
 
 COMMENT ON COLUMN branches.branch_id IS
 'Stable identifier of the branch, never reused (engine id counters are persisted).';
@@ -373,3 +421,58 @@ COMMENT ON COLUMN branch_best_state.v_obs_y IS
 
 COMMENT ON COLUMN branch_best_state.v_obs_z IS
 'Heliocentric observer velocity z at epoch, AU/day (ecliptic J2000).';
+
+-- ==========================================================================
+-- 2. archived_trajectories
+-- ==========================================================================
+
+ALTER TABLE archived_trajectories SET LOGGED;
+
+-- ==========================================================================
+-- 3. fink_fat_sync_state
+-- ==========================================================================
+
+ALTER TABLE fink_fat_sync_state SET LOGGED;
+
+-- `convert` reloads the tables without any notion of a synced night: it
+-- records NULL here.
+ALTER TABLE fink_fat_sync_state ALTER COLUMN last_synced_night DROP NOT NULL;
+
+ALTER TABLE fink_fat_sync_state
+ADD COLUMN sync_generation BIGINT NOT NULL DEFAULT 0,
+ADD COLUMN resync_requested BOOLEAN NOT NULL DEFAULT FALSE,
+ADD COLUMN n_branches BIGINT NOT NULL DEFAULT 0,
+ADD COLUMN n_lineages BIGINT NOT NULL DEFAULT 0,
+ADD COLUMN n_archived BIGINT NOT NULL DEFAULT 0;
+
+-- The trajectory tables were just recreated empty: the next sync must run.
+UPDATE fink_fat_sync_state SET last_synced_night = NULL;
+
+COMMENT ON TABLE fink_fat_sync_state IS
+'Single-row record of the last write of the trajectory tables: a nightly sync of the streaming '
+'pipeline (delta or full rewrite), or a convert. Empty until the first one, or until a '
+'`fink-fat db resync` requests one.';
+
+COMMENT ON COLUMN fink_fat_sync_state.last_synced_night IS
+'Last night (MJD of its dayObs) whose trajectories were synced; NULL after a convert, which '
+'has no notion of a synced night.';
+
+COMMENT ON COLUMN fink_fat_sync_state.synced_at IS
+'When that write committed.';
+
+COMMENT ON COLUMN fink_fat_sync_state.sync_generation IS
+'Incremented by every write of the trajectory tables, in the same transaction: readers '
+'compare it to notice new data.';
+
+COMMENT ON COLUMN fink_fat_sync_state.resync_requested IS
+'Set by `fink-fat db resync`: the next sync of the streaming pipeline rewrites every row of the '
+'trajectory tables instead of applying a delta, then clears it.';
+
+COMMENT ON COLUMN fink_fat_sync_state.n_branches IS
+'Rows of `branches` after that write.';
+
+COMMENT ON COLUMN fink_fat_sync_state.n_lineages IS
+'Distinct lineages among those branches.';
+
+COMMENT ON COLUMN fink_fat_sync_state.n_archived IS
+'Rows of `archived_trajectories` after that write.';

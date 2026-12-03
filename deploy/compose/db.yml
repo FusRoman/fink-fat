@@ -6,7 +6,7 @@ services:
     # Pinned: a new major version cannot read the data directory of the previous one.
     image: postgres:19.0
     restart: unless-stopped
-    # UNLOGGED tables survive a clean shutdown only: leave Postgres time to checkpoint.
+    # Leave Postgres time to checkpoint: a clean shutdown needs no crash recovery at start.
     stop_grace_period: 5m
     environment:
       POSTGRES_USER: ${POSTGRES_USER}

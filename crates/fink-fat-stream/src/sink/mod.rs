@@ -7,7 +7,7 @@
 //! |------|------|-----|
 //! | accepted alerts → `observations` | every source batch | queued in the [`SqlOutbox`], [flushed](SqlSink::flush) idempotently when Postgres is reachable |
 //! | archived trajectories → `archived_trajectories` | every night close | same queue |
-//! | live branches → the 6 trajectory tables | every night close | [`SqlSink::sync_night`]: atomic swap ([`fink_fat_sql::night_sync`]) |
+//! | live branches → the 6 trajectory tables | every night close | [`SqlSink::sync_night`]: delta, or full rewrite on request ([`fink_fat_sql::night_sync`]) |
 //!
 //! # Never blocking the tracker
 //!
@@ -28,13 +28,13 @@
 //! * **Observations and archives**: everything queued stays in the outbox
 //!   until a flush succeeds — through restarts, for as long as the outage
 //!   lasts.
-//! * **Trajectories**: the swap replaces the whole tables, so only the
-//!   latest state matters. A failed sync is not retried during the night
-//!   (the branches are inside the open night by then); the next close, or
-//!   the next start-up (the driver syncs its idle collection before resuming
-//!   a night), syncs the newer state. [`fink_fat_sql::night_sync::last_synced_night`]
-//!   tells whether a sync is needed — and is empty after a Postgres crash
-//!   (UNLOGGED tables), which forces one.
+//! * **Trajectories**: each sync compares the tables with the collection
+//!   (or rebuilds them), so only the latest state matters. A failed sync is
+//!   not retried during the night (the branches are inside the open night by
+//!   then); the next close, or the next start-up (the driver syncs its idle
+//!   collection before resuming a night), syncs the newer state.
+//!   `fink_fat_sync_state` tells whether a sync is needed, and whether a
+//!   delta is possible ([`sync_state::plan_sync`]).
 //!
 //! # Ordering constraint
 //!
@@ -50,13 +50,15 @@ pub mod rows;
 use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
-use fink_fat_engine::topocentric_kf::branching::{ArchivedTrajectory, BranchCollection};
+use fink_fat_engine::topocentric_kf::branching::{ArchivedTrajectory, Branch, BranchCollection};
 use fink_fat_sql::{
     SqlError,
     build::{TrajectoryRows, build_archived_rows, referenced_obs_ids},
-    incremental, night_sync,
+    delta, incremental,
+    night_sync::{self, DeltaCounts},
     rows::ObservationRow,
     schema,
+    sync_state::{self, SyncPlan, SyncRecord},
 };
 use postgres::Client;
 use thiserror::Error;
@@ -74,16 +76,17 @@ pub enum SinkFailure {
     /// Connecting, or a statement, failed.
     #[error(transparent)]
     Sql(#[from] SqlError),
-    /// Some observations the branches reference are not in `observations`
-    /// (e.g. the table was emptied by hand): the swap's foreign key would
-    /// fail. Needs a `convert`, or the missing rows, to recover.
+    /// Some observations the branches to write reference are not in
+    /// `observations` (e.g. the table was emptied by hand):
+    /// `branch_observations`' foreign key would fail. Needs the missing
+    /// rows to recover.
     #[error("{missing} observations referenced by the branches are missing from `observations`")]
     MissingObservations {
         /// How many referenced ids are missing.
         missing: usize,
     },
-    /// The outbox still holds rows (its last flush failed): the swap's
-    /// foreign key needs them in the database first.
+    /// The outbox still holds rows (its last flush failed):
+    /// `branch_observations`' foreign key needs them in the database first.
     #[error("the SQL outbox is not flushed; the sync waits for the rows to reach Postgres")]
     PendingRows,
 }
@@ -117,6 +120,16 @@ pub enum FlushOutcome {
     },
 }
 
+/// How [`SqlSink::sync_night`] wrote the trajectory tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    /// Only the night's changes ([`night_sync::apply_night_delta`]).
+    Delta(DeltaCounts),
+    /// Every row rewritten, as requested by `fink-fat db resync`
+    /// ([`night_sync::rewrite_trajectory_tables`]).
+    Full,
+}
+
 /// What [`SqlSink::sync_night`] did.
 #[derive(Debug)]
 pub enum SyncOutcome {
@@ -125,9 +138,11 @@ pub enum SyncOutcome {
     UpToDate,
     /// The trajectory tables now hold the collection.
     Synced {
-        /// Rows loaded into `branches`.
+        /// Delta or full rebuild.
+        kind: SyncKind,
+        /// Rows of `branches` after the sync.
         n_branches: usize,
-        /// Wall-clock time of the sync (staging build + swap).
+        /// Wall-clock time of the sync.
         duration: Duration,
     },
     /// The flush or the sync failed; retried at the next close or start-up.
@@ -254,16 +269,23 @@ impl SqlSink {
     /// 1. No night closed in `collection` → [`SyncOutcome::UpToDate`].
     /// 2. Rows still pending → [`SyncOutcome::Failed`] with
     ///    [`SinkFailure::PendingRows`].
-    /// 3. If [`night_sync::last_synced_night`] is already at or after the
-    ///    collection's last closed night → [`SyncOutcome::UpToDate`].
-    /// 4. Read the `(night_id, mjd_tt)` of every observation the branches
-    ///    reference ([`night_sync::fetch_obs_index`]); fail if some are
-    ///    missing.
-    /// 5. Build the rows ([`TrajectoryRows::build`]) and swap them in
-    ///    ([`night_sync::sync_trajectories`]).
+    /// 3. Read `fink_fat_sync_state` and choose
+    ///    ([`sync_state::plan_sync`]): already at or after the collection's
+    ///    last closed night → [`SyncOutcome::UpToDate`]; otherwise a delta,
+    ///    or a full rewrite when one was requested.
+    /// 4. **Delta**: read the tables' branch index
+    ///    ([`night_sync::read_branch_index`]), compute the delta
+    ///    ([`delta::night_delta`]), build the rows of the created branches
+    ///    and apply it ([`night_sync::apply_night_delta`]).
+    ///    **Full**: build the rows of every branch and rewrite the tables
+    ///    with them ([`night_sync::rewrite_trajectory_tables`]).
     ///
-    /// Blocks for the duration of the sync (minutes at LSST scale): called
-    /// at a night close, when no alert is expected.
+    ///    Either way, the rows are built from the `(night_id, mjd_tt)` of
+    ///    the observations they reference ([`night_sync::fetch_obs_index`]),
+    ///    and the sync fails if some are missing.
+    ///
+    /// Blocks for the duration of the sync (minutes at LSST scale for a full
+    /// rewrite): called at a night close, when no alert is expected.
     ///
     /// # Arguments
     /// * `collection` – The state to publish, with its last closed night.
@@ -279,17 +301,11 @@ impl SqlSink {
             return SyncOutcome::Failed(SinkFailure::PendingRows);
         }
         let started = Instant::now();
-        let synced =
-            connect_if_needed(&mut self.client, &self.url, &self.config).and_then(|client| {
-                sync_collection(
-                    client,
-                    collection,
-                    i64::from(night_id.0),
-                    self.config.swap_retry_policy(),
-                )
-            });
+        let synced = connect_if_needed(&mut self.client, &self.url, &self.config)
+            .and_then(|client| sync_collection(client, collection, i64::from(night_id.0)));
         match synced {
-            Ok(Some(n_branches)) => SyncOutcome::Synced {
+            Ok(Some((kind, n_branches))) => SyncOutcome::Synced {
+                kind,
                 n_branches,
                 duration: started.elapsed(),
             },
@@ -305,10 +321,10 @@ impl SqlSink {
 /// The open connection in `client`, opening one (and creating the tables)
 /// if there is none.
 ///
-/// A new connection runs [`schema::prepare_schema`] once: it migrates the
-/// persistent tables to this binary's schema version and creates the
-/// trajectory tables if absent, so a fresh (or wiped) database is usable
-/// without a prior `convert`; a no-op beyond two short queries otherwise.
+/// A new connection runs [`schema::migrate`] once: it brings every table to
+/// this binary's schema version, creating them on a fresh (or wiped)
+/// database, so none needs a prior `convert`; a no-op beyond two short
+/// queries otherwise.
 fn connect_if_needed<'c>(
     client: &'c mut Option<Client>,
     url: &str,
@@ -316,7 +332,7 @@ fn connect_if_needed<'c>(
 ) -> std::result::Result<&'c mut Client, SinkFailure> {
     if client.is_none() {
         let mut fresh = fink_fat_sql::connect(url, Some(config.connect_timeout()))?;
-        schema::prepare_schema(&mut fresh)?;
+        schema::migrate(&mut fresh)?;
         *client = Some(fresh);
     }
     Ok(client.as_mut().expect("connected above"))
@@ -347,27 +363,58 @@ fn insert_pending(
     Ok((n_observations, n_archived))
 }
 
-/// Steps 3–5 of [`SqlSink::sync_night`].
+/// Steps 3–4 of [`SqlSink::sync_night`].
 ///
 /// # Returns
-/// `Some(n_branches)` after a swap, `None` when the database was already up
-/// to date.
+/// `Some((kind, n_branches))` after a sync, `None` when the database was
+/// already up to date.
 fn sync_collection(
     client: &mut Client,
     collection: &BranchCollection<'_, '_>,
     night_id: i64,
-    policy: night_sync::SwapRetryPolicy,
-) -> std::result::Result<Option<usize>, SinkFailure> {
-    if night_sync::last_synced_night(client)?.is_some_and(|last| last >= night_id) {
-        return Ok(None);
-    }
-    let ids = referenced_obs_ids(collection);
+) -> std::result::Result<Option<(SyncKind, usize)>, SinkFailure> {
+    let state = sync_state::read_sync_state(client)?;
+    let record = SyncRecord {
+        last_synced_night: Some(night_id),
+        n_branches: collection.branches.len() as i64,
+        n_lineages: delta::lineage_count(&collection.branches) as i64,
+    };
+    let kind = match sync_state::plan_sync(state.as_ref(), night_id) {
+        SyncPlan::UpToDate => return Ok(None),
+        SyncPlan::Delta => {
+            let index = night_sync::read_branch_index(client)?;
+            let delta = delta::night_delta(&index, &collection.branches);
+            let rows = build_rows(client, &delta.created)?;
+            SyncKind::Delta(night_sync::apply_night_delta(
+                client, &delta, &rows, &record,
+            )?)
+        }
+        SyncPlan::Full => {
+            let branches: Vec<&Branch> = collection.branches.iter().collect();
+            let rows = build_rows(client, &branches)?;
+            night_sync::rewrite_trajectory_tables(client, &rows, &record)?;
+            SyncKind::Full
+        }
+    };
+    Ok(Some((kind, collection.branches.len())))
+}
+
+/// The trajectory-table rows of `branches`, their statistics computed from
+/// the observations already in the database.
+///
+/// # Errors
+/// [`SinkFailure::MissingObservations`] when some referenced observation is
+/// not in `observations`; [`SinkFailure::Sql`] on query failure or when a
+/// bank cannot be numbered ([`SqlError::HypothesisIdOverflow`]).
+fn build_rows(
+    client: &mut Client,
+    branches: &[&Branch<'_, '_>],
+) -> std::result::Result<TrajectoryRows, SinkFailure> {
+    let ids = referenced_obs_ids(branches);
     let obs_index = night_sync::fetch_obs_index(client, &ids)?;
     let missing = ids.len() - obs_index.len();
     if missing > 0 {
         return Err(SinkFailure::MissingObservations { missing });
     }
-    let rows = TrajectoryRows::build(collection, &obs_index);
-    night_sync::sync_trajectories(client, &rows, night_id, policy)?;
-    Ok(Some(rows.branches.len()))
+    Ok(TrajectoryRows::build_for(branches, &obs_index)?)
 }

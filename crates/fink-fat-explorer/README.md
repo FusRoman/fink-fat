@@ -305,10 +305,7 @@ To confirm the schema is the expected one, list the tables with `\dt+` (see
   statistics (and the hypothesis count in the navbar, read from them) are
   right as soon as it commits.
 
-- The trajectory tables and `archived_trajectories` are `UNLOGGED`:
-  PostgreSQL empties them after an unclean shutdown (crash recovery). If they
-  come back empty after a restart of `db`, re-run the convert (or let the
-  stream resynchronise). `observations` is WAL-logged and survives.
+- Every table is WAL-logged and survives a crash of `db`.
 
 ## Homepage snapshot and Refresh
 
@@ -319,14 +316,14 @@ from an in-RAM snapshot of the database, so no user interaction runs SQL.
   along with the 3D view's planet ephemerides. Until the first build lands,
   the homepage shows "Building the population index...".
 - **Rebuilt when the data changes.** Every minute the server reads a cheap
-  fingerprint of the database: the physical file of `branches` and
-  `branch_best_state` (a convert's `TRUNCATE` always changes it) and the write
-  counters of `orbit_fits`, `orbit_fit_failures`, `cnd_queries` and
+  fingerprint of the database: `fink_fat_sync_state.sync_generation`
+  (incremented by every nightly sync of the stream and every convert) and the
+  write counters of `orbit_fits`, `orbit_fit_failures`, `cnd_queries` and
   `skybot_obs_status`. It only rebuilds when the fingerprint differs from the
   one the served snapshot was built from. The previous snapshot stays served
   during a rebuild, and after a failed one.
 - **Cheap to build.** It reads `branches` and `branch_best_state`, both
-  prepared by `fink-fat convert`, plus a handful of small queries run
+  prepared by the writers (the stream's nightly sync, `fink-fat convert`), plus a handful of small queries run
   concurrently. The server log reports each build:
   `homepage snapshot vN built in X s`.
 
@@ -383,8 +380,8 @@ container or the host.
 ### Tables
 
 Loaded by `fink-fat convert` (emptied with `TRUNCATE ... CASCADE`, then
-refilled on every run) or kept up to date by `fink-fat stream`. All are
-`UNLOGGED` except `observations`, the only store of past alerts:
+refilled on every run) or kept up to date by `fink-fat stream` (the
+trajectory tables by a delta at every night close). All are WAL-logged:
 
 | Table                   | Content                                                              |
 |-------------------------|----------------------------------------------------------------------|

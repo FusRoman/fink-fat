@@ -110,15 +110,18 @@ its source of truth:
 | --- | --- | --- |
 | accepted alerts → `observations` | every batch | queued in `sql_outbox.v2.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
 | archived trajectories → `archived_trajectories` | every night close | same queue |
-| live branches → the 6 trajectory tables | every night close | atomic swap (see `fink-fat-sql`'s README) |
+| live branches → the 6 trajectory tables | every night close | delta of the night's changes, or full rewrite on request (see `fink-fat-sql`'s README) |
 
 Postgres failures are logged and counted, never fatal:
 
 - the outbox keeps everything through outages and restarts;
 - flush retries are spaced by an exponential backoff;
-- a failed swap is caught up at the next night close, or at the next start-up.
+- a failed sync is caught up at the next night close, or at the next start-up.
   On start-up, the driver publishes its snapshot if the database's
-  `fink_fat_sync_state` is behind.
+  `fink_fat_sync_state` is behind. Each sync compares the tables with the
+  snapshot, so it also repairs whatever a failed one left;
+- `fink-fat db resync` makes the next sync rewrite every row of the
+  trajectory tables instead of applying a delta.
 
 The URL comes from `database.url` or from the `FINK_FAT_DATABASE_URL`
 environment variable, which keeps the password out of the YAML. It is never
@@ -300,7 +303,6 @@ strings (`"90 s"`, `"3 min"`, `"15 min"`), as in the engine configuration.
 | `database.url` | `FINK_FAT_DATABASE_URL` | Connection URL. |
 | `database.connect_timeout` | 10 s | |
 | `database.flush_backoff_min`, `database.flush_backoff_max` | 30 s, 15 min | Outbox retry backoff. |
-| `database.swap_retries`, `database.swap_retry_delay` | 12, 10 s | Retries of the nightly swap when its lock times out. |
 | `source.kind` | required | `kafka` or `replay`. |
 
 Kafka source (`kind: kafka`):

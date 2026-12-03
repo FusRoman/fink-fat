@@ -12,11 +12,11 @@
 //! # Why a fresh database
 //!
 //! tbls lists tables in catalogue order, i.e. in creation order. A database
-//! that has lived through loads and nightly swaps has its trajectory tables
-//! recreated last, so its docs would differ from the ones CI generates on a
-//! fresh server (`tbls diff` fails). Building the docs on a database created
-//! by [`fink_fat_sql::schema::prepare_schema`] alone gives the same order
-//! everywhere — and never touches a development database.
+//! whose tables were created by another sequence of fink-fat versions may
+//! hold them in another order, so its docs would differ from the ones CI
+//! generates on a fresh server (`tbls diff` fails). Building the docs on a
+//! database created by [`fink_fat_sql::schema::migrate`] alone gives the same
+//! order everywhere — and never touches a development database.
 //!
 //! Also the quickest way to try the migrations on a throwaway database: the
 //! run applies every `sql/migrations/V*.sql` and records them in
@@ -55,11 +55,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     server.batch_execute(&format!("CREATE DATABASE {database}"))?;
     drop(server);
 
-    // 2. Create every table in it, exactly as the streaming sink does:
-    //    migrations, then the trajectory tables.
+    // 2. Create every table in it, exactly as the streaming sink does: by
+    //    the migrations.
     let mut config: postgres::Config = url.parse()?;
     config.dbname(&database);
     let mut client = config.connect(NoTls)?;
-    fink_fat_sql::schema::prepare_schema(&mut client)?;
+    fink_fat_sql::schema::migrate(&mut client)?;
     Ok(())
 }

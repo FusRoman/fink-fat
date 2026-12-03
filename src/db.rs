@@ -4,9 +4,17 @@
 //!   compiled into this binary, and changes nothing
 //!   ([`schema::schema_status`]);
 //! * `db migrate` applies the pending ones explicitly ([`schema::migrate`]) —
-//!   what `stream`, `convert` and `submit` otherwise do when they start.
+//!   what `stream`, `convert` and `submit` otherwise do when they start;
+//! * `db resync` makes the stream's next nightly sync rewrite every row of
+//!   the trajectory tables instead of applying a delta
+//!   ([`sync_state::request_full_resync`]). The stream holds the engine's
+//!   state, so it does the rewrite itself, at its next night close or
+//!   start-up; this command only asks for it.
 
-use fink_fat_sql::schema::{self, SchemaStatus};
+use fink_fat_sql::{
+    schema::{self, SchemaStatus},
+    sync_state,
+};
 use fink_fat_stream::DatabaseConfig;
 use serde_json::{Value, json};
 
@@ -36,6 +44,10 @@ pub fn db(command: DbCommand) -> Result<(), Box<dyn std::error::Error>> {
                 println!("up to date, nothing to apply");
             }
         }
+        DbCommand::Resync { database_url } => {
+            sync_state::request_full_resync(&mut connect(database_url)?)?;
+            println!("{RESYNC_REQUESTED}");
+        }
     }
     Ok(())
 }
@@ -53,6 +65,10 @@ fn connect(database_url: Option<String>) -> Result<postgres::Client, Box<dyn std
     let url = config.resolve_url()?;
     Ok(fink_fat_sql::connect(&url, Some(config.connect_timeout()))?)
 }
+
+/// What `db resync` tells the user once the request is recorded.
+const RESYNC_REQUESTED: &str = "full resync requested: the stream's next sync \
+     (night close or start-up) rewrites every row of the trajectory tables";
 
 /// Display every item of a list.
 fn texts<T: ToString>(items: &[T]) -> Vec<String> {

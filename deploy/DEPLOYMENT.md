@@ -253,7 +253,7 @@ applies it on its own, behind a restore point, before deploying the new version:
   checks, which touch no service: quota of the (shared) project, a working version to go back to
   "Proceed?"
   db files, if they change
-  stop the stream, then Postgres (cleanly: otherwise its UNLOGGED tables are lost)
+  stop the stream, then Postgres (cleanly: a checkpointed volume, no crash recovery)
   snapshot of the database volume: ffat-<env>-premigrate-<tag>-<date>, waited for
   start Postgres
   fink-fat db migrate, with the new image (all or nothing, one transaction)

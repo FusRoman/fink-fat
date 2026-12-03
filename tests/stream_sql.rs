@@ -14,6 +14,12 @@
 //! * [`a_database_outage_is_caught_up_at_restart`]: a replay against an
 //!   unreachable server keeps everything in the outbox; a restart with the
 //!   server back publishes all of it.
+//! * [`nightly_deltas_match_full_rewrites`]: night after night, the tables a
+//!   delta leaves are those a full rewrite of the same state gives, every
+//!   column compared.
+//! * [`a_delta_repairs_diverging_tables`]: tables tampered with (a branch
+//!   missing, a branch too many, an anchor changed) are brought back to the
+//!   engine's state by one delta.
 //! * [`incremental_inserts_are_idempotent`].
 //! * [`db_status_and_migrate_report_the_schema`]: the `fink-fat db` commands.
 
@@ -23,18 +29,33 @@ use std::sync::Mutex;
 
 use camino::Utf8Path;
 use common::{
-    database_url, load_fixture,
+    database_url, load_fixture, night_observations,
     stream::{DIA_OBJECT_ID_OFFSET, engine_config, storage_dir, synthetic_alerts},
 };
 use fink_fat_ades::model::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_QUERY};
 use fink_fat_engine::engine_config::kalman_context::KalmanContext;
-use fink_fat_engine::{engine_config::EngineConfig, topocentric_kf::branching::BranchCollection};
+use fink_fat_engine::{
+    engine_config::EngineConfig,
+    topocentric_kf::branching::{Branch, BranchCollection},
+};
 use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::{
-    SqlError, Survey, incremental, night_sync, rows::ObservationRow, write_bulk_tables,
+    SqlError, Survey,
+    build::{TrajectoryRows, referenced_obs_ids},
+    delta, incremental,
+    night_sync::{self, DeltaCounts},
+    rows::ObservationRow,
+    sync_state::{self, SyncRecord},
+    write_bulk_tables,
 };
 use fink_fat_stream::{
     AlertRecord, DatabaseConfig, Driver, DriverConfig, DriverStats, ReplaySource, StreamPaths,
+    sink::{FlushOutcome, SqlSink, SyncKind, SyncOutcome},
+};
+use photom::{
+    NightId,
+    observation_dataset::{ObsDataset, observation::Observation},
+    photometry::Filter,
 };
 use postgres::{Client, NoTls};
 
@@ -43,6 +64,16 @@ static DATABASE: Mutex<()> = Mutex::new(());
 
 /// Alerts per replay batch.
 const BATCH_SIZE: usize = 20;
+
+/// The 6 trajectory tables, in a fixed order.
+const TRAJECTORY_TABLES: [&str; 6] = [
+    "branches",
+    "kf_bank",
+    "branch_observations",
+    "hypotheses",
+    "kf_state",
+    "branch_best_state",
+];
 
 /// The 8 tables both writers load, in a fixed order.
 const TABLES: [&str; 8] = [
@@ -60,14 +91,12 @@ fn connect() -> Client {
     Client::connect(&database_url(), NoTls).expect("connect to the test Postgres")
 }
 
-/// Drop every table and schema the sink or `convert` create, so each test
+/// Drop every table the migrations create, so each test
 /// starts from an empty database.
 fn reset_database(client: &mut Client) {
     client
         .batch_execute(
-            "DROP SCHEMA IF EXISTS fink_fat_staging CASCADE;
-             DROP SCHEMA IF EXISTS fink_fat_retired CASCADE;
-             DROP TABLE IF EXISTS branch_best_state, kf_state, hypotheses, branch_observations,
+            "DROP TABLE IF EXISTS branch_best_state, kf_state, hypotheses, branch_observations,
                  kf_bank, branches, archived_trajectories, observations, fink_fat_sync_state,
                  refinery_schema_history
                  CASCADE;",
@@ -82,8 +111,6 @@ fn database(url: &str) -> DatabaseConfig {
         connect_timeout: 2.0 / 86_400.0,
         flush_backoff_min: 3_600.0 / 86_400.0,
         flush_backoff_max: 3_600.0 / 86_400.0,
-        swap_retries: 2,
-        swap_retry_delay: 1.0 / 86_400.0,
     }
 }
 
@@ -184,6 +211,13 @@ fn digest(client: &mut Client, table: &str) -> (i64, String) {
     (row.get(0), row.get(1))
 }
 
+/// `fink_fat_sync_state.last_synced_night`, `None` without a record.
+fn last_synced_night(client: &mut Client) -> Option<i64> {
+    sync_state::read_sync_state(client)
+        .expect("sync state")
+        .and_then(|state| state.last_synced_night)
+}
+
 fn count(client: &mut Client, sql: &str) -> i64 {
     client.query_one(sql, &[]).expect("count").get(0)
 }
@@ -249,26 +283,17 @@ fn a_replay_publishes_what_convert_would_load() {
     assert_eq!(stats.n_observations_inserted, alerts.len() as u64);
     assert!(
         stats.n_nights_closed > 1,
-        "the swap must have run on a non-empty public schema"
+        "a delta must have run on non-empty tables"
     );
     assert_eq!(file_len(&StreamPaths::under(&config).sql_outbox), 0);
 
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
     let collection = final_collection(&ctx, &config);
-    let last_synced = night_sync::last_synced_night(&mut client).expect("sync state");
+    let last_synced = last_synced_night(&mut client);
     assert_eq!(
         last_synced,
         collection.last_closed_night_id.map(|n| i64::from(n.0))
-    );
-    assert_eq!(
-        count(
-            &mut client,
-            "SELECT count(*) FROM pg_tables \
-             WHERE schemaname IN ('fink_fat_staging', 'fink_fat_retired')"
-        ),
-        0,
-        "the swap leaves no private table behind"
     );
     for (table, constraint) in [
         ("kf_bank", "kf_bank_branch_id_fkey"),
@@ -307,6 +332,266 @@ fn a_replay_publishes_what_convert_would_load() {
     for ((table, streamed), converted) in TABLES.iter().zip(&streamed).zip(&converted) {
         assert_eq!(streamed, converted, "table {table}: stream vs convert");
     }
+
+    // `convert` records itself: a new generation, no synced night.
+    let state = sync_state::read_sync_state(&mut client)
+        .expect("sync state")
+        .expect("a record");
+    assert_eq!(state.last_synced_night, None);
+    assert_eq!(state.sync_generation, stats.n_nights_synced as i64 + 1);
+    assert!(!state.resync_requested);
+}
+
+/// Digest of each trajectory table (see [`digest`]): every column.
+fn trajectory_digests(client: &mut Client) -> Vec<(i64, String)> {
+    TRAJECTORY_TABLES
+        .iter()
+        .map(|table| digest(client, table))
+        .collect()
+}
+
+/// The `observations` row of a fixture observation of night `night_id`
+/// (its night index: these tests do not go through the stream's ingestion).
+fn fixture_observation_row(observation: &Observation, night_id: NightId) -> ObservationRow {
+    let equ = observation.equ_coord();
+    let photometry = observation.photometry();
+    ObservationRow {
+        id: *observation.id() as i64,
+        night_id: i64::from(night_id.0),
+        object_id: observation.id().to_string(),
+        magnitude: photometry.magnitude,
+        mag_err: photometry.error,
+        filter: match photometry.filter {
+            Filter::Int(code) => i16::try_from(code).unwrap_or(-1),
+            Filter::String(_) => -1,
+        },
+        mpc_code_obs: Survey::Lsst.mpc_code().into(),
+        ra: equ.ra,
+        ra_err: equ.ra_error,
+        dec: equ.dec,
+        dec_err: equ.dec_error,
+        mjd_tt: observation.mjd_tt(),
+        survey: Survey::Lsst,
+    }
+}
+
+/// Advance `collection` through `night_id`, as `fink-fat track` does.
+fn advance<'a>(
+    collection: BranchCollection<'a, 'a>,
+    obs_dataset: &ObsDataset,
+    night_id: NightId,
+    config: &'a EngineConfig,
+    ctx: &'a KalmanContext,
+) -> BranchCollection<'a, 'a> {
+    let step = collection.current_step;
+    collection
+        .advance_one_night(
+            &night_observations(obs_dataset, night_id),
+            obs_dataset,
+            config,
+            ctx,
+            step,
+            Some(night_id),
+        )
+        .expect("advance the fixture night")
+}
+
+/// Publish `night_id`'s observations through `sink` (forced flush).
+fn publish_observations(sink: &mut SqlSink, obs_dataset: &ObsDataset, night_id: NightId) {
+    let rows = night_observations(obs_dataset, night_id)
+        .into_iter()
+        .map(|observation| fixture_observation_row(observation, night_id))
+        .collect();
+    sink.queue_observations(rows).expect("queue observations");
+    let flushed = sink
+        .flush(std::time::Instant::now(), true)
+        .expect("flush outbox");
+    assert!(
+        matches!(flushed, FlushOutcome::Flushed { .. }),
+        "{flushed:?}"
+    );
+}
+
+/// Sync `collection` through `sink`; how it was synced.
+fn sync(sink: &mut SqlSink, collection: &BranchCollection<'_, '_>) -> SyncKind {
+    match sink.sync_night(collection) {
+        SyncOutcome::Synced { kind, .. } => kind,
+        other => panic!("expected a sync, got {other:?}"),
+    }
+}
+
+#[test]
+fn nightly_deltas_match_full_rewrites() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, obs_dataset, night_ids) = load_fixture();
+    let config = engine_config(&storage_dir(&tmp, "delta"));
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
+    let mut client = connect();
+    reset_database(&mut client);
+    let mut sink = SqlSink::open(
+        &database(&database_url()),
+        &StreamPaths::under(&config).sql_outbox,
+    )
+    .expect("open the sink");
+
+    let mut totals = DeltaCounts::default();
+    let mut collection = BranchCollection::empty();
+    for &night_id in &night_ids {
+        collection = advance(collection, &obs_dataset, night_id, &config, &ctx);
+        publish_observations(&mut sink, &obs_dataset, night_id);
+
+        // Even the first night, on empty tables: unrequested, a sync is a
+        // delta.
+        let SyncKind::Delta(counts) = sync(&mut sink, &collection) else {
+            panic!("night {}: a full rewrite nobody requested", night_id.0);
+        };
+        totals.created += counts.created;
+        totals.removed += counts.removed;
+        totals.mutated += counts.mutated;
+        let by_delta = trajectory_digests(&mut client);
+        assert_eq!(by_delta[0].0, collection.branches.len() as i64);
+
+        // The same state, rewritten from scratch.
+        sync_state::request_full_resync(&mut client).expect("request a full rewrite");
+        assert_eq!(sync(&mut sink, &collection), SyncKind::Full);
+        let by_rewrite = trajectory_digests(&mut client);
+        for ((table, by_delta), by_rewrite) in
+            TRAJECTORY_TABLES.iter().zip(&by_delta).zip(&by_rewrite)
+        {
+            assert_eq!(
+                by_delta, by_rewrite,
+                "night {}: table {table}, delta vs full rewrite",
+                night_id.0
+            );
+        }
+    }
+    eprintln!("deltas over the fixture: {totals:?}");
+    assert!(
+        totals.created > 0 && totals.removed > 0,
+        "the fixture must exercise inserts and deletes: {totals:?}"
+    );
+
+    let state = sync_state::read_sync_state(&mut client)
+        .expect("sync state")
+        .expect("a record");
+    assert_eq!(state.sync_generation, 2 * night_ids.len() as i64);
+    assert_eq!(
+        state.last_synced_night,
+        night_ids.last().map(|n| i64::from(n.0))
+    );
+    assert_eq!(
+        count(&mut client, "SELECT n_branches FROM fink_fat_sync_state"),
+        collection.branches.len() as i64
+    );
+    assert_eq!(
+        count(&mut client, "SELECT n_lineages FROM fink_fat_sync_state"),
+        delta::lineage_count(&collection.branches) as i64
+    );
+    for table in TRAJECTORY_TABLES {
+        assert_eq!(
+            count(
+                &mut client,
+                &format!(
+                    "SELECT count(*) FROM pg_class \
+                     WHERE oid = 'public.{table}'::regclass AND relpersistence = 'p'"
+                )
+            ),
+            1,
+            "{table} must be LOGGED"
+        );
+    }
+}
+
+#[test]
+fn a_delta_repairs_diverging_tables() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, obs_dataset, night_ids) = load_fixture();
+    let config = engine_config(&storage_dir(&tmp, "repair"));
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
+    let mut client = connect();
+    reset_database(&mut client);
+    let mut sink = SqlSink::open(
+        &database(&database_url()),
+        &StreamPaths::under(&config).sql_outbox,
+    )
+    .expect("open the sink");
+
+    let mut collection = BranchCollection::empty();
+    for &night_id in night_ids.iter().take(3) {
+        collection = advance(collection, &obs_dataset, night_id, &config, &ctx);
+        publish_observations(&mut sink, &obs_dataset, night_id);
+        sync(&mut sink, &collection);
+    }
+    let reference = trajectory_digests(&mut client);
+    let [missing, moved, ..] = collection.branches.as_slice() else {
+        panic!("the fixture must leave at least two branches");
+    };
+    let (missing, moved) = (missing.branch_id as i64, moved.branch_id as i64);
+
+    // Diverge: one branch gone from the 6 tables, one anchor changed, one
+    // branch the engine does not have.
+    let mut transaction = client.transaction().expect("transaction");
+    for statement in [
+        "DELETE FROM branch_best_state WHERE branch_id = $1",
+        "DELETE FROM kf_state WHERE hypothesis_id IN \
+             (SELECT hypothesis_id FROM hypotheses WHERE branch_id = $1)",
+        "DELETE FROM hypotheses WHERE branch_id = $1",
+        "DELETE FROM branch_observations WHERE branch_id = $1",
+        "DELETE FROM kf_bank WHERE branch_id = $1",
+        "DELETE FROM branches WHERE branch_id = $1",
+    ] {
+        transaction.execute(statement, &[&missing]).expect("delete");
+    }
+    transaction
+        .execute(
+            "UPDATE branches SET ancestor_creation_step = ancestor_creation_step + 100 \
+             WHERE branch_id = $1",
+            &[&moved],
+        )
+        .expect("move an anchor");
+    transaction
+        .execute(
+            "INSERT INTO branches SELECT branch_id + 1000000000000, lineage_id, \
+                 parent_branch_id, ancestor_at_scan_horizon, ancestor_creation_step, \
+                 last_real_update_step, n_real_updates, cumulative_llr, lineage_designation, \
+                 designation, arc_length_days, n_nights, median_inter_night_dt_days, \
+                 n_observations, well_sampled_nights \
+             FROM branches WHERE branch_id = $1",
+            &[&moved],
+        )
+        .expect("add a stray branch");
+    transaction.commit().expect("commit");
+
+    // One delta, computed against what the tables now hold.
+    let index = night_sync::read_branch_index(&mut client).expect("read the index");
+    let delta = delta::night_delta(&index, &collection.branches);
+    let created_ids: Vec<i64> = delta.created.iter().map(|b| b.branch_id as i64).collect();
+    assert_eq!(created_ids, [missing]);
+    assert_eq!(delta.removed, [moved + 1_000_000_000_000]);
+    assert_eq!(delta.mutated.len(), 1);
+    assert_eq!(delta.mutated[0].0, moved);
+
+    let created: &[&Branch] = &delta.created;
+    let ids = referenced_obs_ids(created);
+    let obs_index = night_sync::fetch_obs_index(&mut client, &ids).expect("observation index");
+    let rows = TrajectoryRows::build_for(created, &obs_index).expect("build rows");
+    let record = SyncRecord {
+        last_synced_night: collection.last_closed_night_id.map(|n| i64::from(n.0)),
+        n_branches: collection.branches.len() as i64,
+        n_lineages: delta::lineage_count(&collection.branches) as i64,
+    };
+    let counts = night_sync::apply_night_delta(&mut client, &delta, &rows, &record).expect("apply");
+    assert_eq!(
+        counts,
+        DeltaCounts {
+            created: 1,
+            removed: 1,
+            mutated: 1
+        }
+    );
+    assert_eq!(trajectory_digests(&mut client), reference);
 }
 
 #[test]
@@ -350,7 +635,7 @@ fn a_database_outage_is_caught_up_at_restart() {
         collection.archived.len() as i64
     );
     assert_eq!(
-        night_sync::last_synced_night(&mut client).expect("sync state"),
+        last_synced_night(&mut client),
         collection.last_closed_night_id.map(|n| i64::from(n.0))
     );
 
@@ -364,7 +649,7 @@ fn incremental_inserts_are_idempotent() {
     let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
     let mut client = connect();
     reset_database(&mut client);
-    fink_fat_sql::schema::prepare_schema(&mut client).expect("prepare schema");
+    fink_fat_sql::schema::migrate(&mut client).expect("migrate");
     let mut transaction = client.transaction().expect("transaction");
 
     let row = |id: i64| ObservationRow {
@@ -578,7 +863,7 @@ fn the_survey_column_refuses_unknown_or_missing_values() {
     let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
     let mut client = connect();
     reset_database(&mut client);
-    fink_fat_sql::schema::prepare_schema(&mut client).expect("prepare schema");
+    fink_fat_sql::schema::migrate(&mut client).expect("migrate");
 
     let insert = |client: &mut Client, id: i64, survey: Option<&str>| {
         client.execute(

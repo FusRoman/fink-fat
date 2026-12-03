@@ -14,38 +14,40 @@
 //! denormalized copy of each branch's best hypothesis state that the
 //! explorer's homepage reads instead of probing `hypotheses`/`kf_state`
 //! once per branch), and `archived_trajectories`. See [`schema`] for their
-//! persistence (only `observations` is WAL-logged), the split between
-//! migrated (refinery) and regenerated tables, and the tables owned by
-//! the explorer and `submit`.
+//! persistence (all WAL-logged, all created by the refinery migrations) and
+//! the tables owned by the explorer and `submit`.
 //!
 //! # Two writers
 //!
 //! | | `fink-fat convert` | streaming pipeline |
 //! |-|--------------------|--------------------|
 //! | `observations` | full reload | idempotent inserts, live ([`incremental`]) |
-//! | trajectory tables | full reload (`DROP` + `CREATE` + `COPY`) | nightly atomic swap ([`night_sync`]) |
-//! | `archived_trajectories` | full reload | idempotent inserts, with the swap |
-//! | schema | [`schema::migrate`] + [`schema::recreate_trajectory_tables`] | [`schema::prepare_schema`] |
+//! | trajectory tables | full reload (`TRUNCATE` + `COPY`) | nightly delta, or full rewrite on request ([`night_sync`]) |
+//! | `archived_trajectories` | full reload | idempotent inserts, before the nightly sync |
+//! | `fink_fat_sync_state` | recorded with the reload | recorded with each sync ([`sync_state`]) |
+//! | schema | [`schema::migrate`] | [`schema::migrate`] |
 //! | entry point | [`write_bulk_tables`] | [`incremental`], [`night_sync`] |
 //!
 //! Both build their rows with the same pure functions ([`build`]) and write
-//! them with the same `COPY` loaders ([`copy`]) and DDL scripts ([`schema`]);
-//! the trajectory tables are loaded by the same [`load_trajectory_tables`],
-//! into `public` or into the staging schema.
+//! them with the same `COPY` loaders ([`copy`]) and DDL scripts ([`schema`]).
+//! Which of delta and full rewrite a nightly sync runs is decided from
+//! `fink_fat_sync_state` ([`sync_state::plan_sync`]).
 //!
 //! # Modules
 //!
 //! | Module | Role |
 //! |--------|------|
 //! | [`rows`] | Plain row structs, no logic |
-//! | [`build`] | Pure functions turning a [`BranchCollection`] into those rows (unit-tested) |
+//! | [`build`] | Pure functions turning branches into those rows (unit-tested) |
+//! | [`delta`] | Pure computation of a night's delta against the tables (unit-tested) |
 //! | [`family`] | Dynamical-family classification stored in `dynamic_family` columns |
 //! | [`schema`] | DDL, backed by the `.sql` files of the crate's `sql/` directory |
 //! | [`mod@connect`] | [`connect()`]: opening a connection |
 //! | [`copy`] | `COPY ... FROM STDIN BINARY` loaders, one per table |
 //! | [`load`] | Bulk loads: [`write_bulk_tables`], [`load_trajectory_tables`] |
 //! | [`incremental`] | Idempotent inserts into `observations` / `archived_trajectories` |
-//! | [`night_sync`] | Staging + atomic swap of the trajectory tables |
+//! | [`night_sync`] | Nightly sync of the trajectory tables: delta, or full rewrite |
+//! | [`sync_state`] | `fink_fat_sync_state`: record of each write, delta or full rewrite |
 //! | [`error`] | [`SqlError`] |
 //!
 //! # Conventions
@@ -60,6 +62,7 @@
 //! ([`schema::drop_trajectory_constraints`] /
 //! [`schema::restore_trajectory_constraints`]) — safe because the tables
 //! are filled from scratch inside one transaction, invisible until commit.
+//! The nightly sync writes the live tables with their constraints in place.
 //!
 //! [`BranchCollection`]: fink_fat_engine::topocentric_kf::branching::BranchCollection
 
@@ -68,6 +71,7 @@
 pub mod build;
 pub mod connect;
 pub mod copy;
+pub mod delta;
 pub mod error;
 pub mod family;
 pub mod incremental;
@@ -75,6 +79,7 @@ pub mod load;
 pub mod night_sync;
 pub mod rows;
 pub mod schema;
+pub mod sync_state;
 
 pub use connect::connect;
 pub use error::SqlError;
