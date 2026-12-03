@@ -11,7 +11,9 @@
 //!   sibling that is fsynced, then renamed over the target, and the parent
 //!   directory is fsynced so the rename itself survives a crash. At any
 //!   instant the target holds either the previous snapshot or the new one,
-//!   complete.
+//!   complete;
+//! * **starting a run** ([`load_or_start`]) draws the run's [`RunId`] and
+//!   persists it before anything else can record it elsewhere.
 
 use std::{fs::File, io::BufWriter};
 
@@ -19,7 +21,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     topocentric_kf::branching::{
-        BranchCollection, BranchCollectionSnapshot, decode_snapshot, encode_snapshot_into,
+        BranchCollection, BranchCollectionSnapshot, RunId, decode_snapshot, encode_snapshot_into,
     },
 };
 
@@ -123,6 +125,55 @@ pub fn load_or_empty<'ctx, 'cfg>(
     })
 }
 
+/// Like [`load_or_empty`], for a process that goes on tracking: the
+/// collection always belongs to a run (see [`read_or_start`]).
+///
+/// # Arguments
+/// * `path` – Snapshot file; its directory must exist.
+/// * `kalman_context`, `engine_config` – See [`load`].
+///
+/// # Errors
+/// See [`read_or_start`].
+pub fn load_or_start<'ctx, 'cfg>(
+    path: &Utf8Path,
+    kalman_context: &'ctx KalmanContext,
+    engine_config: &'cfg EngineConfig,
+) -> Result<BranchCollection<'ctx, 'cfg>> {
+    Ok(BranchCollection::from_snapshot(
+        read_or_start(path)?,
+        kalman_context,
+        engine_config,
+    ))
+}
+
+/// The snapshot at `path`, sure to carry a [`RunId`].
+///
+/// A snapshot that has one keeps it. Otherwise (no snapshot yet: a new
+/// run; or one written before the run was persisted) a fresh one is drawn
+/// ([`new_run_id`]) and the snapshot is written **at once**, before the
+/// caller can publish the collection anywhere: a run id recorded in the
+/// database but lost by a crash would make the next start look like
+/// another run.
+///
+/// # Errors
+/// See [`read`] (except for a missing file) and [`write()`].
+pub fn read_or_start(path: &Utf8Path) -> Result<BranchCollectionSnapshot> {
+    let mut snapshot =
+        read_if_exists(path)?.unwrap_or_else(|| BranchCollection::empty().to_snapshot());
+    if snapshot.run_id.is_none() {
+        let run_id = new_run_id();
+        snapshot.run_id = Some(run_id);
+        write(path, &snapshot)?;
+        tracing::info!(%run_id, "tracking run identified");
+    }
+    Ok(snapshot)
+}
+
+/// Draw the [`RunId`] of a new tracking run: a random UUID v4.
+pub fn new_run_id() -> RunId {
+    RunId(uuid::Uuid::new_v4().as_u128())
+}
+
 /// Durably persist `collection` to `path` ([`BranchCollection::to_snapshot`],
 /// then [`write()`]).
 ///
@@ -177,6 +228,7 @@ mod tests {
                 next_lineage_id: 77,
             },
             last_closed_night_id: Some(60_312),
+            run_id: Some(RunId(0xfeed)),
         }
     }
 
@@ -189,6 +241,7 @@ mod tests {
         assert_eq!(a.current_step, b.current_step);
         assert_eq!(a.ids, b.ids);
         assert_eq!(a.last_closed_night_id, b.last_closed_night_id);
+        assert_eq!(a.run_id, b.run_id);
     }
 
     #[test]
@@ -300,6 +353,49 @@ mod tests {
         };
         let message = err.to_string();
         assert!(message.contains(path.as_str()), "{message}");
+    }
+
+    #[test]
+    fn a_new_run_is_identified_and_persisted_at_once() {
+        let dir = TempDir::new().unwrap();
+        let path = snapshot_path(&dir);
+
+        let started = read_or_start(&path).unwrap();
+        let run_id = started.run_id.expect("a run id");
+        assert_eq!(started.ids, IdCounters::default());
+        assert_eq!(read(&path).unwrap().run_id, Some(run_id), "persisted");
+
+        let resumed = read_or_start(&path).unwrap();
+        assert_eq!(resumed.run_id, Some(run_id), "kept across restarts");
+    }
+
+    #[test]
+    fn a_snapshot_without_a_run_gets_one_and_keeps_its_state() {
+        let dir = TempDir::new().unwrap();
+        let path = snapshot_path(&dir);
+        let mut legacy = sample_snapshot();
+        legacy.run_id = None;
+        write(&path, &legacy).unwrap();
+
+        let started = read_or_start(&path).unwrap();
+        assert!(started.run_id.is_some());
+        let mut expected = legacy;
+        expected.run_id = started.run_id;
+        assert_same(&read(&path).unwrap(), &expected);
+    }
+
+    #[test]
+    fn two_runs_get_different_ids() {
+        assert_ne!(new_run_id(), new_run_id());
+    }
+
+    #[test]
+    fn a_damaged_snapshot_is_not_replaced_by_a_new_run() {
+        let dir = TempDir::new().unwrap();
+        let path = snapshot_path(&dir);
+        std::fs::write(&path, b"FFATSNAP").unwrap();
+        assert!(read_or_start(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"FFATSNAP");
     }
 
     #[test]

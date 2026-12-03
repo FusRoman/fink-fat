@@ -36,6 +36,15 @@
 --    notice a change (`sync_generation`), what `fink-fat db resync` sets
 --    (`resync_requested`) and summary counts. Its `last_synced_night` is
 --    cleared, so the next sync fills the tables recreated in 1.
+-- 4. A delta trusts that a `branch_id` names the same branch in the tables
+--    and in the engine, which holds only within one tracking run (a run
+--    restarted from an empty storage hands out the same ids again).
+--    `fink_fat_sync_state` records the run and its id counters, so the
+--    stream refuses to sync another run; `fink-fat db adopt-run` sets
+--    `reset_requested` to make it take the tables over. Such a reset unlinks
+--    the explorer's history from the previous run's branches (`branch_id`
+--    set to NULL, see 5.).
+-- 5. `skybot_obs_status.branch_id` becomes nullable for that reason.
 
 -- Lock/statement limits (SET LOCAL: they hold until the end of the
 -- migration transaction). statement_timeout = 0 (no limit) on purpose:
@@ -476,3 +485,52 @@ COMMENT ON COLUMN fink_fat_sync_state.n_lineages IS
 
 COMMENT ON COLUMN fink_fat_sync_state.n_archived IS
 'Rows of `archived_trajectories` after that write.';
+
+-- ==========================================================================
+-- 4. Run identity
+-- ==========================================================================
+
+ALTER TABLE fink_fat_sync_state
+ADD COLUMN run_id UUID,
+ADD COLUMN next_branch_id BIGINT,
+ADD COLUMN next_lineage_id BIGINT,
+ADD COLUMN reset_requested BOOLEAN NOT NULL DEFAULT FALSE;
+
+COMMENT ON COLUMN fink_fat_sync_state.run_id IS
+'Tracking run (random UUID drawn when the engine started from an empty storage) whose '
+'branches the trajectory tables hold. NULL until a run writes them, or after a convert of a '
+'snapshot older than run ids: the next sync then adopts its run.';
+
+COMMENT ON COLUMN fink_fat_sync_state.next_branch_id IS
+'Next branch id the engine would hand out after that write. A sync from the same run with a '
+'lower value comes from an older snapshot, and is refused.';
+
+COMMENT ON COLUMN fink_fat_sync_state.next_lineage_id IS
+'Next lineage id the engine would hand out after that write (see next_branch_id).';
+
+COMMENT ON COLUMN fink_fat_sync_state.reset_requested IS
+'Set by `fink-fat db adopt-run`: if the next sync comes from another run (or an older '
+'snapshot), it resets the engine tables to that run instead of refusing; cleared by every '
+'write.';
+
+-- ==========================================================================
+-- 5. Explorer history after a run reset
+-- ==========================================================================
+
+ALTER TABLE skybot_obs_status ALTER COLUMN branch_id DROP NOT NULL;
+
+COMMENT ON COLUMN skybot_obs_status.branch_id IS
+'Branch the observation was checked for (branches.branch_id, by value); NULL once the engine '
+'tables were reset to another run (`fink-fat db adopt-run`).';
+
+COMMENT ON COLUMN orbit_fits.branch_id IS
+'Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits '
+'existed, or once the engine tables were reset to another run (`fink-fat db adopt-run`).';
+
+COMMENT ON COLUMN cnd_queries.branch_id IS
+'Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables '
+'were reset to another run (`fink-fat db adopt-run`).';
+
+COMMENT ON COLUMN mpc_submissions.branch_id IS
+'Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to '
+'another run (`fink-fat db adopt-run`).';

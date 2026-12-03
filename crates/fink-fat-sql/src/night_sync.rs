@@ -1,5 +1,6 @@
 //! Nightly sync of the 6 trajectory tables, for the streaming pipeline: by
 //! **delta** in the common case, by a **full rewrite** when one was
+//! requested, by a **reset** to another tracking run when that was
 //! requested ([`crate::sync_state::plan_sync`]).
 //!
 //! # Why a delta
@@ -35,9 +36,20 @@
 //! sync. It writes the whole tables to the WAL and leaves their previous
 //! rows dead until autovacuum reclaims them: a recourse, not a routine.
 //!
+//! # Reset to another run ([`reset_to_run`])
+//!
+//! A sync from an engine that does not continue the run the tables hold is
+//! refused (see [`crate::sync_state`]). Once `fink-fat db adopt-run`
+//! requested it, the next such sync takes the engine tables over, in one
+//! transaction: the 6 trajectory tables and `archived_trajectories` are
+//! rewritten with the engine's run (its live branches, its whole archive),
+//! and the explorer's history is unlinked from the previous run's branches
+//! ([`detach_explorer_history`]). `observations` is kept: an alert is the
+//! same whatever run tracked it.
+//!
 //! # Readers
 //!
-//! Postgres' MVCC makes either transaction atomic for readers: the explorer
+//! Postgres' MVCC makes each of these transactions atomic for readers: the explorer
 //! sees the tables before or after the sync, never in between. Deletes,
 //! `COPY` and updates only take row-level locks, compatible with its
 //! `SELECT`s: no wait, no retry.
@@ -61,8 +73,10 @@ use postgres::{Client, GenericClient};
 use crate::{
     SqlError,
     build::{ObsIndex, TrajectoryRows},
+    copy::copy_archived_trajectories,
     delta::{AncestorFields, DbBranchIndex, NightDelta},
     load::copy_trajectory_rows,
+    rows::ArchivedRow,
     sync_state::{self, SyncRecord},
 };
 
@@ -84,6 +98,15 @@ const DELETE_REMOVED_BRANCHES: [&str; 6] = [
 const DELETE_ALL_BRANCHES: &str = "DELETE FROM branch_best_state; DELETE FROM kf_state; \
      DELETE FROM hypotheses; DELETE FROM branch_observations; DELETE FROM kf_bank; \
      DELETE FROM branches;";
+
+/// Unlinks the explorer's history from the branches of the previous run
+/// (see [`detach_explorer_history`]).
+const DETACH_EXPLORER_HISTORY: &str = "\
+     UPDATE orbit_fits SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     UPDATE cnd_queries SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     UPDATE mpc_submissions SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     UPDATE skybot_obs_status SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     DELETE FROM orbit_fit_failures;";
 
 /// Limits of a sync transaction (`SET LOCAL`: until its end). A long explorer
 /// query must not make the sync queue forever (every query arriving after it
@@ -174,7 +197,7 @@ pub fn read_branch_index(client: &mut impl GenericClient) -> Result<DbBranchInde
 }
 
 /// Write `delta` to the trajectory tables and record the sync, in one
-/// transaction (see the [module doc](self#steps)).
+/// transaction (see the [module doc](self#delta-apply_night_delta)).
 ///
 /// # Arguments
 ///
@@ -202,11 +225,7 @@ pub fn apply_night_delta<T>(
     record: &SyncRecord,
 ) -> Result<DeltaCounts, SqlError> {
     let mut transaction = client.transaction()?;
-    // A long explorer query must not make the sync queue forever (every
-    // query arriving after it would queue too); the COPYs of a large
-    // night legitimately run long.
-    transaction
-        .batch_execute("SET LOCAL lock_timeout = '1min'; SET LOCAL statement_timeout = 0;")?;
+    transaction.batch_execute(SYNC_LIMITS)?;
 
     if !delta.removed.is_empty() {
         for statement in DELETE_REMOVED_BRANCHES {
@@ -266,5 +285,70 @@ pub fn rewrite_trajectory_tables(
     copy_trajectory_rows(&mut transaction, rows, &ProgressBar::hidden())?;
     sync_state::record_sync(&mut transaction, record)?;
     transaction.commit()?;
+    Ok(())
+}
+
+/// Reset the engine tables to another tracking run and record the sync, in
+/// one transaction (see the
+/// [module doc](self#reset-to-another-run-reset_to_run)).
+///
+/// # Arguments
+///
+/// * `client` — a connection, not in a transaction.
+/// * `rows` — the rows of every live branch of the engine
+///   ([`TrajectoryRows::build`]).
+/// * `archived` — the rows of the run's whole archive
+///   ([`crate::build::build_archived_rows`]).
+/// * `record` — what to record in `fink_fat_sync_state`: the new run
+///   (clears the reset request).
+///
+/// # Errors
+///
+/// [`SqlError::Postgres`] when a statement fails (see
+/// [`rewrite_trajectory_tables`]). The transaction is then dropped: nothing
+/// changes, and the reset stays requested.
+pub fn reset_to_run(
+    client: &mut Client,
+    rows: &TrajectoryRows,
+    archived: &[ArchivedRow],
+    record: &SyncRecord,
+) -> Result<(), SqlError> {
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute(SYNC_LIMITS)?;
+    transaction.batch_execute(DELETE_ALL_BRANCHES)?;
+    transaction.batch_execute("DELETE FROM archived_trajectories;")?;
+    detach_explorer_history(&mut transaction)?;
+    copy_trajectory_rows(&mut transaction, rows, &ProgressBar::hidden())?;
+    copy_archived_trajectories(
+        &mut transaction,
+        "archived_trajectories",
+        archived,
+        &ProgressBar::hidden(),
+    )?;
+    sync_state::record_sync(&mut transaction, record)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+/// Unlink the explorer's history from the branches the engine tables held,
+/// before they are replaced by those of another run (whose `branch_id`s
+/// name other branches).
+///
+/// * `orbit_fits`, `cnd_queries`, `mpc_submissions`, `skybot_obs_status`:
+///   `branch_id` set to `NULL`. The rows stay, still found by
+///   `lineage_designation` (derived from the observations, not from an
+///   id) or by `obs_id`.
+/// * `orbit_fit_failures`: emptied — its rows mean nothing without their
+///   branch; a failed fit is attempted again.
+///
+/// # Arguments
+///
+/// * `client` — the transaction of the reset.
+///
+/// # Errors
+///
+/// [`SqlError::Postgres`] on statement failure.
+pub fn detach_explorer_history(client: &mut impl GenericClient) -> Result<(), SqlError> {
+    client.batch_execute(DETACH_EXPLORER_HISTORY)?;
     Ok(())
 }

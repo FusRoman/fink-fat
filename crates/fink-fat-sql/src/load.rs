@@ -10,10 +10,10 @@ use postgres::Transaction;
 use crate::{
     SqlError,
     build::{self, TrajectoryRows},
-    copy, delta,
+    copy, delta, night_sync,
     rows::ObservationRow,
     schema,
-    sync_state::{self, SyncRecord},
+    sync_state::{self, EngineMark, RunPosition, SyncRecord},
 };
 
 /// Empties every table `convert` loads, in one statement: the foreign keys
@@ -103,6 +103,22 @@ pub fn copy_trajectory_rows(
     Ok(())
 }
 
+/// Whether loading a snapshot of run `loaded` replaces tables that held the
+/// run `recorded` in a way the explorer's links by `branch_id` do not
+/// survive (see [`sync_state::divergence`]): another run, an older snapshot
+/// of the same one, or a snapshot without a run over tables that had one.
+/// Pure.
+fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosition>) -> bool {
+    match (recorded, loaded) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        // No night: a `convert` has none to compare.
+        (Some(recorded), Some(&run)) => {
+            sync_state::divergence(recorded, None, &EngineMark { run, night_id: 0 }).is_some()
+        }
+    }
+}
+
 /// Full reload: loads `branch_collection` and `observation_rows` into the
 /// Postgres database at `database_url`, replacing whatever the 8 loaded
 /// tables held.
@@ -118,10 +134,14 @@ pub fn copy_trajectory_rows(
 /// 4. Load the trajectory tables ([`load_trajectory_tables`]).
 /// 5. `COPY` `archived_trajectories`.
 /// 6. Rebuild `observations`' index and `ANALYZE` the two remaining tables.
-/// 7. Record the load in `fink_fat_sync_state` ([`sync_state::record_sync`],
-///    no synced night): the explorer sees a new `sync_generation`.
+/// 7. If the snapshot does not continue the run the tables held
+///    ([`sync_state::divergence`]), unlink the explorer's history from the
+///    replaced branches ([`night_sync::detach_explorer_history`]).
+/// 8. Record the load in `fink_fat_sync_state` ([`sync_state::record_sync`],
+///    no synced night, the snapshot's run): the explorer sees a new
+///    `sync_generation`.
 ///
-/// Steps 1 – 7 run in a single transaction: a failure partway through
+/// Steps 1 – 8 run in a single transaction: a failure partway through
 /// leaves the previous contents untouched; a migration applied by step 0
 /// stays applied. The explorer's reads of these tables wait for the commit
 /// (`TRUNCATE` holds `ACCESS EXCLUSIVE`).
@@ -198,13 +218,25 @@ pub fn write_bulk_tables(
     schema::restore_observations_indexes(&mut transaction)?;
     schema::analyze_observation_and_archive_tables(&mut transaction)?;
 
-    // 7. No synced night: the stream's next sync applies a delta from here.
+    // 7.
+    let run = branch_collection.run_id.map(|run_id| RunPosition {
+        run_id,
+        ids: branch_collection.ids,
+    });
+    let recorded = sync_state::read_sync_state(&mut transaction)?.and_then(|state| state.run);
+    if replaces_another_run(recorded.as_ref(), run.as_ref()) {
+        pb.println("Unlinking the explorer's history from the previous run's branches...");
+        night_sync::detach_explorer_history(&mut transaction)?;
+    }
+
+    // 8. No synced night: the stream's next sync applies a delta from here.
     sync_state::record_sync(
         &mut transaction,
         &SyncRecord {
             last_synced_night: None,
             n_branches: trajectory_rows.branches.len() as i64,
             n_lineages: delta::lineage_count(&branch_collection.branches) as i64,
+            run,
         },
     )?;
 
@@ -212,4 +244,39 @@ pub fn write_bulk_tables(
     transaction.commit()?;
     pb.finish_with_message("SQL export complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use fink_fat_engine::topocentric_kf::branching::{IdCounters, RunId};
+
+    use super::*;
+
+    fn position(run_id: u128, next_branch_id: u64) -> RunPosition {
+        RunPosition {
+            run_id: RunId(run_id),
+            ids: IdCounters {
+                next_branch_id,
+                next_lineage_id: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn only_a_load_from_another_run_unlinks_the_explorer_history() {
+        let recorded = position(1, 10);
+        assert!(!replaces_another_run(None, Some(&recorded)), "fresh tables");
+        assert!(!replaces_another_run(None, None));
+        assert!(!replaces_another_run(Some(&recorded), Some(&recorded)));
+        assert!(!replaces_another_run(
+            Some(&recorded),
+            Some(&position(1, 20))
+        ));
+        assert!(replaces_another_run(
+            Some(&recorded),
+            Some(&position(2, 20))
+        ));
+        assert!(replaces_another_run(Some(&recorded), Some(&position(1, 5))));
+        assert!(replaces_another_run(Some(&recorded), None));
+    }
 }

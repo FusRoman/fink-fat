@@ -9,8 +9,8 @@
 //!
 //! * [`a_replay_publishes_what_convert_would_load`]: a replay with a
 //!   database leaves the 8 tables with exactly the content `convert` loads
-//!   from the same snapshot, archive and observations, the swap's private
-//!   schemas empty and the indexes / foreign keys under their usual names.
+//!   from the same snapshot, archive and observations, with the indexes /
+//!   foreign keys under their usual names.
 //! * [`a_database_outage_is_caught_up_at_restart`]: a replay against an
 //!   unreachable server keeps everything in the outbox; a restart with the
 //!   server back publishes all of it.
@@ -20,6 +20,14 @@
 //! * [`a_delta_repairs_diverging_tables`]: tables tampered with (a branch
 //!   missing, a branch too many, an anchor changed) are brought back to the
 //!   engine's state by one delta.
+//! * [`a_restarted_tracker_is_refused_until_it_adopts_the_database`] — the
+//!   tracker started again from an empty storage (another run, same ids)
+//!   cannot sync over the tables of the previous run; after `fink-fat db
+//!   adopt-run` it resets them to its run and unlinks the explorer's
+//!   history.
+//! * [`an_older_snapshot_of_the_run_is_refused`]: a collection behind the
+//!   tables (an older snapshot of the same run) is refused, then reset on
+//!   request.
 //! * [`incremental_inserts_are_idempotent`].
 //! * [`db_status_and_migrate_report_the_schema`]: the `fink-fat db` commands.
 
@@ -36,7 +44,7 @@ use fink_fat_ades::model::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_
 use fink_fat_engine::engine_config::kalman_context::KalmanContext;
 use fink_fat_engine::{
     engine_config::EngineConfig,
-    topocentric_kf::branching::{Branch, BranchCollection},
+    topocentric_kf::branching::{Branch, BranchCollection, RunId},
 };
 use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::{
@@ -45,12 +53,12 @@ use fink_fat_sql::{
     delta, incremental,
     night_sync::{self, DeltaCounts},
     rows::ObservationRow,
-    sync_state::{self, SyncRecord},
+    sync_state::{self, Divergence, RunPosition, SyncRecord},
     write_bulk_tables,
 };
 use fink_fat_stream::{
     AlertRecord, DatabaseConfig, Driver, DriverConfig, DriverStats, ReplaySource, StreamPaths,
-    sink::{FlushOutcome, SqlSink, SyncKind, SyncOutcome},
+    sink::{FlushOutcome, SinkFailure, SqlSink, SyncKind, SyncOutcome},
 };
 use photom::{
     NightId,
@@ -91,14 +99,14 @@ fn connect() -> Client {
     Client::connect(&database_url(), NoTls).expect("connect to the test Postgres")
 }
 
-/// Drop every table the migrations create, so each test
+/// Drop the tables the migrations create (all those these tests write), so each test
 /// starts from an empty database.
 fn reset_database(client: &mut Client) {
     client
         .batch_execute(
             "DROP TABLE IF EXISTS branch_best_state, kf_state, hypotheses, branch_observations,
                  kf_bank, branches, archived_trajectories, observations, fink_fat_sync_state,
-                 refinery_schema_history
+                 orbit_fit_failures, skybot_obs_status, refinery_schema_history
                  CASCADE;",
         )
         .expect("reset the test database");
@@ -340,6 +348,11 @@ fn a_replay_publishes_what_convert_would_load() {
     assert_eq!(state.last_synced_night, None);
     assert_eq!(state.sync_generation, stats.n_nights_synced as i64 + 1);
     assert!(!state.resync_requested);
+    assert_eq!(
+        state.run,
+        Some(run_position(&collection)),
+        "the snapshot's run"
+    );
 }
 
 /// Digest of each trajectory table (see [`digest`]): every column.
@@ -412,6 +425,41 @@ fn publish_observations(sink: &mut SqlSink, obs_dataset: &ObsDataset, night_id: 
     );
 }
 
+/// A new run's empty collection, as `snapshot::load_or_start` gives it.
+fn new_run<'a>() -> BranchCollection<'a, 'a> {
+    BranchCollection {
+        run_id: Some(snapshot::new_run_id()),
+        ..BranchCollection::empty()
+    }
+}
+
+/// The run and counters of `collection`, as a sync records them.
+fn run_position(collection: &BranchCollection<'_, '_>) -> RunPosition {
+    RunPosition {
+        run_id: collection.run_id.expect("a collection of a run"),
+        ids: collection.ids,
+    }
+}
+
+/// The run recorded in `fink_fat_sync_state`.
+fn recorded_run(client: &mut Client) -> Option<RunPosition> {
+    sync_state::read_sync_state(client)
+        .expect("sync state")
+        .and_then(|state| state.run)
+}
+
+/// A sink on the test database, with the outbox and archive log of
+/// `config`'s storage.
+fn open_sink(config: &EngineConfig) -> SqlSink {
+    let paths = StreamPaths::under(config);
+    SqlSink::open(
+        &database(&database_url()),
+        &paths.sql_outbox,
+        &paths.archive,
+    )
+    .expect("open the sink")
+}
+
 /// Sync `collection` through `sink`; how it was synced.
 fn sync(sink: &mut SqlSink, collection: &BranchCollection<'_, '_>) -> SyncKind {
     match sink.sync_night(collection) {
@@ -429,14 +477,10 @@ fn nightly_deltas_match_full_rewrites() {
         .expect("load the ephemeris");
     let mut client = connect();
     reset_database(&mut client);
-    let mut sink = SqlSink::open(
-        &database(&database_url()),
-        &StreamPaths::under(&config).sql_outbox,
-    )
-    .expect("open the sink");
+    let mut sink = open_sink(&config);
 
     let mut totals = DeltaCounts::default();
-    let mut collection = BranchCollection::empty();
+    let mut collection = new_run();
     for &night_id in &night_ids {
         collection = advance(collection, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
@@ -488,6 +532,7 @@ fn nightly_deltas_match_full_rewrites() {
         count(&mut client, "SELECT n_lineages FROM fink_fat_sync_state"),
         delta::lineage_count(&collection.branches) as i64
     );
+    assert_eq!(state.run, Some(run_position(&collection)));
     for table in TRAJECTORY_TABLES {
         assert_eq!(
             count(
@@ -512,13 +557,9 @@ fn a_delta_repairs_diverging_tables() {
         .expect("load the ephemeris");
     let mut client = connect();
     reset_database(&mut client);
-    let mut sink = SqlSink::open(
-        &database(&database_url()),
-        &StreamPaths::under(&config).sql_outbox,
-    )
-    .expect("open the sink");
+    let mut sink = open_sink(&config);
 
-    let mut collection = BranchCollection::empty();
+    let mut collection = new_run();
     for &night_id in night_ids.iter().take(3) {
         collection = advance(collection, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
@@ -581,6 +622,7 @@ fn a_delta_repairs_diverging_tables() {
         last_synced_night: collection.last_closed_night_id.map(|n| i64::from(n.0)),
         n_branches: collection.branches.len() as i64,
         n_lineages: delta::lineage_count(&collection.branches) as i64,
+        run: Some(run_position(&collection)),
     };
     let counts = night_sync::apply_night_delta(&mut client, &delta, &rows, &record).expect("apply");
     assert_eq!(
@@ -592,6 +634,167 @@ fn a_delta_repairs_diverging_tables() {
         }
     );
     assert_eq!(trajectory_digests(&mut client), reference);
+}
+
+/// `(branch_id, lineage_designation, obs_id)` of one observation of a live
+/// branch in the tables.
+fn some_branch_observation(client: &mut Client) -> (i64, String, i64) {
+    let row = client
+        .query_one(
+            "SELECT b.branch_id, b.lineage_designation, bo.obs_id \
+             FROM branches b JOIN branch_observations bo USING (branch_id) \
+             ORDER BY b.branch_id, bo.obs_id LIMIT 1",
+            &[],
+        )
+        .expect("a branch observation");
+    (row.get(0), row.get(1), row.get(2))
+}
+
+/// Explorer history about the branch of `(branch_id, lineage_designation,
+/// obs_id)`: a failed fit and a SkyBoT check, both linked by `branch_id`.
+fn record_explorer_history(client: &mut Client, (branch_id, lineage, obs_id): &(i64, String, i64)) {
+    client
+        .execute(
+            "INSERT INTO orbit_fit_failures (branch_id) VALUES ($1)",
+            &[branch_id],
+        )
+        .expect("record a failed fit");
+    client
+        .execute(
+            "INSERT INTO skybot_obs_status \
+                 (obs_id, lineage_designation, branch_id, checked_at, radius_arcsec, hits) \
+             VALUES ($1, $2, $3, now(), 10.0, '[]'::jsonb)",
+            &[obs_id, lineage, branch_id],
+        )
+        .expect("record a SkyBoT check");
+}
+
+#[test]
+fn a_restarted_tracker_is_refused_until_it_adopts_the_database() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, obs_dataset, _) = load_fixture();
+    let alerts = synthetic_alerts(&obs_dataset);
+    let mut client = connect();
+    reset_database(&mut client);
+
+    // A first run publishes, and the explorer builds on its branches.
+    let first_config = engine_config(&storage_dir(&tmp, "first_run"));
+    let first = replay(alerts.clone(), database(&database_url()), &first_config);
+    assert_eq!(first.n_sync_failures, 0);
+    let first_run = recorded_run(&mut client).expect("the first run is recorded");
+    let linked = some_branch_observation(&mut client);
+    record_explorer_history(&mut client, &linked);
+    let published = trajectory_digests(&mut client);
+
+    // The same alerts, the storage started again from scratch: the engine
+    // is deterministic, so this run hands out the very same ids — only its
+    // run id tells it from the first.
+    let second_config = engine_config(&storage_dir(&tmp, "second_run"));
+    let refused = replay(alerts.clone(), database(&database_url()), &second_config);
+    assert!(refused.n_nights_closed > 0);
+    assert_eq!(refused.n_nights_synced, 0, "every sync is refused");
+    assert_eq!(refused.n_sync_failures, refused.n_nights_closed);
+    assert_eq!(
+        trajectory_digests(&mut client),
+        published,
+        "tables untouched"
+    );
+    assert_eq!(recorded_run(&mut client), Some(first_run));
+    assert_eq!(
+        count(&mut client, "SELECT count(*) FROM orbit_fit_failures"),
+        1,
+        "the explorer's history stays linked"
+    );
+
+    // Adopt: the next start resets the engine tables to the second run.
+    fink_fat_db(&["adopt-run"]);
+    let adopted = replay(Vec::new(), database(&database_url()), &second_config);
+    assert_eq!(adopted.n_nights_synced, 1);
+    assert_eq!(adopted.n_sync_failures, 0);
+
+    let ctx = fink_fat_io::ephem::build_kalman_context(&second_config.kalman_shared_context)
+        .expect("load the ephemeris");
+    let collection = final_collection(&ctx, &second_config);
+    let second_run = run_position(&collection);
+    assert_ne!(second_run.run_id, first_run.run_id);
+    let state = sync_state::read_sync_state(&mut client)
+        .expect("sync state")
+        .expect("a record");
+    assert_eq!(state.run, Some(second_run));
+    assert!(!state.reset_requested, "the reset clears its request");
+
+    // The explorer's history is unlinked from the first run's branches.
+    assert_eq!(
+        count(&mut client, "SELECT count(*) FROM orbit_fit_failures"),
+        0
+    );
+    assert_eq!(
+        count(
+            &mut client,
+            "SELECT count(*) FROM skybot_obs_status WHERE branch_id IS NULL"
+        ),
+        1,
+        "the SkyBoT check is kept, unlinked"
+    );
+
+    // The engine tables are those `convert` loads from the second run.
+    let reset: Vec<_> = TABLES.iter().map(|t| digest(&mut client, t)).collect();
+    let observations = observation_rows(&mut client);
+    write_bulk_tables(&collection, &observations, &database_url()).expect("convert");
+    let converted: Vec<_> = TABLES.iter().map(|t| digest(&mut client, t)).collect();
+    for ((table, reset), converted) in TABLES.iter().zip(&reset).zip(&converted) {
+        assert_eq!(reset, converted, "table {table}: reset vs convert");
+    }
+}
+
+#[test]
+fn an_older_snapshot_of_the_run_is_refused() {
+    let _database = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp, obs_dataset, night_ids) = load_fixture();
+    let config = engine_config(&storage_dir(&tmp, "older"));
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
+    let mut client = connect();
+    reset_database(&mut client);
+    let mut sink = open_sink(&config);
+
+    let [first, second, ..] = night_ids.as_slice() else {
+        panic!("the fixture must have two nights");
+    };
+    let older = advance(new_run(), &obs_dataset, *first, &config, &ctx);
+    publish_observations(&mut sink, &obs_dataset, *first);
+    sync(&mut sink, &older);
+    let newer = advance(older.clone(), &obs_dataset, *second, &config, &ctx);
+    publish_observations(&mut sink, &obs_dataset, *second);
+    sync(&mut sink, &newer);
+    let published = trajectory_digests(&mut client);
+
+    // The older state of the same run: refused, nothing written.
+    match sink.sync_night(&older) {
+        SyncOutcome::Failed(SinkFailure::Diverged(Divergence::OlderSnapshot { .. })) => {}
+        other => panic!("an older snapshot must be refused, got {other:?}"),
+    }
+    assert_eq!(trajectory_digests(&mut client), published);
+    assert_eq!(recorded_run(&mut client), Some(run_position(&newer)));
+
+    // Another run, too.
+    let other_run = BranchCollection {
+        run_id: Some(RunId(newer.run_id.expect("a run").0 ^ 1)),
+        ..newer.clone()
+    };
+    match sink.sync_night(&other_run) {
+        SyncOutcome::Failed(SinkFailure::Diverged(Divergence::OtherRun { .. })) => {}
+        other => panic!("another run must be refused, got {other:?}"),
+    }
+
+    // On request, the older state is reset to.
+    sync_state::request_reset(&mut client).expect("request a reset");
+    assert_eq!(sync(&mut sink, &older), SyncKind::Reset);
+    assert_eq!(recorded_run(&mut client), Some(run_position(&older)));
+    assert_eq!(
+        count(&mut client, "SELECT count(*) FROM branches"),
+        older.branches.len() as i64
+    );
 }
 
 #[test]

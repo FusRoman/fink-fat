@@ -54,6 +54,7 @@ use crate::{
         ArchivedTrajectory, Branch, BranchSnapshot,
         night_session::{IdCounters, NightSession},
         orchestrate::{GateRecord, OrchestrateEvent},
+        run_id::RunId,
         visit::group_observations_into_visits,
     },
 };
@@ -73,7 +74,8 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FFATSNAP";
 ///
 /// * `0` — legacy, header-less file (implicit; never written any more).
 /// * `1` — header, plus persisted [`IdCounters`] and last closed night.
-pub const SNAPSHOT_VERSION: u32 = 1;
+/// * `2` — plus the [`RunId`].
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// Byte length of the snapshot header: magic, version, padding.
 pub const SNAPSHOT_HEADER_LEN: usize = 16;
@@ -151,6 +153,10 @@ pub struct BranchCollection<'state_lf, 'bank_config> {
     /// handed out twice across nights or process restarts (see
     /// [`IdCounters`]).
     pub ids: IdCounters,
+    /// The run these ids belong to (see [`RunId`]); `None` for a
+    /// collection built by hand or read from a snapshot older than format
+    /// `2`. Carried unchanged through every night.
+    pub run_id: Option<RunId>,
     /// Last night advanced with a known [`NightId`]; `None` for a fresh
     /// collection, a legacy snapshot, or when no night was ever named. A
     /// night at or before it is refused by [`NightSession::begin`] (see
@@ -203,6 +209,19 @@ pub struct BranchCollectionSnapshot {
     pub ids: IdCounters,
     /// See [`BranchCollection::last_closed_night_id`], as its raw `u32`.
     pub last_closed_night_id: Option<u32>,
+    /// See [`BranchCollection::run_id`].
+    pub run_id: Option<RunId>,
+}
+
+/// Payload of a format-`1` snapshot, kept only to read files written
+/// before the [`RunId`] was persisted.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct BranchCollectionSnapshotV1 {
+    branches: Vec<BranchSnapshot>,
+    last_night_consumed_then_pruned_ids: HashSet<ObsId>,
+    current_step: usize,
+    ids: IdCounters,
+    last_closed_night_id: Option<u32>,
 }
 
 /// Payload of a legacy, header-less snapshot (format `0`), kept only to read
@@ -226,6 +245,22 @@ impl From<BranchCollectionSnapshotV0> for BranchCollectionSnapshot {
             current_step: legacy.current_step,
             ids,
             last_closed_night_id: None,
+            run_id: None,
+        }
+    }
+}
+
+impl From<BranchCollectionSnapshotV1> for BranchCollectionSnapshot {
+    /// Upgrade a format-`1` payload: everything is kept, the run is unknown
+    /// (`fink_fat_io::snapshot::load_or_start` gives it one).
+    fn from(v1: BranchCollectionSnapshotV1) -> Self {
+        Self {
+            branches: v1.branches,
+            last_night_consumed_then_pruned_ids: v1.last_night_consumed_then_pruned_ids,
+            current_step: v1.current_step,
+            ids: v1.ids,
+            last_closed_night_id: v1.last_closed_night_id,
+            run_id: None,
         }
     }
 }
@@ -247,6 +282,12 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<BranchCollectionSnapshot, Snapsho
         } => rkyv::from_bytes::<BranchCollectionSnapshot, rkyv::rancor::Error>(
             &bytes[SNAPSHOT_HEADER_LEN..],
         )
+        .map_err(decode_err),
+        SnapshotFormat::Versioned { version: 1 } => rkyv::from_bytes::<
+            BranchCollectionSnapshotV1,
+            rkyv::rancor::Error,
+        >(&bytes[SNAPSHOT_HEADER_LEN..])
+        .map(BranchCollectionSnapshot::from)
         .map_err(decode_err),
         SnapshotFormat::Versioned { version } => Err(SnapshotError::UnsupportedVersion(version)),
         SnapshotFormat::TruncatedHeader => Err(SnapshotError::TruncatedHeader),
@@ -365,6 +406,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             current_step: self.current_step,
             ids: self.ids,
             last_closed_night_id: self.last_closed_night_id.map(u32::from),
+            run_id: self.run_id,
         }
     }
 
@@ -387,6 +429,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             last_night_gate_records: Vec::new(),
             current_step: snapshot.current_step,
             ids: snapshot.ids,
+            run_id: snapshot.run_id,
             last_closed_night_id: snapshot.last_closed_night_id.map(NightId),
             // Archived trajectories no longer round-trip through the
             // snapshot (see `BranchCollection::archived`'s doc) — a run
@@ -412,6 +455,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             last_night_gate_records: Vec::new(),
             current_step: 0,
             ids: IdCounters::default(),
+            run_id: None,
             last_closed_night_id: None,
             archived: Vec::new(),
         }
@@ -535,6 +579,7 @@ mod tests {
                 next_lineage_id: 77,
             },
             last_closed_night_id: Some(60_312),
+            run_id: Some(RunId(0xfeed)),
         }
     }
 
@@ -547,6 +592,7 @@ mod tests {
         assert_eq!(a.current_step, b.current_step);
         assert_eq!(a.ids, b.ids);
         assert_eq!(a.last_closed_night_id, b.last_closed_night_id);
+        assert_eq!(a.run_id, b.run_id);
     }
 
     #[test]
@@ -595,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_snapshot_round_trips_through_encoding() {
+    fn a_snapshot_round_trips_through_encoding() {
         let snapshot = sample_snapshot();
         let bytes = encode_snapshot_into(&snapshot, Vec::new()).unwrap();
         assert_eq!(
@@ -636,6 +682,29 @@ mod tests {
         );
         assert_eq!(upgraded.ids, IdCounters::default());
         assert_eq!(upgraded.last_closed_night_id, None);
+        assert_eq!(upgraded.run_id, None);
+    }
+
+    #[test]
+    fn v1_bytes_are_upgraded_without_a_run() {
+        let v1 = BranchCollectionSnapshotV1 {
+            branches: Vec::new(),
+            last_night_consumed_then_pruned_ids: HashSet::from([4]),
+            current_step: 5,
+            ids: IdCounters {
+                next_branch_id: 30,
+                next_lineage_id: 8,
+            },
+            last_closed_night_id: Some(61_000),
+        };
+        let mut bytes = snapshot_header(1).to_vec();
+        bytes.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&v1).unwrap());
+
+        let upgraded = decode_snapshot(&aligned(&bytes)).unwrap();
+        assert_eq!(upgraded.current_step, 5);
+        assert_eq!(upgraded.ids, v1.ids);
+        assert_eq!(upgraded.last_closed_night_id, Some(61_000));
+        assert_eq!(upgraded.run_id, None);
     }
 
     #[test]

@@ -206,6 +206,16 @@ pub enum DbCommand {
         #[arg(long, value_name = "DATABASE_URL")]
         database_url: Option<String>,
     },
+
+    /// Let the stream take the database over from another tracking run (a
+    /// storage started again from scratch, an older snapshot): its next sync
+    /// resets the engine tables to its own run and unlinks the explorer's
+    /// history from the previous one, instead of being refused
+    AdoptRun {
+        /// Postgres connection string; `$FINK_FAT_DATABASE_URL` by default
+        #[arg(long, value_name = "DATABASE_URL")]
+        database_url: Option<String>,
+    },
 }
 
 /// Command-line arguments for the `fink-fat` binary.

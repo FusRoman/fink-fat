@@ -50,6 +50,7 @@ use crate::{
             lineage_might_be_in_visit, resolve_observer_state, spawn_branches_for_lineage,
         },
         pruning::{apply_n_scan_pruning, cap_top_b_per_lineage, purge_stale_lineages},
+        run_id::RunId,
         visit::Visit,
     },
 };
@@ -171,6 +172,8 @@ pub struct NightSession<'state_lf, 'bank_config> {
     gate_records: Vec<GateRecord>,
     /// Id source for branches spawned tonight and lineages seeded at close.
     ids: IdCounters,
+    /// The run of `ids`, handed over unchanged to the closed collection.
+    run_id: Option<RunId>,
     /// Visits fed to [`Self::advance_visit`] so far.
     n_visits: usize,
     /// Of those, visits skipped because the observer state did not resolve.
@@ -227,6 +230,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             consumed_observation_ids: HashSet::new(),
             gate_records: Vec::new(),
             ids,
+            run_id: collection.run_id,
             n_visits: 0,
             n_unresolved_visits: 0,
         })
@@ -504,6 +508,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             last_night_gate_records: self.gate_records,
             current_step: self.current_step + 1,
             ids: self.ids,
+            run_id: self.run_id,
             last_closed_night_id: self.last_closed_night_id,
             archived,
         })
@@ -654,5 +659,17 @@ mod tests {
             ..BranchCollection::empty()
         };
         assert_eq!(NightSession::begin(collection, None, 0).unwrap().ids, ids);
+    }
+
+    #[test]
+    fn begin_keeps_the_run_of_the_collection() {
+        let collection = BranchCollection {
+            run_id: Some(RunId(7)),
+            ..BranchCollection::empty()
+        };
+        assert_eq!(
+            NightSession::begin(collection, None, 0).unwrap().run_id,
+            Some(RunId(7))
+        );
     }
 }

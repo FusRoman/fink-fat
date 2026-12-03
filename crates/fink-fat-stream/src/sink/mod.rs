@@ -7,7 +7,7 @@
 //! |------|------|-----|
 //! | accepted alerts → `observations` | every source batch | queued in the [`SqlOutbox`], [flushed](SqlSink::flush) idempotently when Postgres is reachable |
 //! | archived trajectories → `archived_trajectories` | every night close | same queue |
-//! | live branches → the 6 trajectory tables | every night close | [`SqlSink::sync_night`]: delta, or full rewrite on request ([`fink_fat_sql::night_sync`]) |
+//! | live branches → the 6 trajectory tables | every night close | [`SqlSink::sync_night`]: delta, or full rewrite / reset on request ([`fink_fat_sql::night_sync`]) |
 //!
 //! # Never blocking the tracker
 //!
@@ -36,6 +36,18 @@
 //!   `fink_fat_sync_state` tells whether a sync is needed, and whether a
 //!   delta is possible ([`sync_state::plan_sync`]).
 //!
+//! # Another run in the database
+//!
+//! The tables record the tracking run that wrote them. A sync from an
+//! engine that does not continue it (a storage started again from scratch,
+//! an older snapshot, another engine) is refused with
+//! [`SinkFailure::Diverged`], at every close and start-up, until `fink-fat
+//! db adopt-run` requests a reset: the next sync then resets the engine
+//! tables to this run, reading its whole archive back from the archive log
+//! ([`SyncKind::Reset`]). Meanwhile the outbox keeps being flushed: alerts
+//! are the same for every run, and the archived trajectories inserted are
+//! rewritten by the reset.
+//!
 //! # Ordering constraint
 //!
 //! `branch_observations.obs_id` references `observations(id)`: the caller
@@ -49,8 +61,9 @@ pub mod rows;
 
 use std::time::{Duration, Instant};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use fink_fat_engine::topocentric_kf::branching::{ArchivedTrajectory, Branch, BranchCollection};
+use fink_fat_io::archive;
 use fink_fat_sql::{
     SqlError,
     build::{TrajectoryRows, build_archived_rows, referenced_obs_ids},
@@ -58,7 +71,7 @@ use fink_fat_sql::{
     night_sync::{self, DeltaCounts},
     rows::ObservationRow,
     schema,
-    sync_state::{self, SyncPlan, SyncRecord},
+    sync_state::{self, Divergence, EngineMark, RunPosition, SyncPlan, SyncRecord},
 };
 use postgres::Client;
 use thiserror::Error;
@@ -89,6 +102,21 @@ pub enum SinkFailure {
     /// `branch_observations`' foreign key needs them in the database first.
     #[error("the SQL outbox is not flushed; the sync waits for the rows to reach Postgres")]
     PendingRows,
+    /// The engine does not continue the tracking run the tables hold (see
+    /// the [module doc](self#another-run-in-the-database)): nothing written.
+    #[error(
+        "{0}: trajectory tables left untouched; run `fink-fat db adopt-run` to reset them to \
+         this engine's run"
+    )]
+    Diverged(Divergence),
+    /// The collection has no run id (built by hand rather than loaded with
+    /// `fink_fat_io::snapshot::load_or_start`): its ids cannot be checked
+    /// against the tables'.
+    #[error("the collection has no tracking run id; refusing to sync it")]
+    NoRunId,
+    /// Reading the run's archive log for a reset failed.
+    #[error("cannot read the archive log for a reset: {0}")]
+    Archive(#[from] fink_fat_io::IoError),
 }
 
 impl From<postgres::Error> for SinkFailure {
@@ -128,6 +156,9 @@ pub enum SyncKind {
     /// Every row rewritten, as requested by `fink-fat db resync`
     /// ([`night_sync::rewrite_trajectory_tables`]).
     Full,
+    /// The engine tables reset to this engine's run, as requested by
+    /// `fink-fat db adopt-run` ([`night_sync::reset_to_run`]).
+    Reset,
 }
 
 /// What [`SqlSink::sync_night`] did.
@@ -153,8 +184,11 @@ pub enum SyncOutcome {
 pub struct SqlSink {
     /// Connection string, never logged.
     url: String,
-    /// Connection timeout, swap policy, backoff bounds.
+    /// Connection timeout, backoff bounds.
     config: DatabaseConfig,
+    /// The run's archive log, read back for a reset
+    /// ([`SyncKind::Reset`]).
+    archive_path: Utf8PathBuf,
     /// Rows waiting for Postgres.
     outbox: SqlOutbox,
     /// Live connection, `None` until the first attempt or after a failure.
@@ -168,14 +202,24 @@ impl SqlSink {
     /// `outbox_path` (opened — and its pending rows loaded — now). No
     /// connection is made before the first flush.
     ///
+    /// # Arguments
+    /// * `config` – The `database:` configuration.
+    /// * `outbox_path` – The SQL outbox file.
+    /// * `archive_path` – The run's archive log, only read for a reset.
+    ///
     /// # Errors
     /// No database URL configured (see [`DatabaseConfig::resolve_url`]), or
     /// the outbox cannot be opened.
-    pub fn open(config: &DatabaseConfig, outbox_path: &Utf8Path) -> Result<Self> {
+    pub fn open(
+        config: &DatabaseConfig,
+        outbox_path: &Utf8Path,
+        archive_path: &Utf8Path,
+    ) -> Result<Self> {
         let (min, max) = config.flush_backoff();
         Ok(Self {
             url: config.resolve_url()?,
             config: config.clone(),
+            archive_path: archive_path.to_owned(),
             outbox: SqlOutbox::open(outbox_path)?,
             client: None,
             backoff: Backoff::new(min, max),
@@ -270,15 +314,19 @@ impl SqlSink {
     /// 2. Rows still pending → [`SyncOutcome::Failed`] with
     ///    [`SinkFailure::PendingRows`].
     /// 3. Read `fink_fat_sync_state` and choose
-    ///    ([`sync_state::plan_sync`]): already at or after the collection's
-    ///    last closed night → [`SyncOutcome::UpToDate`]; otherwise a delta,
-    ///    or a full rewrite when one was requested.
+    ///    ([`sync_state::plan_sync`]): the engine does not continue the
+    ///    recorded run → [`SinkFailure::Diverged`], or a reset if one was
+    ///    requested; already at or after the collection's last closed night
+    ///    → [`SyncOutcome::UpToDate`]; otherwise a delta, or a full rewrite
+    ///    when one was requested.
     /// 4. **Delta**: read the tables' branch index
     ///    ([`night_sync::read_branch_index`]), compute the delta
     ///    ([`delta::night_delta`]), build the rows of the created branches
     ///    and apply it ([`night_sync::apply_night_delta`]).
     ///    **Full**: build the rows of every branch and rewrite the tables
     ///    with them ([`night_sync::rewrite_trajectory_tables`]).
+    ///    **Reset**: the same, plus the run's whole archive read back from
+    ///    the archive log ([`night_sync::reset_to_run`]).
     ///
     ///    Either way, the rows are built from the `(night_id, mjd_tt)` of
     ///    the observations they reference ([`night_sync::fetch_obs_index`]),
@@ -301,8 +349,15 @@ impl SqlSink {
             return SyncOutcome::Failed(SinkFailure::PendingRows);
         }
         let started = Instant::now();
-        let synced = connect_if_needed(&mut self.client, &self.url, &self.config)
-            .and_then(|client| sync_collection(client, collection, i64::from(night_id.0)));
+        let synced =
+            connect_if_needed(&mut self.client, &self.url, &self.config).and_then(|client| {
+                sync_collection(
+                    client,
+                    collection,
+                    i64::from(night_id.0),
+                    &self.archive_path,
+                )
+            });
         match synced {
             Ok(Some((kind, n_branches))) => SyncOutcome::Synced {
                 kind,
@@ -372,15 +427,22 @@ fn sync_collection(
     client: &mut Client,
     collection: &BranchCollection<'_, '_>,
     night_id: i64,
+    archive_path: &Utf8Path,
 ) -> std::result::Result<Option<(SyncKind, usize)>, SinkFailure> {
+    let run = RunPosition {
+        run_id: collection.run_id.ok_or(SinkFailure::NoRunId)?,
+        ids: collection.ids,
+    };
     let state = sync_state::read_sync_state(client)?;
     let record = SyncRecord {
         last_synced_night: Some(night_id),
         n_branches: collection.branches.len() as i64,
         n_lineages: delta::lineage_count(&collection.branches) as i64,
+        run: Some(run),
     };
-    let kind = match sync_state::plan_sync(state.as_ref(), night_id) {
+    let kind = match sync_state::plan_sync(state.as_ref(), &EngineMark { run, night_id }) {
         SyncPlan::UpToDate => return Ok(None),
+        SyncPlan::Diverged(divergence) => return Err(SinkFailure::Diverged(divergence)),
         SyncPlan::Delta => {
             let index = night_sync::read_branch_index(client)?;
             let delta = delta::night_delta(&index, &collection.branches);
@@ -394,6 +456,13 @@ fn sync_collection(
             let rows = build_rows(client, &branches)?;
             night_sync::rewrite_trajectory_tables(client, &rows, &record)?;
             SyncKind::Full
+        }
+        SyncPlan::Reset => {
+            let branches: Vec<&Branch> = collection.branches.iter().collect();
+            let rows = build_rows(client, &branches)?;
+            let archived = build_archived_rows(&archive::read_log(archive_path)?);
+            night_sync::reset_to_run(client, &rows, &archived, &record)?;
+            SyncKind::Reset
         }
     };
     Ok(Some((kind, collection.branches.len())))

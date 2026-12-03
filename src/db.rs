@@ -9,7 +9,11 @@
 //!   the trajectory tables instead of applying a delta
 //!   ([`sync_state::request_full_resync`]). The stream holds the engine's
 //!   state, so it does the rewrite itself, at its next night close or
-//!   start-up; this command only asks for it.
+//!   start-up; this command only asks for it;
+//! * `db adopt-run` lets the stream take the database over from another
+//!   tracking run, which it otherwise refuses
+//!   ([`sync_state::request_reset`]): same principle, the stream's next sync
+//!   resets the engine tables to its run.
 
 use fink_fat_sql::{
     schema::{self, SchemaStatus},
@@ -48,6 +52,10 @@ pub fn db(command: DbCommand) -> Result<(), Box<dyn std::error::Error>> {
             sync_state::request_full_resync(&mut connect(database_url)?)?;
             println!("{RESYNC_REQUESTED}");
         }
+        DbCommand::AdoptRun { database_url } => {
+            sync_state::request_reset(&mut connect(database_url)?)?;
+            println!("{RESET_REQUESTED}");
+        }
     }
     Ok(())
 }
@@ -69,6 +77,12 @@ fn connect(database_url: Option<String>) -> Result<postgres::Client, Box<dyn std
 /// What `db resync` tells the user once the request is recorded.
 const RESYNC_REQUESTED: &str = "full resync requested: the stream's next sync \
      (night close or start-up) rewrites every row of the trajectory tables";
+
+/// What `db adopt-run` tells the user once the request is recorded.
+const RESET_REQUESTED: &str = "reset requested: if the stream's next sync (night close or \
+     start-up) comes from another tracking run, or from an older snapshot, it resets the engine \
+     tables to that run and unlinks the explorer's history from the previous one; otherwise it \
+     syncs as usual and the request is dropped";
 
 /// Display every item of a list.
 fn texts<T: ToString>(items: &[T]) -> Vec<String> {

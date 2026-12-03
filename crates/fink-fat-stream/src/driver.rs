@@ -306,7 +306,9 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// # Steps
     /// 1. Create `storage_path` if missing.
     /// 2. Load the snapshot if there is one, else start from an empty
-    ///    collection (a first run).
+    ///    collection (a first run); either way the collection belongs to a
+    ///    run, persisted before anything is published
+    ///    ([`snapshot::load_or_start`]).
     /// 3. Open the archive log in append mode (cutting a torn last batch).
     /// 4. Open the journal (cutting a torn last frame) and read its entries.
     /// 5. With a `database:` configuration: open the SQL sink (and its
@@ -339,14 +341,14 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ) -> Result<Self> {
         std::fs::create_dir_all(engine_config.storage_path())?;
         let paths = StreamPaths::under(engine_config);
-        let collection = snapshot::load_or_empty(&paths.snapshot, kalman_context, engine_config)?;
+        let collection = snapshot::load_or_start(&paths.snapshot, kalman_context, engine_config)?;
         let archive = archive::Appender::open(&paths.archive)?;
         let (journal, entries) = NightJournal::open(&paths.journal)?;
         let ingestor = Ingestor::new(config.ingest.quality_cuts, config.ingest.conversion);
         let sink = config
             .database
             .as_ref()
-            .map(|database| SqlSink::open(database, &paths.sql_outbox))
+            .map(|database| SqlSink::open(database, &paths.sql_outbox, &paths.archive))
             .transpose()?;
 
         let mut driver = Self {

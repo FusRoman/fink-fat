@@ -175,6 +175,7 @@ export FINK_FAT_DATABASE_URL=postgres://finkfat:finkfat@localhost:5432/finkfat_t
 fink-fat db status            # applied and pending migrations (--json for scripts); read-only
 fink-fat db migrate           # apply the pending ones now
 fink-fat db resync            # make the stream's next sync rewrite every trajectory row
+fink-fat db adopt-run         # let the stream take the database over from another tracking run
 ```
 
 `config check` uses the loaders of production and contacts nothing. It also lists
@@ -185,6 +186,12 @@ is optional: `stream`, `convert --format sql` and `submit` migrate when they sta
 to the trajectory tables, so the rows of the branches it keeps stay as they were
 first written. Run it when they must be recomputed (an upgrade that changes how a
 column is filled), or when the tables are suspected to diverge from the tracker.
+`db adopt-run` is for a tracker whose storage was started again from scratch (or
+restored from an older snapshot) over a database it already published to: the
+stream refuses to sync such a *tracking run* over the previous one, and logs an
+error naming this command. Once run, the stream's next sync resets the engine
+tables to its run and unlinks the explorer's history (fits, checks,
+submissions) from the previous run's branches.
 
 ### Export results
 
@@ -461,6 +468,10 @@ arrives. Until the first close, the homepage is empty.
 docker compose --profile prod down   # add -v to also delete the database
 rm -rf local_e2e/storage             # to start the tracker again from scratch
 ```
+
+Starting the tracker again from scratch while keeping the database is a new
+tracking run: its syncs are refused until `fink-fat db adopt-run` (see
+[Check a configuration, inspect the database schema](#check-a-configuration-inspect-the-database-schema) above).
 
 Every table is WAL-logged: an unclean shutdown of Postgres loses no committed
 sync. If the trajectory tables are ever suspected to diverge from the

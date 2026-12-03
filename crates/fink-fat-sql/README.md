@@ -30,7 +30,7 @@ Every table is created and evolved by the versioned migrations of
 | `kf_state` | engine | LOGGED | Kalman state of each hypothesis, with its dynamical family. |
 | `branch_best_state` | engine | LOGGED | Denormalized best-hypothesis state per branch, for the explorer homepage. |
 | `archived_trajectories` | engine | LOGGED | Closed trajectories and their final state. |
-| `fink_fat_sync_state` | engine | LOGGED | Record of the last write of the trajectory tables (nightly sync or `convert`): night, generation, pending resync request, counts. |
+| `fink_fat_sync_state` | engine | LOGGED | Record of the last write of the trajectory tables (nightly sync or `convert`): night, generation, tracking run and its id counters, pending requests, counts. |
 | `orbit_fits`, `orbit_fit_failures` | explorer | LOGGED | Orbit fits and failed fit attempts. |
 | `cnd_queries` | explorer | LOGGED | MPC near-duplicate checks. |
 | `skybot_bulk_jobs`, `skybot_obs_status` | explorer | LOGGED | Skybot cross-match jobs and per-observation results. |
@@ -69,7 +69,7 @@ documented by a `COMMENT ON COLUMN` in that same migration.
 | `src/load.rs` | `write_bulk_tables`, the full reload in one transaction, its `load_trajectory_tables`, and `copy_trajectory_rows`, which it shares with the nightly sync. |
 | `src/incremental.rs` | Idempotent inserts into `observations` and `archived_trajectories` (streaming pipeline). |
 | `src/night_sync.rs` | Nightly sync of the trajectory tables, by delta or by full rewrite, each in one transaction (streaming pipeline). |
-| `src/sync_state.rs` | `fink_fat_sync_state`: the record of each write, and the choice between delta and full rewrite. |
+| `src/sync_state.rs` | `fink_fat_sync_state`: the record of each write (with its tracking run), and the choice between delta, full rewrite, reset and refusal. |
 | `src/error.rs` | `SqlError`. |
 | `sql/**/*.sql` | The DDL itself, kept as plain SQL so it can be read, diffed, linted and run with `psql` (see [SQL scripts](#sql-scripts)). |
 | `examples/create_schema.rs` | Recreates a database and creates every table in it, without data (used to generate the schema docs, and to try the migrations on a throwaway database). |
@@ -94,10 +94,12 @@ Then a single transaction:
    foreign keys, `ANALYZE`.
 5. `COPY` `archived_trajectories`.
 6. Rebuild the index of `observations`, `ANALYZE`.
-7. Record the load in `fink_fat_sync_state` (no synced night, a new
+7. If the snapshot does not continue the run the tables held, unlink the
+   explorer's history (see [Another tracking run](#another-tracking-run)).
+8. Record the load in `fink_fat_sync_state` (no synced night, a new
    `sync_generation`), then commit.
 
-A failure at steps 1 – 7 leaves the previous contents untouched; a migration applied at step 0 stays applied.
+A failure at steps 1 – 8 leaves the previous contents untouched; a migration applied at step 0 stays applied.
 Every table is WAL-logged: the streaming pipeline updates them night after
 night, so a Postgres crash must not lose them. A full reload therefore writes
 its whole volume to the WAL too.
@@ -166,9 +168,49 @@ Like the delta, it is atomic for readers and takes only row locks, so the
 explorer keeps reading the previous rows until the commit. The deleted rows
 are left to autovacuum.
 
+### Another tracking run
+
+A delta trusts that a `branch_id` names the same branch in the tables and in
+the engine. The engine guarantees it within one **tracking run** only: a
+`RunId` drawn when it starts from an empty storage and kept in its snapshot.
+A run started again from scratch hands out the same ids again, and a run
+resumed from an older snapshot hands out again those issued after it. The
+explorer's tables (`orbit_fits`, `cnd_queries`, `mpc_submissions`,
+`skybot_obs_status`, `orbit_fit_failures`) also refer to branches by
+`branch_id`, so such a sync would silently attach their history to unrelated
+branches.
+
+So every write records the run and its id counters in `fink_fat_sync_state`
+(`run_id`, `next_branch_id`, `next_lineage_id`), and `sync_state::plan_sync`
+compares them with the engine's (`sync_state::divergence`):
+
+| Engine vs record | Plan |
+| --- | --- |
+| no run recorded (fresh tables) | delta, which records the engine's run |
+| same run, counters and night at or above the record | the usual delta / full rewrite / up to date |
+| another run | refused (`Diverged`), nothing written |
+| same run, a counter or the night below the record (older snapshot) | refused (`Diverged`), nothing written |
+| either of the two above, after `fink-fat db adopt-run` | reset (`night_sync::reset_to_run`) |
+
+The refusal is checked before anything else, a resync request included: no
+write may mix two runs. The stream logs it as an ERROR at every close and
+start-up, naming the command. A reset, in one transaction, rewrites the 6
+trajectory tables and `archived_trajectories` with the engine's run (its live
+branches, and its whole archive read back from the archive log), sets
+`branch_id` to NULL in `orbit_fits`, `cnd_queries`, `mpc_submissions` and
+`skybot_obs_status` (their rows stay, found by `lineage_designation`, derived
+from the observations), and empties `orbit_fit_failures`
+(`night_sync::detach_explorer_history`). `observations` is kept. `adopt-run`
+changes nothing while the engine continues the recorded run: the next write
+drops the request.
+
+`convert` records the run of the snapshot it loads, and unlinks the
+explorer's history the same way when that snapshot does not continue the
+recorded run.
+
 ### Readers
 
-Every write of the trajectory tables (delta, full rewrite, `convert`) increments
+Every write of the trajectory tables (delta, full rewrite, reset, `convert`) increments
 `fink_fat_sync_state.sync_generation` in its own transaction. The explorer's
 homepage compares it to decide when to rebuild its snapshot.
 

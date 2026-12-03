@@ -110,7 +110,7 @@ its source of truth:
 | --- | --- | --- |
 | accepted alerts → `observations` | every batch | queued in `sql_outbox.v2.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
 | archived trajectories → `archived_trajectories` | every night close | same queue |
-| live branches → the 6 trajectory tables | every night close | delta of the night's changes, or full rewrite on request (see `fink-fat-sql`'s README) |
+| live branches → the 6 trajectory tables | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README) |
 
 Postgres failures are logged and counted, never fatal:
 
@@ -121,7 +121,12 @@ Postgres failures are logged and counted, never fatal:
   `fink_fat_sync_state` is behind. Each sync compares the tables with the
   snapshot, so it also repairs whatever a failed one left;
 - `fink-fat db resync` makes the next sync rewrite every row of the
-  trajectory tables instead of applying a delta.
+  trajectory tables instead of applying a delta;
+- a sync from another tracking run than the one the tables hold (a storage
+  started again from scratch, an older snapshot) is refused and logged as an
+  ERROR, at every close and start-up, until `fink-fat db adopt-run`: the next
+  sync then resets the engine tables to this run, reading its whole archive
+  back from the archive log.
 
 The URL comes from `database.url` or from the `FINK_FAT_DATABASE_URL`
 environment variable, which keeps the password out of the YAML. It is never
