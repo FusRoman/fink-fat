@@ -445,7 +445,7 @@ arrives. Until the first close, the homepage is empty.
   exits at once.
 - **Database outage**: `docker compose stop db`, let the stream run (it logs
   the failures and keeps tracking), then `docker compose start db`. The
-  outbox (`sql_outbox.rkyvlog`) catches up with a backoff of up to 15 min. A
+  outbox (`sql_outbox.v2.rkyvlog`) catches up with a backoff of up to 15 min. A
   missed night swap is caught up at the next close or the next start.
 
 ### 9. Stop and clean up

@@ -131,6 +131,11 @@ tempfile = { workspace = true }
 # own obs80 parser (see `cnd_search/obs80.rs`'s tests) — same pattern as
 # `fink-fat-engine/Cargo.toml`'s dev-dependency override for the same feature.
 photom = { workspace = true, features = ["mpc_80_col"] }
+# Test-only: the reverse-search tests (`api/reverse_search_db_tests.rs`)
+# create their database with the writers' own schema (`prepare_schema`),
+# through the synchronous `postgres` client it takes.
+fink-fat-sql = { workspace = true }
+postgres = { workspace = true }
 
 [build-dependencies]
 built = { version = "0.8.1", default-features = false, features = ["cargo-lock"] }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::format_epoch::iso_utc;
 #[cfg(feature = "server")]
+use crate::survey::FinkEndpoints;
 use crate::survey::Survey;
 
 use super::alert_cutouts_glossary::AlertCutoutsGlossary;
@@ -56,19 +57,17 @@ impl AlertCutouts {
 }
 
 /// Fetch all three cutouts of one alert. `object_id`/`alert_id` are
-/// `ObservationRow::object_id`/`::id` — see `Survey::cutout_request_body` for
-/// why both are needed (ZTF's `object_id` alone only identifies the object,
-/// not a specific alert).
+/// `ObservationRow::object_id`/`::id` — see
+/// [`FinkEndpoints::cutout_request_body`] for why both are needed (ZTF's
+/// `object_id` alone only identifies the object, not a specific alert).
 #[server]
 async fn get_alert_cutouts(
-    mpc_code_obs: String,
+    survey: Survey,
     object_id: String,
     alert_id: i64,
 ) -> Result<AlertCutouts, ServerFnError> {
     use crate::get_http_client;
 
-    let survey = Survey::from_code_obs(&mpc_code_obs)
-        .ok_or_else(|| ServerFnError::new(format!("unknown observatory code: {mpc_code_obs}")))?;
     let client = get_http_client().await;
 
     let (science, template, difference) = tokio::try_join!(
@@ -120,23 +119,19 @@ struct RawLsstSource {
     snr: f64,
 }
 
-/// Best-effort real SNR for every alert of one LSST object, keyed by
-/// `diaSourceId` (== `ObservationRow::id` for LSST rows). `dia_object_id_candidate`
-/// is a *guess*: LSST's `diaObjectId` equals the `diaSourceId` of the object's
-/// very first detection, and fink-fat only ever stores each alert's own
-/// `diaSourceId` — so this only resolves real data when the guessed id
-/// actually is the object's founding alert. An empty map (guess didn't
-/// resolve) is a normal, expected outcome, not an error — callers fall back
-/// to `pogson_snr` per alert when a `diaSourceId` isn't in the map.
+/// Real SNR of every alert of one LSST object, keyed by `diaSourceId`
+/// (== `ObservationRow::id` for LSST rows).
+///
+/// Fink's `/api/v1/sources` is indexed by **`diaObjectId`** (`object_id`
+/// for LSST rows), never by `diaSourceId`. An alert missing from the map
+/// (Fink does not serve it) falls back to `pogson_snr`.
 #[server]
-async fn get_lsst_snr_map(
-    dia_object_id_candidate: String,
-) -> Result<HashMap<i64, f64>, ServerFnError> {
+async fn get_lsst_snr_map(dia_object_id: String) -> Result<HashMap<i64, f64>, ServerFnError> {
     use crate::get_http_client;
 
     let client = get_http_client().await;
     let body = serde_json::json!({
-        "diaObjectId": dia_object_id_candidate,
+        "diaObjectId": dia_object_id,
         "columns": "r:diaSourceId,r:snr",
         "output-format": "json",
     });
@@ -160,7 +155,7 @@ async fn get_lsst_snr_map(
 /// Standard photometric SNR ≈ 1.0857 / mag_err (Pogson relation between a
 /// magnitude error and the underlying flux SNR) — the only SNR source for
 /// ZTF (no `snr` field exists in its alert schema) and the fallback for LSST
-/// whenever `get_lsst_snr_map`'s guess doesn't cover a given alert.
+/// whenever `get_lsst_snr_map` doesn't cover a given alert.
 fn pogson_snr(mag_err: f64) -> f64 {
     1.0857362 / mag_err
 }
@@ -199,9 +194,9 @@ fn snr_for(obs: &ObservationRow, lsst_snr_map: &HashMap<i64, f64>) -> SnrValue {
     }
     let value = pogson_snr(obs.mag_err);
     debug_log(&format!(
-        "snr_for: obs.id={} mpc_code_obs={} NOT in lsst_snr_map ({} entries) -> pogson {value:.2} from mag_err={}",
+        "snr_for: obs.id={} survey={} NOT in lsst_snr_map ({} entries) -> pogson {value:.2} from mag_err={}",
         obs.id,
-        obs.mpc_code_obs,
+        obs.survey,
         lsst_snr_map.len(),
         obs.mag_err
     ));
@@ -211,8 +206,8 @@ fn snr_for(obs: &ObservationRow, lsst_snr_map: &HashMap<i64, f64>) -> SnrValue {
     }
 }
 
-/// Browser-console debug logging for the LSST SNR pipeline (candidate
-/// `diaObjectId` guess → `get_lsst_snr_map` outcome → per-alert lookup) — a
+/// Browser-console debug logging for the LSST SNR pipeline (`diaObjectId`s
+/// → `get_lsst_snr_map` outcome → per-alert lookup) — a
 /// no-op on the native/server build, since this only runs client-side where
 /// `web_sys::console` is actually available.
 #[cfg(target_arch = "wasm32")]
@@ -231,39 +226,21 @@ const DIFF_IMAGE_STYLE: &str = "position: absolute; top: 0; left: 0; width: 384p
                                 max-width: none; object-fit: cover; object-position: center; \
                                 image-rendering: pixelated;";
 
-/// LSST's DIA association re-clusters into a *new* `diaObjectId` every night
-/// for a fast-moving object (its spatial cross-match can't link positions
-/// across nights — bridging exactly that gap is the point of fink-fat's own
-/// tracker). So a lineage's LSST observations don't share one `diaObjectId`;
-/// they're split into one cluster per night. This groups them by a gap in
-/// `mjd_tt` and returns each cluster's earliest alert's `object_id` — per
-/// `get_lsst_snr_map`'s doc, that's the best per-cluster `diaObjectId` guess
-/// available from what fink-fat stores.
-fn cluster_lsst_dia_object_id_candidates(observations: &[ObservationRow]) -> Vec<String> {
-    /// LSST visits within one night span at most a few hours; consecutive
-    /// nights for a tracked lineage are at least ~1 day apart — comfortably
-    /// splits nights without ever splitting one.
-    const NIGHT_GAP_DAYS: f64 = 0.5;
-
-    let mut lsst: Vec<&ObservationRow> = observations
-        .iter()
-        .filter(|o| o.mpc_code_obs == "X05")
-        .collect();
-    lsst.sort_by(|a, b| a.mjd_tt.total_cmp(&b.mjd_tt));
-
-    let mut candidates = Vec::new();
-    let mut prev_mjd: Option<f64> = None;
-    for obs in lsst {
-        let starts_new_cluster = match prev_mjd {
-            Some(prev) => obs.mjd_tt - prev > NIGHT_GAP_DAYS,
-            None => true,
-        };
-        if starts_new_cluster {
-            candidates.push(obs.object_id.clone());
+/// The distinct `diaObjectId`s of a lineage's LSST observations, in order of
+/// first appearance.
+///
+/// Rubin's DIA association cannot link a fast mover's positions across
+/// nights (bridging that gap is fink-fat's own job), so one lineage usually
+/// spans several `DiaObject`s, typically one per night: Fink serves each
+/// one's sources separately.
+fn lsst_dia_object_ids(observations: &[ObservationRow]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for obs in observations.iter().filter(|o| o.survey == Survey::Lsst) {
+        if !ids.contains(&obs.object_id) {
+            ids.push(obs.object_id.clone());
         }
-        prev_mjd = Some(obs.mjd_tt);
     }
-    candidates
+    ids
 }
 
 /// Browse the Science/Template/Difference cutout stamps of a lineage's real
@@ -281,43 +258,41 @@ pub fn AlertCarousel(observations: Vec<ObservationRow>) -> Element {
     let mut cutouts_cache: Signal<HashMap<i64, Result<AlertCutouts, String>>> =
         use_signal(HashMap::new);
 
-    // One diaObjectId candidate per night (see `cluster_lsst_dia_object_id_candidates`
-    // doc — LSST assigns a fresh diaObjectId per night for a fast mover).
-    let lsst_dia_object_id_candidates = cluster_lsst_dia_object_id_candidates(&observations);
+    // Every LSST object of the lineage (usually one per night, see
+    // `lsst_dia_object_ids`).
+    let lsst_dia_object_ids = lsst_dia_object_ids(&observations);
 
     debug_log(&format!(
-        "lsst diaObjectId candidates = {lsst_dia_object_id_candidates:?} (clustered from {} LSST observation(s))",
-        observations.iter().filter(|o| o.mpc_code_obs == "X05").count()
+        "lsst diaObjectIds = {lsst_dia_object_ids:?} (from {} LSST observation(s))",
+        observations
+            .iter()
+            .filter(|o| o.survey == Survey::Lsst)
+            .count()
     ));
 
-    let lsst_snr_resource = use_resource(use_reactive!(
-        |(lsst_dia_object_id_candidates,)| async move {
-            let mut merged = HashMap::new();
-            for candidate in &lsst_dia_object_id_candidates {
-                debug_log(&format!(
-                    "get_lsst_snr_map: calling with candidate = {candidate}"
-                ));
-                match get_lsst_snr_map(candidate.clone()).await {
-                    Ok(map) => {
-                        debug_log(&format!(
-                            "get_lsst_snr_map: candidate {candidate} resolved {} source(s)",
-                            map.len()
-                        ));
-                        merged.extend(map);
-                    }
-                    Err(e) => debug_log(&format!(
-                        "get_lsst_snr_map: candidate {candidate} failed: {e}"
-                    )),
+    let lsst_snr_resource = use_resource(use_reactive!(|(lsst_dia_object_ids,)| async move {
+        let mut merged = HashMap::new();
+        for dia_object_id in &lsst_dia_object_ids {
+            match get_lsst_snr_map(dia_object_id.clone()).await {
+                Ok(map) => {
+                    debug_log(&format!(
+                        "get_lsst_snr_map: diaObjectId {dia_object_id} resolved {} source(s)",
+                        map.len()
+                    ));
+                    merged.extend(map);
                 }
+                Err(e) => debug_log(&format!(
+                    "get_lsst_snr_map: diaObjectId {dia_object_id} failed: {e}"
+                )),
             }
-            debug_log(&format!(
-                "get_lsst_snr_map: merged total = {} source(s) across {} night(s)",
-                merged.len(),
-                lsst_dia_object_id_candidates.len()
-            ));
-            Ok::<HashMap<i64, f64>, ServerFnError>(merged)
         }
-    ));
+        debug_log(&format!(
+            "get_lsst_snr_map: merged total = {} source(s) across {} object(s)",
+            merged.len(),
+            lsst_dia_object_ids.len()
+        ));
+        Ok::<HashMap<i64, f64>, ServerFnError>(merged)
+    }));
 
     {
         let observations = observations.clone();
@@ -329,10 +304,9 @@ pub fn AlertCarousel(observations: Vec<ObservationRow>) -> Element {
                 return;
             }
             spawn(async move {
-                let result =
-                    get_alert_cutouts(obs.mpc_code_obs.clone(), obs.object_id.clone(), obs.id)
-                        .await
-                        .map_err(|e| e.to_string());
+                let result = get_alert_cutouts(obs.survey, obs.object_id.clone(), obs.id)
+                    .await
+                    .map_err(|e| e.to_string());
                 cutouts_cache.write().insert(obs.id, result);
             });
         });
@@ -540,5 +514,45 @@ fn CutoutCard(
                 p { "SNR {snr:.1} ({snr_source_label})" }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observation(id: i64, object_id: &str, survey: Survey) -> ObservationRow {
+        ObservationRow {
+            id,
+            object_id: object_id.to_string(),
+            position: 0,
+            mjd_tt: 61_000.0 + id as f64,
+            ra: 1.0,
+            ra_err: 0.0,
+            dec: 0.5,
+            dec_err: 0.0,
+            magnitude: 20.0,
+            mag_err: 0.1,
+            filter: 2,
+            mpc_code_obs: survey.mpc_code().to_string(),
+            survey,
+            night_id: 0,
+        }
+    }
+
+    /// One Fink `/sources` request per `DiaObject` of the lineage — its
+    /// stored `diaObjectId`s, deduplicated, in first-seen order — and never
+    /// a `diaSourceId` (`id`) or a ZTF object.
+    #[test]
+    fn lsst_dia_object_ids_are_the_distinct_lsst_object_ids_in_order() {
+        let observations = [
+            observation(1, "900", Survey::Lsst),
+            observation(2, "900", Survey::Lsst),
+            observation(3, "ZTF21abc", Survey::Ztf),
+            observation(4, "700", Survey::Lsst),
+            observation(5, "900", Survey::Lsst),
+        ];
+        assert_eq!(lsst_dia_object_ids(&observations), vec!["900", "700"]);
+        assert!(lsst_dia_object_ids(&observations[2..3]).is_empty());
     }
 }

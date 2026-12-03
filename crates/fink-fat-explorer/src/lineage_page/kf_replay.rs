@@ -125,8 +125,9 @@ pub async fn replay_kalman_branch(
     use std::collections::{HashMap, HashSet};
 
     use crate::{
-        get_engine_config, get_kalman_context, get_observatories, get_pool,
-        lineage_page::observations_table::ObservationRow,
+        get_engine_config, get_kalman_context, get_observatories,
+        lineage_page::observations_table::{fetch_branch_observations, ObservationRow},
+        orbit_fit::run::resolve_best_branch_id,
     };
 
     fn mpc_code(code: &str) -> Result<[u8; 3], ServerFnError> {
@@ -135,76 +136,20 @@ pub async fn replay_kalman_branch(
             .map_err(|_| ServerFnError::new(format!("invalid MPC observatory code {code:?}")))
     }
 
-    #[cfg_attr(feature = "server", derive(sqlx::FromRow))]
-    struct ObservationRowSql {
-        id: i64,
-        object_id: String,
-        position: i32,
-        mjd_tt: f64,
-        ra: f64,
-        ra_err: f64,
-        dec: f64,
-        dec_err: f64,
-        magnitude: f64,
-        mag_err: f64,
-        filter: i16,
-        mpc_code_obs: String,
-        night_id: i64,
-    }
-
-    // Queried directly here (duplicating the small query in
-    // `observations_table::get_lineage_observations`) rather than calling
-    // that `#[server]` function from within this one: calling another
-    // server function is dispatched like any other server-function call
-    // (even from server-side code), which round-trips through the same
-    // (de)serialization path a browser client would use — and large `i64`
-    // observation ids were coming back corrupted through that path.
-    let pool = get_pool().await;
-    let rows: Vec<ObservationRowSql> = sqlx::query_as(
-        "WITH best_branch AS (
-            SELECT branch_id
-            FROM branches
-            WHERE lineage_designation = $1
-            ORDER BY (
-                CASE
-                    WHEN cumulative_llr = 'NaN'::double precision THEN 0
-                    WHEN cumulative_llr = 'Infinity'::double precision THEN 0
-                    WHEN cumulative_llr = '-Infinity'::double precision THEN 0
-                    ELSE cumulative_llr
-                END
-            ) DESC
-            LIMIT 1
-        )
-        SELECT o.id, o.object_id, bo.position, o.mjd_tt, o.ra, o.ra_err, o.dec, o.dec_err,
-               o.magnitude, o.mag_err, o.filter, o.mpc_code_obs, o.night_id
-        FROM best_branch bb
-        JOIN branch_observations bo ON bo.branch_id = bb.branch_id
-        JOIN observations o ON o.id = bo.obs_id
-        ORDER BY bo.position",
-    )
-    .bind(&lineage_designation)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| ServerFnError::new(e.to_string()))?;
-
-    let mut observations: Vec<ObservationRow> = rows
-        .into_iter()
-        .map(|r| ObservationRow {
-            id: r.id,
-            object_id: r.object_id,
-            position: r.position,
-            mjd_tt: r.mjd_tt,
-            ra: r.ra,
-            ra_err: r.ra_err,
-            dec: r.dec,
-            dec_err: r.dec_err,
-            magnitude: r.magnitude,
-            mag_err: r.mag_err,
-            filter: r.filter,
-            mpc_code_obs: r.mpc_code_obs,
-            night_id: r.night_id,
-        })
-        .collect();
+    // The best branch and its observations, through the same plain
+    // (non-`#[server]`) helpers as the lineage page — calling the
+    // `get_lineage_observations` server function from here would round-trip
+    // through the client (de)serialization path, which corrupted large
+    // `i64` observation ids.
+    let branch_id = resolve_best_branch_id(&lineage_designation)
+        .await
+        .map_err(ServerFnError::new)?;
+    let mut observations: Vec<ObservationRow> = match branch_id {
+        Some(branch_id) => fetch_branch_observations(branch_id)
+            .await
+            .map_err(|e| ServerFnError::new(e.to_string()))?,
+        None => Vec::new(),
+    };
     observations.sort_by(|a, b| a.mjd_tt.total_cmp(&b.mjd_tt));
     observations.dedup_by(|a, b| (a.mjd_tt - b.mjd_tt).abs() < DEDUPE_TOLERANCE_DAYS);
 

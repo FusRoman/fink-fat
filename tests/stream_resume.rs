@@ -68,8 +68,10 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
         .expect("reference run");
     assert_eq!(reference.n_accepted, alerts.len());
     assert_eq!(
-        reference.n_unresolved_visits, 0,
-        "the night datasets must resolve the X05 observer"
+        reference.n_unresolved_visits,
+        0,
+        "the night datasets must resolve the {} observer",
+        fink_fat_sql::Survey::Lsst.mpc_code()
     );
     assert!(reference.n_nights_closed > STOP_AFTER_NIGHTS);
 

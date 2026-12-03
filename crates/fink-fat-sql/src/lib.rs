@@ -78,4 +78,7 @@ pub mod schema;
 
 pub use connect::connect;
 pub use error::SqlError;
+/// The `observations.survey` type, re-exported so writers need not depend
+/// on `fink-fat-ades` themselves.
+pub use fink_fat_ades::survey::Survey;
 pub use load::{load_trajectory_tables, write_bulk_tables};

@@ -25,6 +25,7 @@
 mod common;
 
 use common::database_url;
+use fink_fat_sql::Survey;
 
 use std::path::PathBuf;
 
@@ -134,7 +135,7 @@ fn constraint_exists(client: &mut Client, conname: &str) -> bool {
 /// every table/constraint invariant `convert` is supposed to leave behind.
 /// Shared by both survey cases below — see
 /// [`convert_sql_loads_unlogged_tables_with_constraints_restored`].
-fn assert_conversion_succeeded(night_str: &str, database_url: &str) {
+fn assert_conversion_succeeded(night_str: &str, database_url: &str, survey: Survey) {
     run_track(night_str);
     run_convert_sql(night_str, database_url);
 
@@ -207,6 +208,38 @@ fn assert_conversion_succeeded(night_str: &str, database_url: &str) {
         n_rows, n_distinct,
         "branch_observations should have no duplicate (branch_id, position) pairs"
     );
+
+    // Every row's survey comes from its `mpc_code_obs`, and `object_id` is the
+    // parquet's `objectId` column, never rewritten from `id`.
+    let surveys: Vec<(String, String)> = client
+        .query(
+            "SELECT DISTINCT survey, mpc_code_obs FROM observations",
+            &[],
+        )
+        .expect("query surveys")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        surveys,
+        vec![(survey.as_str().to_string(), survey.mpc_code().to_string())]
+    );
+    let (n_observations, n_object_is_source): (i64, i64) = {
+        let row = client
+            .query_one(
+                "SELECT count(*), count(*) FILTER (WHERE object_id = id::text) FROM observations",
+                &[],
+            )
+            .expect("query object ids");
+        (row.get(0), row.get(1))
+    };
+    let expected_object_is_source = match survey {
+        // ZTF fixtures carry their own `objectId`, distinct from `candid`.
+        Survey::Ztf => 0,
+        // The LSST fixture synthesizes `objectId` from `id`.
+        Survey::Lsst => n_observations,
+    };
+    assert_eq!(n_object_is_source, expected_object_is_source);
 }
 
 /// Covers both surveys `read_observation_rows` has to parse — ZTF
@@ -225,7 +258,10 @@ fn convert_sql_loads_unlogged_tables_with_constraints_restored() {
     let ztf_night = first_night_path();
     let database_url = database_url();
 
-    for night_str in [ztf_night.to_str().expect("utf8 fixture path"), LSST_FIXTURE] {
+    for (night_str, survey) in [
+        (ztf_night.to_str().expect("utf8 fixture path"), Survey::Ztf),
+        (LSST_FIXTURE, Survey::Lsst),
+    ] {
         let storage_dir = TempDir::new().expect("create storage tempdir");
         // SAFETY: this test is the only one in this binary and does not run
         // concurrently with other tests mutating this env var — see this
@@ -235,6 +271,6 @@ fn convert_sql_loads_unlogged_tables_with_constraints_restored() {
             std::env::set_var("FINK_FAT__STORAGE_PATH", storage_dir.path());
         }
 
-        assert_conversion_succeeded(night_str, &database_url);
+        assert_conversion_succeeded(night_str, &database_url, survey);
     }
 }

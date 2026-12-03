@@ -97,6 +97,7 @@ pub const FINK_SHAPED_SCHEMA: &str = r#"{
       "type": "record", "name": "diaSource", "namespace": "topLevelRecord",
       "fields": [
         {"name": "diaSourceId", "type": ["long", "null"]},
+        {"name": "diaObjectId", "type": ["long", "null"]},
         {"name": "visit", "type": ["long", "null"]},
         {"name": "midpointMjdTai", "type": ["double", "null"]},
         {"name": "ra", "type": ["double", "null"]},
@@ -135,6 +136,11 @@ fn some<T: Into<Value>>(value: T) -> Value {
 pub fn encode(record: &AlertRecord, schema: &Schema) -> Vec<u8> {
     let source = Value::Record(vec![
         ("diaSourceId".into(), some(record.dia_source_id)),
+        // Rubin writes 0, not null, for a source without a `DiaObject`.
+        (
+            "diaObjectId".into(),
+            some(record.dia_object_id.unwrap_or(0)),
+        ),
         ("visit".into(), some(record.visit)),
         ("midpointMjdTai".into(), some(record.midpoint_mjd_tai)),
         ("ra".into(), some(record.ra_deg)),

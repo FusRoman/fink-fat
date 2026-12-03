@@ -30,11 +30,12 @@ replay)       convert,    fsync before     in seqNum order    the night's own
 | Module | Role |
 | --- | --- |
 | `record` | `AlertRecord`: an owned alert (Rubin `DiaSource` fields) plus its arrival time. |
-| `ingest` | Quality cuts and conversion (`photom::io::lsst_alert`), deduplication by `diaSourceId`. |
+| `ingest` | Scope (alerts without a `diaObjectId` are rejected), quality cuts and conversion (`photom::io::lsst_alert`), deduplication by `diaSourceId`. |
 | `assembler` | `VisitAssembler`: buffers alerts by `visit`. A visit is complete after an idle timeout (90 s by default) and visits are emitted in `visit` order (`dayObs × 100000 + seqNum`). |
 | `clock` | `NightClock`: when a night closes. Includes an analytic Sun for twilight. |
 | `night` | `LiveNight`: the engine's `NightSession`, plus a dataset holding only the open night's observations. |
 | `journal` | `NightJournal`: append-only log of the open night, used to rebuild it after a crash. |
+| `log_format` | Format versions of the journal and the outbox, carried by their filenames (`….v2.rkyvlog`). |
 | `source` | `AlertSource` trait. `kafka`: `KafkaSource`, Fink's livestream (`kafka` feature). `replay`: `ReplaySource`, a parquet dump. `ColumnMap`: field names, shared by both. |
 | `sink` | `SqlSink`: writes to the explorer's Postgres through a durable outbox, without ever blocking tracking. |
 | `driver` | `Driver`: the loop that ties everything together. |
@@ -66,11 +67,17 @@ All files live under the engine's `storage_path`:
 | --- | --- |
 | `branch_collection.rkyv` | Snapshot written at each night close, in the same format as `fink-fat track`. It records the last closed night. |
 | `archived_trajectories.rkyvlog` | Archive of closed trajectories, in the same format as `fink-fat track`. |
-| `night_journal.rkyvlog` | Journal of the open night: accepted alerts and "visit emitted" markers. |
-| `sql_outbox.rkyvlog` | Rows not yet written to Postgres (see [Postgres](#postgres)). |
+| `night_journal.v2.rkyvlog` | Journal of the open night: accepted alerts and "visit emitted" markers. |
+| `sql_outbox.v2.rkyvlog` | Rows not yet written to Postgres (see [Postgres](#postgres)). |
 
 Each batch from the source is journaled and fsynced **before** it is
 acknowledged.
+
+The `v2` in the journal and outbox names is their format version. At
+start-up, an empty log of an older format (`night_journal.rkyvlog`,
+`sql_outbox.rkyvlog`) is removed; a non-empty one stops the driver, which
+cannot read it: finish it with the version that wrote it (let the night
+close and the outbox flush), or delete it knowingly.
 
 Closing a night writes, in this order:
 
@@ -97,7 +104,7 @@ its source of truth:
 
 | Data | When | How |
 | --- | --- | --- |
-| accepted alerts → `observations` | every batch | queued in `sql_outbox.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
+| accepted alerts → `observations` | every batch | queued in `sql_outbox.v2.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
 | archived trajectories → `archived_trajectories` | every night close | same queue |
 | live branches → the 6 trajectory tables | every night close | atomic swap (see `fink-fat-sql`'s README) |
 
@@ -233,6 +240,7 @@ livestream:
 
 ```yaml
 engine_config: config/engine_config.yaml
+survey: LSST
 source:
   kind: kafka
   bootstrap_servers: <host:port given by Fink>
@@ -245,15 +253,30 @@ For a replay:
 
 ```yaml
 engine_config: config/engine_config.yaml
+survey: LSST
 source:
   kind: replay
   path: fink_dump.parquet
   latency: "3 min"
 ```
 
-The dump needs the Rubin `DiaSource` columns `diaSourceId`, `visit`,
-`midpointMjdTai`, `ra`, `dec`, `raErr`, `decErr`, `psfFlux`, `psfFluxErr` and
-`band`. Other names are mapped under `source.columns`.
+The dump needs the Rubin `DiaSource` columns `diaSourceId`, `diaObjectId`,
+`visit`, `midpointMjdTai`, `ra`, `dec`, `raErr`, `decErr`, `psfFlux`,
+`psfFluxErr` and `band`. Other names are mapped under `source.columns`.
+
+## Identifiers
+
+Each alert carries two Rubin identifiers, with distinct roles:
+
+| Identifier | Stored in | Role |
+| --- | --- | --- |
+| `diaSourceId` | `observations.id` | The source: fink-fat's processing key (tracker observation id, deduplication, every trajectory table). |
+| `diaObjectId` | `observations.object_id` | The object: the key Fink indexes its alerts by. Only the bridge to Fink (explorer links, cutouts); never used by tracking. |
+
+Rubin marks the identifier that does not apply with `0`: a source of a
+*known* solar-system object has `diaObjectId = 0` and a non-zero
+`ssObjectId`. Such alerts are out of fink-fat's scope (unknown objects) and
+are rejected at ingestion, counted in `DriverStats::n_no_dia_object`.
 
 ## Configuration
 
@@ -263,6 +286,7 @@ strings (`"90 s"`, `"3 min"`, `"15 min"`), as in the engine configuration.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `engine_config` | required | Path of the engine configuration (its `storage_path` holds every file of [Crash safety](#crash-safety)). |
+| `survey` | required | Survey written to `observations.survey`. Only `LSST` is accepted: the decoder reads Rubin `DiaSource` records. |
 | `ingest.error_model` | `FCCT14` | Astrometric error model applied at conversion. |
 | `ingest.quality_cuts`, `ingest.conversion` | photom's defaults | LSST alert cuts and conversion parameters. |
 | `assembler.visit_idle_timeout` | 90 s | Idle time after which a visit is complete. |

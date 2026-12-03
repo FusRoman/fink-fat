@@ -13,6 +13,8 @@ license-file.workspace = true
 
 [dependencies]
 fink-fat-engine = { workspace = true }
+# `survey::Survey`, a column of `ObservationRow`.
+fink-fat-ades = { workspace = true, features = ["rkyv"] }
 postgres = { workspace = true }
 refinery = { workspace = true }
 nalgebra = { workspace = true }

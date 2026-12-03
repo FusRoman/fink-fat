@@ -289,6 +289,53 @@ fn an_idle_partition_does_not_hold_the_others_back() {
     assert_eq!(source.stats().n_buffered, 0);
 }
 
+/// Through a real broker, both identifiers arrive as produced: a source of
+/// a known asteroid (published by Rubin with `diaObjectId` 0, see
+/// `common::kafka::encode`) is decoded with no `DiaObject` — left to
+/// ingestion to reject, not skipped as damaged — and every other keeps its
+/// `diaObjectId`, distinct from its `diaSourceId`.
+#[test]
+fn both_identifiers_cross_the_broker_unchanged() {
+    let Some(bootstrap) = bootstrap() else { return };
+    let (_tmp, obs_dataset, _) = load_fixture();
+    let alerts: Vec<AlertRecord> = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset))
+        .into_iter()
+        .take(40)
+        .enumerate()
+        .map(|(i, alert)| AlertRecord {
+            dia_object_id: if i % 3 == 0 {
+                None
+            } else {
+                alert.dia_object_id
+            },
+            ..alert
+        })
+        .collect();
+    let topic = unique_name("identifiers");
+    produce_alerts(&bootstrap, &topic, &alerts, 1);
+
+    let mut source =
+        KafkaSource::new(kafka_config(&bootstrap, &topic, &unique_name("group"))).unwrap();
+    let records = drain(&mut source, alerts.len());
+    assert_eq!(source.stats().n_skipped, 0, "a known object is not damaged");
+
+    let produced: std::collections::HashMap<i64, Option<i64>> = alerts
+        .iter()
+        .map(|a| (a.dia_source_id, a.dia_object_id))
+        .collect();
+    assert_eq!(records.len(), alerts.len());
+    for record in &records {
+        assert_eq!(
+            Some(&record.dia_object_id),
+            produced.get(&record.dia_source_id),
+            "alert {}",
+            record.dia_source_id
+        );
+        assert_ne!(record.dia_object_id, Some(record.dia_source_id));
+    }
+    assert!(records.iter().any(|r| r.dia_object_id.is_none()));
+}
+
 #[test]
 fn an_undecodable_message_is_skipped_and_committed() {
     let Some(bootstrap) = bootstrap() else { return };

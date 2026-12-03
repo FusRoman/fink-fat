@@ -17,6 +17,11 @@ use tempfile::TempDir;
 
 use super::CONFIG_PATH;
 
+/// Offset between a synthetic alert's `diaSourceId` and its `diaObjectId`,
+/// so the two identifiers never coincide and a test can tell which one a
+/// column holds.
+pub const DIA_OBJECT_ID_OFFSET: i64 = 1_000_000_000;
+
 /// Simulated delay between an exposure and its alerts' arrival.
 pub const LATENCY_DAYS: f64 = 3.0 / 1_440.0;
 /// `YYYYMMDD` of the civil date whose MJD is `mjd` (Hinnant's
@@ -70,8 +75,10 @@ pub fn synthetic_alerts(obs_dataset: &ObsDataset) -> Vec<AlertRecord> {
         let equ = observation.equ_coord();
         let photometry = observation.photometry();
         let flux = 10f64.powf((31.4 - photometry.magnitude) / 2.5);
+        let dia_source_id = *observation.id() as i64;
         records.push(AlertRecord {
-            dia_source_id: *observation.id() as i64,
+            dia_source_id,
+            dia_object_id: Some(dia_source_id + DIA_OBJECT_ID_OFFSET),
             visit,
             midpoint_mjd_tai,
             ra_deg: equ.ra.to_degrees(),

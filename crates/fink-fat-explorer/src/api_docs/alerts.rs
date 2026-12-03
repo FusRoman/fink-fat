@@ -152,7 +152,7 @@ fn batch_curl_example() -> String {
 
 /// Field reference of a [`LineageMatch`].
 const RESPONSE_FIELDS: &[(&str, &str, &str)] = &[
-    ("object_id", "string", "The alert identifier that was searched."),
+    ("object_id", "string", "The Fink object identifier that was searched."),
     (
         "lineages",
         "array",
@@ -204,7 +204,8 @@ pub fn AlertsEndpoints() -> Element {
             p { "Reverse search: given an alert, list the lineages that contain it." }
             p {
                 code { "object_id" }
-                " (path parameter) — the alert identifier."
+                " (path parameter) — the Fink object identifier of the alert (ZTF objectId, \
+                 LSST diaObjectId)."
             }
 
             h4 { class: "font-semibold mt-2", "Response" }

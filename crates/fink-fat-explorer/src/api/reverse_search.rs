@@ -282,6 +282,11 @@ pub async fn reverse_search_alerts(
     Ok(Json(response))
 }
 
+/// Reverse search against a real Postgres (see the module doc).
+#[cfg(all(test, feature = "server"))]
+#[path = "reverse_search_db_tests.rs"]
+mod db_tests;
+
 #[cfg(test)]
 mod path_tests {
     use super::{BATCH_REVERSE_SEARCH_PATH, REVERSE_SEARCH_PATH};

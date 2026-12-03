@@ -883,6 +883,7 @@ pub fn LineageOrbit3DTab(lineage_id: String) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::survey::Survey;
 
     fn point(position: [f64; 3], observer_position: [f64; 3]) -> ObservationPoint3D {
         ObservationPoint3D {
@@ -893,7 +894,7 @@ mod tests {
             magnitude: 19.4213,
             mag_err: 0.0812,
             filter: 1,
-            mpc_code: "X05".to_string(),
+            mpc_code: Survey::Lsst.mpc_code().to_string(),
             elongation_deg: 112.34,
             absolute_magnitude: Some(17.9),
             heliocentric_distance_au: 2.345_678,
@@ -932,7 +933,10 @@ mod tests {
         assert!(text.contains("Topocentric distance: 1.2345 AU"), "{text}");
         assert!(text.contains("Phase angle: 17.26°"), "{text}");
         assert!(
-            text.contains("Magnitude: 19.42 ± 0.08 (g band, MPC X05)"),
+            text.contains(&format!(
+                "Magnitude: 19.42 ± 0.08 (g band, MPC {})",
+                Survey::Lsst.mpc_code()
+            )),
             "{text}"
         );
         assert!(text.contains("Solar elongation: 112.3°"), "{text}");
@@ -1353,7 +1357,7 @@ mod tests {
                 magnitude: 20.0,
                 mag_err: 0.1,
                 filter: 1,
-                mpc_code: "X05".to_string(),
+                mpc_code: Survey::Lsst.mpc_code().to_string(),
                 elongation_deg: 100.0,
                 absolute_magnitude: Some(18.0),
                 heliocentric_distance_au: 2.0,
@@ -1388,7 +1392,7 @@ mod tests {
             magnitude: 20.0,
             mag_err: 0.1,
             filter: 1,
-            mpc_code: "X05".to_string(),
+            mpc_code: Survey::Lsst.mpc_code().to_string(),
             elongation_deg: 100.0,
             absolute_magnitude: None,
             heliocentric_distance_au: h,

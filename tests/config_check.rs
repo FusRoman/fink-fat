@@ -22,7 +22,7 @@ fn stream_config(dir: &Path, engine_config: &str, extra: &str) -> String {
     fs::write(
         &path,
         format!(
-            "engine_config: {engine_config}\nsource:\n  kind: kafka\n  \
+            "engine_config: {engine_config}\nsurvey: LSST\nsource:\n  kind: kafka\n  \
              bootstrap_servers: localhost:9092\n  topics: [t]\n  group_id: g\n{extra}"
         ),
     )

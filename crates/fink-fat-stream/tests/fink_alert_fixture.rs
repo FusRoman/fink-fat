@@ -7,7 +7,9 @@
 //! files, the writer schema in their header), and the schema of the topic
 //! (`schema.json`, as dumped by fink-client). `expected.tsv` lists each
 //! alert's fields as fastavro read them (Python `repr`, which round-trips
-//! exactly).
+//! exactly). All twelve are sources of *known* asteroids: Rubin set their
+//! `diaObjectId` to 0 (and their `ssObjectId`), so they decode with no
+//! `DiaObject` — ingestion would reject them, decoding must not.
 //!
 //! What is checked:
 //!
@@ -20,17 +22,24 @@
 //!   are reported, never mis-decoded;
 //! * spread over partitions that are read out of step, the alerts come out
 //!   of the [`PartitionMerger`] in the replay's order, and the assembler
-//!   rebuilds the five visits whole.
+//!   rebuilds the five visits whole;
+//! * the identifiers, from the Kafka message to the `observations` row: a
+//!   source of a known asteroid (`diaObjectId` 0) is rejected at ingestion,
+//!   and a source of an unknown object keeps its `diaSourceId` as `id` and
+//!   its `diaObjectId` as `object_id`.
 
 #![cfg(feature = "kafka")]
 
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
 use apache_avro::{Reader, Schema, types::Value, writer::datum::GenericDatumWriter};
+use fink_fat_sql::Survey;
 use fink_fat_stream::{
     AlertRecord, VisitAssembler,
     assembler::Placement,
-    record::mjd_tai_to_utc,
+    ingest::{Ingestor, Rejection},
+    record::{dia_object_id_from_raw, mjd_tai_to_utc},
+    sink::observation_row,
     source::kafka::{
         AlertLayout,
         decode::{DecodeError, SchemaCache, decode_alert, decode_payload},
@@ -76,6 +85,9 @@ fn expected() -> Vec<Expected> {
                 file: row["file"].to_string(),
                 record: AlertRecord {
                     dia_source_id: row["diaSourceId"].parse().unwrap(),
+                    dia_object_id: dia_object_id_from_raw(Some(
+                        row["diaObjectId"].parse().unwrap(),
+                    )),
                     visit: row["visit"].parse().unwrap(),
                     midpoint_mjd_tai: f64_of("midpointMjdTai"),
                     ra_deg: f64_of("ra"),
@@ -127,6 +139,26 @@ fn field_mut<'a>(value: &'a mut Value, name: &str) -> &'a mut Value {
 /// Avro null in Fink's nullable unions (`["<type>", "null"]`).
 fn null() -> Value {
     Value::Union(1, Box::new(Value::Null))
+}
+
+/// Avro `long` in Fink's nullable unions.
+fn some_long(value: i64) -> Value {
+    Value::Union(0, Box::new(Value::Long(value)))
+}
+
+/// `alert` sent through the Kafka path (schemaless datum, schema in the
+/// key) and decoded back.
+fn through_kafka(alert: Value) -> AlertRecord {
+    let key = key();
+    let mut schemas = SchemaCache::default();
+    let schema = schemas.writer_schema(Some(&key)).unwrap();
+    let decoded = decode_payload(schema, &encode(schema, alert)).unwrap();
+    decode_alert(&decoded, &AlertLayout::default(), None, 0.0).unwrap()
+}
+
+/// An ingestor without cuts, as the driver's default configuration.
+fn ingestor() -> Ingestor {
+    Ingestor::new(Default::default(), Default::default())
 }
 
 #[test]
@@ -350,4 +382,66 @@ fn partitions_read_out_of_step_merge_back_into_the_replay_order() {
             (2_026_111_100_112, 2),
         ]
     );
+}
+
+/// Every fixture is a source of a known asteroid (`diaObjectId` 0, a
+/// non-zero `ssObjectId`): decoding keeps it, with no `DiaObject`, and
+/// ingestion rejects it as out of scope — before the cuts and conversion,
+/// so nothing of it reaches the tracker or the database.
+#[test]
+fn real_known_asteroid_alerts_are_decoded_then_rejected_at_ingestion() {
+    let mut ingestor = ingestor();
+    for expected in expected() {
+        let record = through_kafka(read_alert(&expected.file));
+        assert_eq!(record.dia_object_id, None, "{}", expected.file);
+        assert_eq!(
+            ingestor.ingest(&record).unwrap_err(),
+            Rejection::NoDiaObject,
+            "{}",
+            expected.file
+        );
+    }
+    assert_eq!(
+        ingestor.n_accepted(),
+        0,
+        "a rejected alert is never accepted"
+    );
+}
+
+/// A real alert turned into one of an unknown object (non-zero
+/// `diaObjectId`, `ssObjectId` 0, as Rubin publishes them) flows from the
+/// Kafka message to its `observations` row with each identifier in its own
+/// column: the source as `id`, the object as `object_id`.
+#[test]
+fn a_real_alert_of_an_unknown_object_reaches_its_row_with_both_identifiers() {
+    const DIA_OBJECT_ID: i64 = 313_699_504_971_841_537;
+    let expected = &expected()[0];
+    let mut alert = read_alert(&expected.file);
+    let source = field_mut(&mut alert, "diaSource");
+    *field_mut(source, "diaObjectId") = some_long(DIA_OBJECT_ID);
+    *field_mut(source, "ssObjectId") = some_long(0);
+
+    let record = through_kafka(alert);
+    assert_eq!(record.dia_source_id, expected.record.dia_source_id);
+    assert_eq!(record.dia_object_id, Some(DIA_OBJECT_ID));
+
+    let converted = ingestor()
+        .ingest(&record)
+        .expect("an unknown object is in scope");
+    assert_eq!(converted.dia_object_id, DIA_OBJECT_ID);
+    assert_eq!(
+        converted.observation.input.id as i64, expected.record.dia_source_id,
+        "the tracker keys the observation by its diaSourceId"
+    );
+
+    let row = observation_row(
+        &converted.observation,
+        converted.dia_object_id,
+        Survey::Lsst,
+    );
+    assert_eq!(row.id, expected.record.dia_source_id);
+    assert_eq!(row.object_id, DIA_OBJECT_ID.to_string());
+    assert_ne!(row.object_id, row.id.to_string());
+    assert_eq!(row.survey, Survey::Lsst);
+    assert_eq!(row.mpc_code_obs, Survey::Lsst.mpc_code());
 }

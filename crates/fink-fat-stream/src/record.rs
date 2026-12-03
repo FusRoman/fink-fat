@@ -39,6 +39,20 @@ pub fn mjd_tai_to_utc(mjd_tai: f64) -> f64 {
     mjd_tai - TAI_MINUS_UTC_DAYS
 }
 
+/// Normalise a raw `diaObjectId` as read from an alert.
+///
+/// Rubin marks the identifier that does not apply with `0`, not with a
+/// null: a source associated with a known solar-system object has
+/// `diaObjectId = 0` and a non-zero `ssObjectId`, an unknown one the
+/// reverse. The Avro schema still declares the field nullable, so both
+/// encodings of "no `DiaObject`" map to `None`.
+///
+/// # Arguments
+/// * `raw` – The field's value, `None` when null.
+pub fn dia_object_id_from_raw(raw: Option<i64>) -> Option<i64> {
+    raw.filter(|&id| id != 0)
+}
+
 /// MJD of the Unix epoch, 1970-01-01T00:00:00 UTC.
 pub const UNIX_EPOCH_MJD: f64 = 40_587.0;
 
@@ -67,8 +81,21 @@ pub fn unix_ms_to_mjd_utc(unix_ms: i64) -> f64 {
 /// exactly through the journal.
 #[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct AlertRecord {
-    /// `diaSourceId`.
+    /// `diaSourceId`: the source's identifier and fink-fat's **processing
+    /// key** (the observation id the tracker, the deduplication and the
+    /// `observations.id` column all use).
     pub dia_source_id: i64,
+    /// `diaObjectId`: the `DiaObject` Rubin associated the source with, or
+    /// `None` when it has none (see [`dia_object_id_from_raw`]).
+    ///
+    /// Only the **bridge to Fink**, which indexes its alerts by object: it
+    /// is stored as `observations.object_id` for the explorer's links and
+    /// cutouts, and never takes part in tracking (photom's
+    /// [`DiaSourceRecord`] does not even carry it). A source without one —
+    /// associated with a *known* solar-system object instead — is out of
+    /// fink-fat's scope and is rejected at ingestion
+    /// ([`Rejection::NoDiaObject`](crate::ingest::Rejection::NoDiaObject)).
+    pub dia_object_id: Option<i64>,
     /// `visit` = `dayObs × 100000 + seqNum`.
     pub visit: i64,
     /// `midpointMjdTai`, MJD TAI.
@@ -97,7 +124,8 @@ pub struct AlertRecord {
 impl AlertRecord {
     /// Borrowed view in photom's input type, for its quality cuts and its
     /// conversion (see [`crate::ingest`]). Every field but
-    /// [`Self::arrival_mjd`] is passed through unchanged.
+    /// [`Self::dia_object_id`] and [`Self::arrival_mjd`] is passed through
+    /// unchanged.
     pub fn dia_source(&self) -> DiaSourceRecord<'_> {
         DiaSourceRecord {
             dia_source_id: self.dia_source_id,
@@ -142,6 +170,7 @@ pub(crate) mod tests {
     pub(crate) fn sample_record() -> AlertRecord {
         AlertRecord {
             dia_source_id: 1_234,
+            dia_object_id: Some(1_200),
             visit: 2_026_103_100_042,
             midpoint_mjd_tai: 61_345.125,
             ra_deg: 120.0,
@@ -174,10 +203,25 @@ pub(crate) mod tests {
 
     #[test]
     fn records_round_trip_through_rkyv() {
-        let record = sample_record();
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
-        let back = rkyv::from_bytes::<AlertRecord, rkyv::rancor::Error>(&bytes).unwrap();
-        assert_eq!(back, record);
+        let without_object = AlertRecord {
+            dia_object_id: None,
+            ..sample_record()
+        };
+        for record in [sample_record(), without_object] {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+            let back = rkyv::from_bytes::<AlertRecord, rkyv::rancor::Error>(&bytes).unwrap();
+            assert_eq!(back, record);
+        }
+    }
+
+    #[test]
+    fn a_zero_or_null_dia_object_id_means_none() {
+        assert_eq!(
+            dia_object_id_from_raw(Some(171_264_337_157_554_278)),
+            Some(171_264_337_157_554_278)
+        );
+        assert_eq!(dia_object_id_from_raw(Some(0)), None);
+        assert_eq!(dia_object_id_from_raw(None), None);
     }
 
     #[test]

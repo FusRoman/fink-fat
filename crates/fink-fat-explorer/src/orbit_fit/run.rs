@@ -137,24 +137,11 @@ pub(crate) async fn resolve_best_branch_id(
     lineage_designation: &str,
 ) -> Result<Option<i64>, String> {
     let pool = crate::get_pool().await;
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT branch_id
-         FROM branches
-         WHERE lineage_designation = $1
-         ORDER BY (
-             CASE
-                 WHEN cumulative_llr = 'NaN'::double precision THEN 0
-                 WHEN cumulative_llr = 'Infinity'::double precision THEN 0
-                 WHEN cumulative_llr = '-Infinity'::double precision THEN 0
-                 ELSE cumulative_llr
-             END
-         ) DESC
-         LIMIT 1",
-    )
-    .bind(lineage_designation)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let row: Option<(i64,)> = sqlx::query_as(fink_fat_ades::model::RESOLVE_BEST_BRANCH_QUERY)
+        .bind(lineage_designation)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(row.map(|(branch_id,)| branch_id))
 }

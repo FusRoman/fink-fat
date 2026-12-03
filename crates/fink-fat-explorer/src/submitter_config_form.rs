@@ -21,7 +21,10 @@ use crate::survey::Survey;
 /// explicitly.
 #[derive(Clone, Copy)]
 struct SurveyPreset {
-    button_label: &'static str,
+    /// The survey this preset describes.
+    survey: Survey,
+    /// Short survey name shown on the preset button.
+    name: &'static str,
     measurers: &'static str,
     observers: &'static str,
     telescope_design: &'static str,
@@ -30,7 +33,8 @@ struct SurveyPreset {
 }
 
 const RUBIN_PRESET: SurveyPreset = SurveyPreset {
-    button_label: "Rubin (X05)",
+    survey: Survey::Lsst,
+    name: "Rubin",
     measurers: "Vera C. Rubin Observatory (LSST)",
     observers: "Rubin Observatory Alert Production Pipeline",
     telescope_design: "Reflector",
@@ -39,7 +43,8 @@ const RUBIN_PRESET: SurveyPreset = SurveyPreset {
 };
 
 const ZTF_PRESET: SurveyPreset = SurveyPreset {
-    button_label: "ZTF (I41)",
+    survey: Survey::Ztf,
+    name: "ZTF",
     measurers: "Zwicky Transient Facility",
     observers: "ZTF Alert Production Pipeline",
     telescope_design: "Schmidt",
@@ -48,6 +53,20 @@ const ZTF_PRESET: SurveyPreset = SurveyPreset {
 };
 
 impl SurveyPreset {
+    /// The preset of `survey`.
+    fn of(survey: Survey) -> Self {
+        match survey {
+            Survey::Lsst => RUBIN_PRESET,
+            Survey::Ztf => ZTF_PRESET,
+        }
+    }
+
+    /// Label of the preset button: the survey name and its MPC code
+    /// ([`Survey::mpc_code`]), e.g. `Rubin (X05)`.
+    fn button_label(self) -> String {
+        format!("{} ({})", self.name, self.survey.mpc_code())
+    }
+
     /// Overwrites `config`'s measurer/observer/telescope fields with this
     /// preset's values. Pure.
     fn apply(self, config: &mut SubmitterConfig) {
@@ -93,16 +112,11 @@ pub fn default_telescope(mpc_codes: &[String]) -> (String, String, String) {
     let survey = mpc_codes
         .iter()
         .find_map(|code| Survey::from_code_obs(code));
-    match survey {
-        Some(Survey::ZTF) => (
-            ZTF_PRESET.telescope_design.to_string(),
-            ZTF_PRESET.telescope_aperture.to_string(),
-            ZTF_PRESET.telescope_detector.to_string(),
-        ),
-        Some(Survey::LSST) => (
-            RUBIN_PRESET.telescope_design.to_string(),
-            RUBIN_PRESET.telescope_aperture.to_string(),
-            RUBIN_PRESET.telescope_detector.to_string(),
+    match survey.map(SurveyPreset::of) {
+        Some(preset) => (
+            preset.telescope_design.to_string(),
+            preset.telescope_aperture.to_string(),
+            preset.telescope_detector.to_string(),
         ),
         None => (String::new(), String::new(), String::new()),
     }
@@ -137,14 +151,14 @@ pub fn SubmitterConfigFields(
             span { class: "text-xs opacity-70", "Prefill from a survey:" }
             for preset in [RUBIN_PRESET, ZTF_PRESET] {
                 button {
-                    key: "{preset.button_label}",
+                    key: "{preset.name}",
                     class: "btn btn-xs btn-outline",
                     r#type: "button",
                     onclick: move |_| {
                         preset.apply(&mut config.write());
                         on_change.call(());
                     },
-                    "{preset.button_label}"
+                    "{preset.button_label()}"
                 }
             }
         }
@@ -312,8 +326,19 @@ mod tests {
     }
 
     #[test]
+    fn each_survey_has_its_preset_labelled_with_its_mpc_code() {
+        for survey in [Survey::Ztf, Survey::Lsst] {
+            let preset = SurveyPreset::of(survey);
+            assert_eq!(preset.survey, survey);
+            assert!(preset
+                .button_label()
+                .ends_with(&format!("({})", survey.mpc_code())));
+        }
+    }
+
+    #[test]
     fn default_telescope_detects_ztf_from_station_code() {
-        let (design, aperture, detector) = default_telescope(&["I41".to_string()]);
+        let (design, aperture, detector) = default_telescope(&[Survey::Ztf.mpc_code().to_string()]);
         assert_eq!(design, "Schmidt");
         assert_eq!(aperture, "1.2");
         assert_eq!(detector, "CCD Mosaic");
@@ -321,7 +346,7 @@ mod tests {
 
     #[test]
     fn default_telescope_detects_lsst_from_station_code() {
-        let (design, ..) = default_telescope(&["X05".to_string()]);
+        let (design, ..) = default_telescope(&[Survey::Lsst.mpc_code().to_string()]);
         assert_eq!(design, "Reflector");
     }
 

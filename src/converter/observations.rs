@@ -10,7 +10,7 @@
 use camino::Utf8Path;
 use polars::prelude::*;
 
-use fink_fat_sql::rows::ObservationRow;
+use fink_fat_sql::{Survey, rows::ObservationRow};
 
 /// Reads every row of `path` into a [`Vec<ObservationRow>`].
 ///
@@ -20,14 +20,12 @@ use fink_fat_sql::rows::ObservationRow;
 ///   `night_id`, `id`, `objectId`, `magnitude`, `mag_err`, `filter`,
 ///   `mpc_code_obs`, `ra`, `ra_err`, `dec`, `dec_err`, `mjd_tt`, plus a
 ///   `traj_id` column that is ignored (see [`ObservationRow`]'s doc
-///   comment). Both surveys' prep scripts write `objectId` under this same
-///   name — ZTF's `prep_alert.py` carries the alert's own persistent
-///   `objectId` through unchanged, while LSST's `prep_lsst_eval_data.py` has
-///   no equivalent upstream field and instead synthesizes `objectId` from
-///   `id` (itself `diaSourceId`) — so there is deliberately no
-///   survey-conditional column name to resolve here; only `mpc_code_obs`'s
-///   *value* differs (`"I41"` vs `"X05"`, see
-///   `fink_fat_explorer::survey::Survey::from_code_obs`).
+///   comment). Both surveys' prep scripts write the same names: `id` is the
+///   source (ZTF `candid` / LSST `diaSourceId`) and `objectId` the object
+///   Fink indexes it by (ZTF `objectId` / LSST `diaObjectId`) — so there is
+///   deliberately no survey-conditional column name to resolve here; only
+///   `mpc_code_obs`'s *value* differs (`"I41"` vs `"X05"`), which gives each
+///   row its [`Survey`] ([`Survey::from_code_obs`]).
 ///
 /// # Returns
 ///
@@ -36,8 +34,9 @@ use fink_fat_sql::rows::ObservationRow;
 /// # Errors
 ///
 /// The file failing to open/parse as the expected schema (via [`polars`]),
-/// or a null `objectId`/`mpc_code_obs` value (both are `NOT NULL` columns on
-/// `observations` and have no sensible default).
+/// a null `objectId`/`mpc_code_obs` value (both are `NOT NULL` columns on
+/// `observations` and have no sensible default), or an `mpc_code_obs` of
+/// no known survey.
 pub fn read_observation_rows(
     path: &Utf8Path,
 ) -> Result<Vec<ObservationRow>, Box<dyn std::error::Error>> {
@@ -101,6 +100,9 @@ pub fn read_observation_rows(
     let n = df.height();
     let mut rows = Vec::with_capacity(n);
     for i in 0..n {
+        let code_obs = mpc_code_obs
+            .get(i)
+            .ok_or("null mpc_code_obs in observation parquet")?;
         rows.push(ObservationRow {
             id: id[i] as i64,
             night_id: night_id[i] as i64,
@@ -111,16 +113,76 @@ pub fn read_observation_rows(
             magnitude: magnitude[i],
             mag_err: mag_err[i],
             filter: filter[i] as i16,
-            mpc_code_obs: mpc_code_obs
-                .get(i)
-                .ok_or("null mpc_code_obs in observation parquet")?
-                .to_string(),
+            mpc_code_obs: code_obs.to_string(),
             ra: ra[i],
             ra_err: ra_err[i],
             dec: dec[i],
             dec_err: dec_err[i],
             mjd_tt: mjd_tt[i],
+            survey: Survey::from_code_obs(code_obs).ok_or_else(|| {
+                format!(
+                    "mpc_code_obs `{code_obs}` names no known survey (expected {} or {})",
+                    Survey::Ztf.mpc_code(),
+                    Survey::Lsst.mpc_code()
+                )
+            })?,
         });
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use camino::Utf8PathBuf;
+    use tempfile::TempDir;
+
+    /// A two-row observation parquet whose rows have MPC codes `codes`,
+    /// written under `dir`.
+    fn write_parquet(dir: &TempDir, codes: [&str; 2]) -> Utf8PathBuf {
+        let mut df = df![
+            "night_id" => [1_u32, 1],
+            "id" => [11_u64, 12],
+            "objectId" => ["obj_a", "obj_b"],
+            "magnitude" => [20.0_f64, 20.5],
+            "mag_err" => [0.1_f64, 0.1],
+            "filter" => [2_u8, 1],
+            "mpc_code_obs" => codes,
+            "ra" => [1.0_f64, 1.1],
+            "ra_err" => [1e-6_f64, 1e-6],
+            "dec" => [0.5_f64, 0.6],
+            "dec_err" => [1e-6_f64, 1e-6],
+            "mjd_tt" => [61_000.1_f64, 61_000.2],
+        ]
+        .unwrap();
+        let path = Utf8PathBuf::from_path_buf(dir.path().join("observations.parquet")).unwrap();
+        ParquetWriter::new(std::fs::File::create(&path).unwrap())
+            .finish(&mut df)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn each_row_gets_the_survey_of_its_mpc_code() {
+        let dir = TempDir::new().unwrap();
+        let codes = [Survey::Ztf.mpc_code(), Survey::Lsst.mpc_code()];
+        let rows = read_observation_rows(&write_parquet(&dir, codes)).unwrap();
+        let read: Vec<(i64, &str, Survey)> = rows
+            .iter()
+            .map(|row| (row.id, row.object_id.as_str(), row.survey))
+            .collect();
+        assert_eq!(
+            read,
+            vec![(11, "obj_a", Survey::Ztf), (12, "obj_b", Survey::Lsst)],
+            "`id` and `objectId` are carried unchanged"
+        );
+    }
+
+    #[test]
+    fn an_mpc_code_of_no_known_survey_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let path = write_parquet(&dir, [Survey::Lsst.mpc_code(), "500"]);
+        let error = read_observation_rows(&path).unwrap_err().to_string();
+        assert!(error.contains("`500`"), "{error}");
+    }
 }
