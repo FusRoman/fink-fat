@@ -245,8 +245,7 @@ impl EngineConfig {
     }
 
     /// Path to the append-only log of archived trajectories — see
-    /// [`crate::topocentric_kf::branching::write_archived_batch`]/
-    /// [`crate::topocentric_kf::branching::read_archived_log`]. Sibling of
+    /// [`crate::topocentric_kf::branching::ARCHIVE_LOG_FILENAME`]. Sibling of
     /// [`Self::snapshot_path`] under `storage_path`.
     pub fn archive_log_path(&self) -> Utf8PathBuf {
         self.storage_path_buf()

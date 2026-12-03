@@ -1,0 +1,24 @@
+[package]
+name = "fink-fat-io"
+description = "File I/O of the Fink-FAT engine: branch-collection snapshots, append-only framed logs and the archive of closed trajectories, kept out of the pure fink-fat-engine."
+readme = "README.md"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+
+[dependencies]
+fink-fat-engine = { workspace = true }
+camino = { workspace = true }
+# Snapshots are memory-mapped rather than read into a heap buffer.
+memmap2 = { workspace = true }
+rkyv = { workspace = true, features = ["pointer_width_64"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

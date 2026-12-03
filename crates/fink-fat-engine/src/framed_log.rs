@@ -1,4 +1,6 @@
-//! Append-only logs of length-prefixed `rkyv` frames.
+//! Append-only logs of length-prefixed `rkyv` frames: the pure encoding and
+//! decoding. Reading and appending log *files* lives in `fink-fat-io`
+//! (`fink_fat_io::framed_file`).
 //!
 //! # Format
 //!
@@ -9,30 +11,26 @@
 //! ```
 //!
 //! with no header and no trailer, so appending a frame is a single
-//! `write_all` pair at the end of the file and never rewrites what is
-//! already there.
+//! `write_all` at the end of the file and never rewrites what is already
+//! there.
 //!
 //! # Crash tolerance
 //!
 //! A process killed while writing (OOM kill, power loss) can only leave a
 //! *truncated last frame*: a cut length prefix, or a payload shorter than its
-//! prefix announces. [`read_frames`] returns every complete frame before it
-//! and reports where the valid prefix of the file ends
-//! ([`FramedRead::valid_len`]), so a writer that wants to keep appending can
-//! first cut the torn tail off — otherwise the stale prefix would swallow the
-//! next frames.
+//! prefix announces. [`RawFrames`] stops before it and reports where the
+//! valid prefix of the log ends ([`FrameBounds::valid_len`]), so a writer
+//! that wants to keep appending can first cut the torn tail off. Otherwise
+//! the stale prefix would swallow the next frames.
 //!
 //! # Users
 //!
 //! * the archive of closed trajectories
-//!   ([`write_archived_batch`](crate::topocentric_kf::branching::write_archived_batch) /
-//!   [`read_archived_log`](crate::topocentric_kf::branching::read_archived_log)),
+//!   ([`ArchivedTrajectory`](crate::topocentric_kf::branching::ArchivedTrajectory)),
 //!   one frame per night;
-//! * `fink-fat-stream`'s night journal, one frame per batch of alerts.
+//! * `fink-fat-stream`'s night journal (one frame per batch of alerts) and
+//!   SQL outbox (one frame per batch of rows).
 
-use std::io::{self, Read, Write};
-
-use camino::Utf8Path;
 use rkyv::{
     Archive, Deserialize, Serialize,
     api::high::{HighDeserializer, HighSerializer, HighValidator},
@@ -42,188 +40,272 @@ use rkyv::{
     util::AlignedVec,
 };
 
-use crate::error::{EngineError, FinkFatError};
+use crate::error::FrameError;
 
 /// Byte length of a frame's length prefix.
 pub const FRAME_PREFIX_LEN: u64 = 8;
 
-/// Append `value` to `writer` as one frame (see the [module doc](self)).
-///
-/// The caller owns buffering and durability: wrap the file in a
-/// `BufWriter` and flush / fsync after the frames that must survive a crash.
+/// Encode `value` as one complete frame: length prefix, then payload (see
+/// the [module doc](self)).
 ///
 /// # Errors
-/// [`FinkFatError::Message`] when `value` fails to serialize,
-/// [`FinkFatError::Io`] when the write fails.
-pub fn write_frame<T, W>(writer: &mut W, value: &T) -> Result<(), EngineError>
+/// [`FrameError::Encode`] when `value` fails to serialize.
+pub fn encode_frame<T>(value: &T) -> Result<Vec<u8>, FrameError>
 where
     T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, rancor::Error>>,
-    W: Write,
 {
-    let bytes =
-        rkyv::to_bytes::<rancor::Error>(value).map_err(|e| FinkFatError::Message(e.to_string()))?;
-    writer
-        .write_all(&(bytes.len() as u64).to_le_bytes())
-        .map_err(FinkFatError::Io)?;
-    writer.write_all(&bytes).map_err(FinkFatError::Io)?;
-    Ok(())
+    let payload =
+        rkyv::to_bytes::<rancor::Error>(value).map_err(|e| FrameError::Encode(e.to_string()))?;
+    let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN as usize + payload.len());
+    frame.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
 }
 
-/// Everything [`read_frames`] recovered from a log.
+/// Decode one frame `payload` (without its length prefix).
+///
+/// The payload is copied into an [`AlignedVec`] first: rkyv validation
+/// needs it at its archive alignment, which a slice of a log buffer does
+/// not guarantee (a payload starts 8 bytes after a frame of any length).
+///
+/// # Arguments
+/// * `payload` – The frame's payload bytes.
+/// * `offset` – Byte offset of the frame in its log, for the error message.
+///
+/// # Errors
+/// [`FrameError::Decode`] when the payload fails rkyv validation.
+pub fn decode_frame<T>(payload: &[u8], offset: u64) -> Result<T, FrameError>
+where
+    T: Archive,
+    T::Archived: for<'a> CheckBytes<HighValidator<'a, rancor::Error>>
+        + Deserialize<T, HighDeserializer<rancor::Error>>,
+{
+    let mut aligned = AlignedVec::<16>::with_capacity(payload.len());
+    aligned.extend_from_slice(payload);
+    rkyv::from_bytes::<T, rancor::Error>(&aligned).map_err(|e| FrameError::Decode {
+        offset,
+        message: e.to_string(),
+    })
+}
+
+/// Where the valid prefix of a log ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameBounds {
+    /// Byte length of the valid prefix of the log: the end of the last
+    /// complete frame. Equal to the log length unless [`Self::torn_tail`].
+    pub valid_len: u64,
+    /// Whether the log ends with a truncated frame.
+    pub torn_tail: bool,
+}
+
+/// Iterator over the payloads of the complete frames of a log held in
+/// memory, without decoding them.
+///
+/// Yields `(offset, payload)` pairs, `offset` being where the frame (its
+/// length prefix) starts. Stops at the end of the log or at a torn tail;
+/// [`Self::bounds`] then tells which.
+#[derive(Debug, Clone)]
+pub struct RawFrames<'a> {
+    bytes: &'a [u8],
+    /// End of the last complete frame yielded so far.
+    valid_len: u64,
+    /// Set once a truncated frame was met.
+    torn_tail: bool,
+}
+
+impl<'a> RawFrames<'a> {
+    /// Iterate the frames of the whole log `bytes`.
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            valid_len: 0,
+            torn_tail: false,
+        }
+    }
+
+    /// Valid prefix of the frames read so far. Complete once the iterator
+    /// returned `None`.
+    pub fn bounds(&self) -> FrameBounds {
+        FrameBounds {
+            valid_len: self.valid_len,
+            torn_tail: self.torn_tail,
+        }
+    }
+
+    /// Run through the whole log and return its [`FrameBounds`], without
+    /// decoding any payload.
+    pub fn scan(bytes: &'a [u8]) -> FrameBounds {
+        let mut frames = Self::new(bytes);
+        frames.by_ref().for_each(drop);
+        frames.bounds()
+    }
+}
+
+impl<'a> Iterator for RawFrames<'a> {
+    type Item = (u64, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.valid_len;
+        let rest = &self.bytes[start as usize..];
+        if rest.is_empty() {
+            return None;
+        }
+        let Some((prefix, rest)) = rest.split_first_chunk::<{ FRAME_PREFIX_LEN as usize }>() else {
+            self.torn_tail = true;
+            return None;
+        };
+        // A payload announced past the end of the log is a torn tail —
+        // checked before slicing, so a garbage prefix never panics.
+        let len = u64::from_le_bytes(*prefix);
+        if len > rest.len() as u64 {
+            self.torn_tail = true;
+            return None;
+        }
+        self.valid_len = start + FRAME_PREFIX_LEN + len;
+        Some((start, &rest[..len as usize]))
+    }
+}
+
+/// Everything [`decode_frames`] recovered from a log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FramedRead<T> {
     /// Every complete frame, in the order they were appended.
     pub frames: Vec<T>,
-    /// Byte length of the valid prefix of the file: the end of the last
-    /// complete frame. Equal to the file length unless [`Self::torn_tail`].
-    pub valid_len: u64,
-    /// Whether the file ends with a truncated frame (ignored by the read).
-    pub torn_tail: bool,
+    /// Where the valid prefix of the log ends.
+    pub bounds: FrameBounds,
 }
 
 impl<T> Default for FramedRead<T> {
     fn default() -> Self {
         Self {
             frames: Vec::new(),
-            valid_len: 0,
-            torn_tail: false,
+            bounds: FrameBounds::default(),
         }
     }
 }
 
-/// Read every frame of the log at `path` (see the [module doc](self)).
-///
-/// A missing file is an empty log (`Ok` with no frame): a run that has not
-/// written anything yet simply has no file. A truncated last frame is
-/// tolerated and reported through [`FramedRead::torn_tail`].
-///
-/// The whole log is materialized in memory: logs are read offline or once at
-/// start-up, never on the hot path.
+/// Decode every complete frame of the log `bytes` (see the
+/// [module doc](self)). A truncated last frame is tolerated and reported
+/// through [`FrameBounds::torn_tail`].
 ///
 /// # Errors
-/// [`FinkFatError::Io`] when the file cannot be read, [`FinkFatError::Message`]
-/// when a *complete* frame fails `rkyv` validation (a corrupt file, as
-/// opposed to a torn tail).
-pub fn read_frames<T>(path: &Utf8Path) -> Result<FramedRead<T>, EngineError>
+/// [`FrameError::Decode`] when a *complete* frame fails rkyv validation (a
+/// corrupt log, as opposed to a torn tail).
+pub fn decode_frames<T>(bytes: &[u8]) -> Result<FramedRead<T>, FrameError>
 where
     T: Archive,
     T::Archived: for<'a> CheckBytes<HighValidator<'a, rancor::Error>>
         + Deserialize<T, HighDeserializer<rancor::Error>>,
 {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FramedRead::default()),
-        Err(e) => return Err(FinkFatError::Io(e).into()),
-    };
-    let file_len = file.metadata().map_err(FinkFatError::Io)?.len();
-    let mut reader = io::BufReader::new(file);
-
-    let mut out = FramedRead::default();
-    let mut len_buf = [0u8; FRAME_PREFIX_LEN as usize];
-    loop {
-        match reader.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                out.torn_tail = out.valid_len < file_len;
-                break;
-            }
-            Err(e) => return Err(FinkFatError::Io(e).into()),
-        }
-        let len = u64::from_le_bytes(len_buf);
-
-        // A payload announced past the end of the file is a torn tail —
-        // checked before allocating, so a garbage prefix never triggers a
-        // huge allocation.
-        let frame_end = out.valid_len + FRAME_PREFIX_LEN;
-        if len > file_len.saturating_sub(frame_end) {
-            out.torn_tail = true;
-            break;
-        }
-
-        // `AlignedVec`, not `Vec<u8>`: rkyv validation needs the payload at
-        // its archive alignment, which a byte vector does not guarantee.
-        let mut payload = AlignedVec::<16>::new();
-        payload.resize(len as usize, 0);
-        reader
-            .read_exact(&mut payload[..])
-            .map_err(FinkFatError::Io)?;
-
-        let frame = rkyv::from_bytes::<T, rancor::Error>(&payload)
-            .map_err(|e| FinkFatError::Message(e.to_string()))?;
-        out.frames.push(frame);
-        out.valid_len = frame_end + len;
-    }
-    Ok(out)
+    let mut raw = RawFrames::new(bytes);
+    let frames = raw
+        .by_ref()
+        .map(|(offset, payload)| decode_frame(payload, offset))
+        .collect::<Result<_, _>>()?;
+    Ok(FramedRead {
+        frames,
+        bounds: raw.bounds(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use camino::Utf8PathBuf;
-    use tempfile::TempDir;
 
-    fn log_path(dir: &TempDir) -> Utf8PathBuf {
-        Utf8PathBuf::from_path_buf(dir.path().join("log.rkyvlog")).expect("utf8 tempdir")
-    }
-
-    fn write_all_frames(path: &Utf8Path, frames: &[Vec<u64>]) {
-        let mut file = std::fs::File::create(path).expect("create log");
-        for frame in frames {
-            write_frame(&mut file, frame).expect("write frame");
-        }
-        file.flush().expect("flush");
+    fn log_of(frames: &[Vec<u64>]) -> Vec<u8> {
+        frames
+            .iter()
+            .flat_map(|frame| encode_frame(frame).expect("encode frame"))
+            .collect()
     }
 
     #[test]
-    fn missing_file_is_an_empty_log() {
-        let dir = TempDir::new().expect("tempdir");
-        let read = read_frames::<Vec<u64>>(&log_path(&dir)).expect("read");
+    fn an_empty_log_has_no_frame() {
+        let read = decode_frames::<Vec<u64>>(&[]).expect("decode");
         assert_eq!(read, FramedRead::default());
     }
 
     #[test]
     fn frames_round_trip_in_order() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = log_path(&dir);
         let frames = vec![vec![1, 2, 3], vec![], vec![42]];
-        write_all_frames(&path, &frames);
+        let log = log_of(&frames);
 
-        let read = read_frames::<Vec<u64>>(&path).expect("read");
+        let read = decode_frames::<Vec<u64>>(&log).expect("decode");
         assert_eq!(read.frames, frames);
-        assert!(!read.torn_tail);
-        assert_eq!(read.valid_len, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(
+            read.bounds,
+            FrameBounds {
+                valid_len: log.len() as u64,
+                torn_tail: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_frame_is_its_length_then_its_payload() {
+        let frame = encode_frame(&vec![7u64, 8]).unwrap();
+        let payload = rkyv::to_bytes::<rancor::Error>(&vec![7u64, 8]).unwrap();
+        assert_eq!(frame[..8], (payload.len() as u64).to_le_bytes());
+        assert_eq!(&frame[8..], &payload[..]);
     }
 
     #[test]
     fn a_torn_tail_is_dropped_and_reported() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = log_path(&dir);
-        write_all_frames(&path, &[vec![7, 8]]);
-        let first_len = std::fs::metadata(&path).unwrap().len();
-        write_all_frames(&path, &[vec![7, 8], vec![9; 32]]);
-        let full_len = std::fs::metadata(&path).unwrap().len();
-        let first_only = vec![vec![7, 8]];
+        let first_len = log_of(&[vec![7, 8]]).len();
+        let full = log_of(&[vec![7, 8], vec![9; 32]]);
 
         // Cut inside the second frame's length prefix, then inside its payload.
-        for cut in [first_len + 4, full_len - 3] {
-            let bytes = std::fs::read(&path).unwrap();
-            let torn_path = Utf8PathBuf::from(format!("{path}.{cut}"));
-            std::fs::write(&torn_path, &bytes[..cut as usize]).unwrap();
-
-            let read = read_frames::<Vec<u64>>(&torn_path).expect("read torn log");
-            assert_eq!(read.frames, first_only, "cut at {cut}");
-            assert!(read.torn_tail, "cut at {cut}");
-            assert_eq!(read.valid_len, first_len, "cut at {cut}");
+        for cut in [first_len + 4, full.len() - 3] {
+            let read = decode_frames::<Vec<u64>>(&full[..cut]).expect("decode torn log");
+            assert_eq!(read.frames, vec![vec![7, 8]], "cut at {cut}");
+            assert_eq!(
+                read.bounds,
+                FrameBounds {
+                    valid_len: first_len as u64,
+                    torn_tail: true
+                },
+                "cut at {cut}"
+            );
         }
     }
 
     #[test]
+    fn a_huge_announced_length_is_a_torn_tail() {
+        let mut log = log_of(&[vec![1]]);
+        let valid_len = log.len() as u64;
+        log.extend(u64::MAX.to_le_bytes());
+        log.extend([0; 4]);
+        assert_eq!(
+            RawFrames::scan(&log),
+            FrameBounds {
+                valid_len,
+                torn_tail: true
+            }
+        );
+    }
+
+    #[test]
+    fn scanning_does_not_decode_payloads() {
+        let mut log = 4u64.to_le_bytes().to_vec();
+        log.extend([0xFF; 4]);
+        assert_eq!(
+            RawFrames::scan(&log),
+            FrameBounds {
+                valid_len: log.len() as u64,
+                torn_tail: false
+            }
+        );
+    }
+
+    #[test]
     fn a_complete_but_corrupt_frame_is_an_error() {
-        let dir = TempDir::new().expect("tempdir");
-        let path = log_path(&dir);
-        let mut bytes = 4u64.to_le_bytes().to_vec();
-        bytes.extend([0xFF; 4]);
-        std::fs::write(&path, bytes).unwrap();
-        assert!(read_frames::<Vec<u64>>(&path).is_err());
+        let mut log = log_of(&[vec![1]]);
+        let corrupt_offset = log.len() as u64;
+        log.extend(4u64.to_le_bytes());
+        log.extend([0xFF; 4]);
+        assert!(matches!(
+            decode_frames::<Vec<u64>>(&log),
+            Err(FrameError::Decode { offset, .. }) if offset == corrupt_offset
+        ));
     }
 }

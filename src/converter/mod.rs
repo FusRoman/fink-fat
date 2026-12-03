@@ -1,8 +1,6 @@
 use camino::Utf8PathBuf;
-use fink_fat_engine::{
-    engine_config::EngineConfig,
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
-};
+use fink_fat_engine::engine_config::EngineConfig;
+use fink_fat_io::{archive, snapshot};
 
 use crate::{
     converter::{
@@ -27,16 +25,15 @@ pub fn convert(
 
     let kalman_context = engine_config.build_context();
 
-    let mut collection = if snapshot_path.exists() {
-        BranchCollection::load_snapshot_from_disk(&snapshot_path, &kalman_context, &engine_config)?
-    } else {
-        return Err(FinkFatError::NoSnapshot)?;
-    };
+    if !snapshot_path.exists() {
+        return Err(FinkFatError::NoSnapshot.into());
+    }
+    let mut collection = snapshot::load(&snapshot_path, &kalman_context, &engine_config)?;
 
     // Archived trajectories no longer live in the snapshot (see
     // `BranchCollection::archived`'s doc) — load the full run's archive from
     // its own append-only log instead.
-    collection.archived = read_archived_log(&engine_config.archive_log_path())?;
+    collection.archived = archive::read_log(&engine_config.archive_log_path())?;
 
     println!("Number of branch: {}", collection.branches.len());
     println!(

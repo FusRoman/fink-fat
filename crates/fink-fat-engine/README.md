@@ -11,9 +11,10 @@ multi-night candidate trajectories of Solar System objects. The approach is
 - branches compete through a log-likelihood ratio against the local alert
   density.
 
-Its I/O is limited to reading the YAML configuration, reading and writing its
-snapshot and archive files, and loading the JPL ephemeris and UT1 data when a
-`KalmanContext` is built. The CLI (`fink-fat`), the evaluation tools (`fink-fat-eval`)
+It encodes and decodes its snapshot and archive as bytes but does not read or
+write those files: [`fink-fat-io`](../fink-fat-io/README.md) does. Its
+remaining I/O is reading the YAML configuration, and loading the JPL ephemeris
+and UT1 data when a `KalmanContext` is built. The CLI (`fink-fat`), the evaluation tools (`fink-fat-eval`)
 and the web explorer (`fink-fat-explorer`) all sit on top of it. See the
 [workspace README](../../README.md) for how to run the pipeline.
 
@@ -583,8 +584,12 @@ Components larger than `max_component_size` (default 8) are dissolved.
 
 | File (under `storage_path`) | Content |
 | --- | --- |
-| `branch_collection.rkyv` | `BranchCollectionSnapshot`: the live branches, `current_step` and last night's consumed-then-pruned IDs. Serialised with rkyv and loaded via `mmap`. The CLI writes a `.tmp` file, then renames it. |
-| `archived_trajectories.rkyvlog` | Append-only log. Each record is a little-endian `u64` length followed by an rkyv `Vec<ArchivedTrajectory>` (one batch per night). A truncated tail is ignored on read. A corrupt complete record is an error. |
+| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters and the last closed night. A file without the header is a legacy snapshot, upgraded on read. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
+| `archived_trajectories.rkyvlog` | Append-only `framed_log`. Each frame is a little-endian `u64` length followed by an rkyv `Vec<ArchivedTrajectory>` (one batch per night). A truncated last frame is ignored on read. A corrupt complete frame is an error. |
+
+The engine only converts between these formats and bytes. Reading and writing
+the files (memory map, atomic replacement of the snapshot, repair of a torn
+log tail) is done by [`fink-fat-io`](../fink-fat-io/README.md).
 
 The `KalmanContext` (ephemeris, UT1) and the configuration are not
 persisted. They are rebuilt at start-up, so a snapshot can be resumed with a
@@ -685,7 +690,7 @@ src/
 │                         search / filters, LLR, detection probability,
 │                         pruning, discovery, archive, merge, BranchCollection
 ├── logging/              LogTarget trait, target registry, subscriber
-├── framed_log.rs         append-only length-prefixed rkyv logs (archive)
+├── framed_log.rs         encoding of append-only length-prefixed rkyv logs
 └── error.rs              EngineError and shared error types
 ```
 

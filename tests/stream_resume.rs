@@ -7,11 +7,14 @@
 //!
 //! * **reference**: start to finish;
 //! * **interrupted**: stopped mid-night — the driver is dropped without
-//!   closing, as a killed process would leave it — then restarted from its
-//!   storage with a fresh replay of the whole dump.
+//!   closing, as a killed process would leave it, with a batch torn at the
+//!   end of the archive log — then restarted from its storage with a fresh
+//!   replay of the whole dump.
 //!
 //! Both must end on the same state: same branches (id-agnostic fingerprint,
 //! see `common/`), same id counters, same last closed night, same archive.
+//!
+//! A damaged snapshot, on the other hand, must stop the driver.
 
 mod common;
 
@@ -19,11 +22,11 @@ use common::{
     archived_hash, combine_unordered, load_fixture, night_fingerprint,
     stream::{day_obs_of, engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
+use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_io::{IoError, archive, snapshot};
+use fink_fat_stream::{
+    AlertRecord, Driver, DriverConfig, DriverStats, ReplaySource, StreamError, StreamPaths,
 };
-use fink_fat_stream::{AlertRecord, Driver, DriverConfig, DriverStats, ReplaySource, StreamPaths};
 
 /// Alerts per replay batch: one, so the driver can be stopped anywhere.
 const BATCH_SIZE: usize = 1;
@@ -42,12 +45,11 @@ fn driver<'a>(
 /// Everything the two runs must agree on, read back from storage.
 fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = BranchCollection::load_snapshot_from_disk(&paths.snapshot, ctx, config)
-        .expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
-    let archived = read_archived_log(&paths.archive).expect("read archive");
+    let archived = archive::read_log(&paths.archive).expect("read archive");
     (
         night_fingerprint(last_closed, &collection),
         format!("{:?}", collection.ids),
@@ -74,6 +76,10 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
         fink_fat_sql::Survey::Lsst.mpc_code()
     );
     assert!(reference.n_nights_closed > STOP_AFTER_NIGHTS);
+    assert!(
+        reference.n_archived > 0,
+        "the reference run must archive trajectories, or the archive comparison is vacuous"
+    );
 
     // Interrupted: stop mid-night, once a visit of the open night was advanced.
     let config = engine_config(&storage_dir(&tmp, "interrupted"));
@@ -94,11 +100,21 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     }
     let stopped_at = first.open_night_id();
     drop(first);
-    let journal = StreamPaths::under(&config).journal;
+    let paths = StreamPaths::under(&config);
     assert!(
-        std::fs::metadata(&journal).expect("journal exists").len() > 0,
+        std::fs::metadata(&paths.journal)
+            .expect("journal exists")
+            .len()
+            > 0,
         "the open night must be journaled"
     );
+    // The kill also tore a batch being appended to the archive: a length
+    // prefix announcing more bytes than were written. The restart must cut
+    // it off, or it swallows every batch archived after it.
+    let mut archive_bytes = std::fs::read(&paths.archive).expect("read archive");
+    archive_bytes.extend(1_000_000u64.to_le_bytes());
+    archive_bytes.extend([0xAB; 64]);
+    std::fs::write(&paths.archive, &archive_bytes).expect("tear the archive");
 
     // Restart from storage, replaying the whole dump again.
     let resumed_driver = driver(&alerts, &ctx, &config);
@@ -117,6 +133,32 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     assert_eq!(
         final_state(&ctx, &config),
         final_state(&reference_ctx, &reference_config)
+    );
+}
+
+/// A snapshot that exists but cannot be decoded is an error naming it,
+/// never a fresh start: starting empty would drop every live lineage at the
+/// next night close.
+#[test]
+fn a_damaged_snapshot_stops_the_driver() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let config = engine_config(&storage_dir(&tmp, "damaged"));
+    let ctx = config.build_context();
+    let paths = StreamPaths::under(&config);
+    std::fs::write(&paths.snapshot, b"FFATSNAP\x01\x00\x00\x00damaged").expect("write snapshot");
+
+    let source = ReplaySource::from_records(Vec::new(), BATCH_SIZE);
+    let started = Driver::new(source, DriverConfig::default(), &ctx, &config);
+
+    match started {
+        Err(StreamError::File(IoError::Snapshot { path, .. })) => assert_eq!(path, paths.snapshot),
+        Err(other) => panic!("expected a snapshot error, got {other}"),
+        Ok(_) => panic!("the driver started on a damaged snapshot"),
+    }
+    assert_eq!(
+        std::fs::read(&paths.snapshot).expect("read snapshot"),
+        b"FFATSNAP\x01\x00\x00\x00damaged",
+        "the damaged snapshot is not overwritten"
     );
 }
 

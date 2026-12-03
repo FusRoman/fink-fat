@@ -28,10 +28,8 @@ use common::{
 };
 use fink_fat_ades::model::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_QUERY};
 use fink_fat_engine::engine_config::kalman_context::KalmanContext;
-use fink_fat_engine::{
-    engine_config::EngineConfig,
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
-};
+use fink_fat_engine::{engine_config::EngineConfig, topocentric_kf::branching::BranchCollection};
+use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::{
     SqlError, Survey, incremental, night_sync, rows::ObservationRow, write_bulk_tables,
 };
@@ -224,9 +222,8 @@ fn final_collection<'a>(
     config: &'a EngineConfig,
 ) -> BranchCollection<'a, 'a> {
     let paths = StreamPaths::under(config);
-    let mut collection = BranchCollection::load_snapshot_from_disk(&paths.snapshot, ctx, config)
-        .expect("load snapshot");
-    collection.archived = read_archived_log(&paths.archive).expect("read archive");
+    let mut collection = snapshot::load(&paths.snapshot, ctx, config).expect("load snapshot");
+    collection.archived = archive::read_log(&paths.archive).expect("read archive");
     collection
 }
 

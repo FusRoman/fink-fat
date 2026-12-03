@@ -44,9 +44,14 @@ pub enum StreamError {
     #[error(transparent)]
     Polars(#[from] PolarsError),
 
-    /// Filesystem error (journal, archive log, storage directory).
+    /// Filesystem error (storage directory, legacy logs).
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// The engine's state files (snapshot, archive log) or the driver's own
+    /// logs (journal, SQL outbox) could not be read or written.
+    #[error(transparent)]
+    File(#[from] fink_fat_io::IoError),
 
     /// The stream configuration file could not be read or parsed.
     #[error("stream configuration {path}: {message}")]

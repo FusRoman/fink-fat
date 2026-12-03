@@ -63,14 +63,12 @@ pub mod orchestrate;
 pub mod pruning;
 pub mod visit;
 
-pub use archive::{
-    ARCHIVE_LOG_FILENAME, ArchivedTrajectory, read_archived_log, write_archived_batch,
-};
+pub use archive::{ARCHIVE_LOG_FILENAME, ArchivedTrajectory};
 pub use branch::{Branch, BranchSnapshot};
 pub use branch_id::BranchId;
 pub use collection::{
     BranchCollection, BranchCollectionSnapshot, SNAPSHOT_FILENAME, SNAPSHOT_HEADER_LEN,
-    SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotFormat, decode_snapshot, parse_snapshot_header,
-    read_snapshot_file, snapshot_header, write_snapshot_file,
+    SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotFormat, decode_snapshot, encode_snapshot_into,
+    parse_snapshot_header, snapshot_header,
 };
 pub use night_session::{IdCounters, NightRefused, NightSession, VisitOutcome};

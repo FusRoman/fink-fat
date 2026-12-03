@@ -60,6 +60,7 @@ use fink_fat_engine::{
         visit::group_observations_into_visits,
     },
 };
+use fink_fat_io::snapshot;
 use fink_fat_stream::LiveNight;
 use photom::{NightId, observation_dataset::ObsDataset};
 
@@ -165,16 +166,13 @@ fn resume_from_snapshot_matches_golden_fingerprint() {
     }
 
     // Persist, then resume from disk exactly as a restarted process would.
-    collection
-        .save_snapshot_to_disk(&snapshot_path)
-        .expect("save snapshot");
+    snapshot::save(&snapshot_path, &collection).expect("save snapshot");
     let saved_ids: IdCounters = collection.ids;
     let saved_last_closed = collection.last_closed_night_id;
     let saved_step = collection.current_step;
     let saved_branches = collection.branches.len();
     drop(collection);
-    let mut collection = BranchCollection::load_snapshot_from_disk(&snapshot_path, &ctx, &config)
-        .expect("load snapshot");
+    let mut collection = snapshot::load(&snapshot_path, &ctx, &config).expect("load snapshot");
     assert_eq!(collection.ids, saved_ids);
     assert_eq!(collection.last_closed_night_id, saved_last_closed);
     assert_eq!(collection.current_step, saved_step);

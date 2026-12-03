@@ -70,6 +70,10 @@ All files live under the engine's `storage_path`:
 | `night_journal.v2.rkyvlog` | Journal of the open night: accepted alerts and "visit emitted" markers. |
 | `sql_outbox.v2.rkyvlog` | Rows not yet written to Postgres (see [Postgres](#postgres)). |
 
+The snapshot, the archive and the two logs are read and written through
+[`fink-fat-io`](../fink-fat-io/README.md): atomic replacement of the
+snapshot, and on opening a log, a torn last frame left by a crash is cut off.
+
 Each batch from the source is journaled and fsynced **before** it is
 acknowledged.
 

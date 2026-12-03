@@ -23,7 +23,6 @@ ahash = { workspace = true }
 photom = { workspace = true, features = ["serde"] }
 outfit = { workspace = true, features = ["serde"] }
 rkyv = { workspace = true, features = ["pointer_width_64"] }
-memmap2 = { workspace = true }
 nalgebra = { workspace = true }
 rayon = { workspace = true }
 

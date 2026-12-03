@@ -108,8 +108,6 @@
 //! nights are late, and nothing is counted twice.
 
 use std::{
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -117,8 +115,9 @@ use std::{
 use camino::Utf8PathBuf;
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{BranchCollection, write_archived_batch},
+    topocentric_kf::branching::BranchCollection,
 };
+use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::rows::ObservationRow;
 use photom::{NightId, observation_dataset::observation::ObservationInput};
 
@@ -278,7 +277,7 @@ pub struct Driver<'ctx, 'cfg, S> {
     /// Journal of the open night.
     journal: NightJournal,
     /// Archive log, open in append mode for the driver's whole life.
-    archive: BufWriter<File>,
+    archive: archive::Appender,
     /// Cuts, conversion, and the set of `diaSourceId`s accepted tonight.
     ingestor: Ingestor,
     /// Journal entries of the current batch, in the order the driver
@@ -308,7 +307,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// 1. Create `storage_path` if missing.
     /// 2. Load the snapshot if there is one, else start from an empty
     ///    collection (a first run).
-    /// 3. Open the archive log in append mode.
+    /// 3. Open the archive log in append mode (cutting a torn last batch).
     /// 4. Open the journal (cutting a torn last frame) and read its entries.
     /// 5. With a `database:` configuration: open the SQL sink (and its
     ///    outbox), then publish the loaded collection if the database is
@@ -340,21 +339,8 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ) -> Result<Self> {
         std::fs::create_dir_all(engine_config.storage_path())?;
         let paths = StreamPaths::under(engine_config);
-        let collection = if paths.snapshot.exists() {
-            BranchCollection::load_snapshot_from_disk(
-                &paths.snapshot,
-                kalman_context,
-                engine_config,
-            )?
-        } else {
-            BranchCollection::empty()
-        };
-        let archive = BufWriter::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&paths.archive)?,
-        );
+        let collection = snapshot::load_or_empty(&paths.snapshot, kalman_context, engine_config)?;
+        let archive = archive::Appender::open(&paths.archive)?;
         let (journal, entries) = NightJournal::open(&paths.journal)?;
         let ingestor = Ingestor::new(config.ingest.quality_cuts, config.ingest.conversion);
         let sink = config
@@ -945,9 +931,8 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         // 3. Persistence: archive, SQL outbox, snapshot, journal — in this
         // order.
         let n_archived = collection.archived.len();
-        write_archived_batch(&mut self.archive, &collection.archived)?;
-        self.archive.flush()?;
-        self.archive.get_ref().sync_data()?;
+        self.archive.append(&collection.archived)?;
+        self.archive.sync()?;
         // `archived` is this night's batch only; once on disk (and queued
         // for Postgres), no need to carry it in RAM, nor in the snapshot.
         let archived = std::mem::take(&mut collection.archived);
@@ -956,7 +941,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             sink.queue_archived(archived)?;
             sink.sync_outbox()?;
         }
-        collection.save_snapshot_to_disk(&self.paths.snapshot)?;
+        snapshot::save(&self.paths.snapshot, &collection)?;
         self.pending.clear();
         self.journal.truncate()?;
 

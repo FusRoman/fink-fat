@@ -50,7 +50,8 @@
 //! # Durability
 //!
 //! Entries are written as [`framed_log`](fink_fat_engine::framed_log)
-//! frames, one per call to [`NightJournal::append`] (one per source batch).
+//! frames through a [`framed_file::Appender`], one per call to
+//! [`NightJournal::append`] (one per source batch).
 //! The driver [`syncs`](NightJournal::sync) the journal **before
 //! acknowledging** the batch to the source: an acknowledged alert is always
 //! on disk, and whatever a crash loses was never acknowledged, so the
@@ -64,13 +65,8 @@
 //! Once the night is closed and its snapshot written, the journal is
 //! [`truncated`](NightJournal::truncate).
 
-use std::{
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
-};
-
 use camino::Utf8Path;
-use fink_fat_engine::framed_log::{read_frames, write_frame};
+use fink_fat_io::framed_file;
 
 use crate::{error::Result, log_format::check_legacy_logs, record::AlertRecord};
 
@@ -107,9 +103,8 @@ pub enum JournalEntry {
 /// [`Self::truncate`] (night closed).
 #[derive(Debug)]
 pub struct NightJournal {
-    /// The journal file, opened in append mode: every write lands at its
-    /// current end, including after a truncation.
-    writer: BufWriter<File>,
+    /// The journal file, one frame per source batch.
+    log: framed_file::Appender<Vec<JournalEntry>>,
 }
 
 impl NightJournal {
@@ -118,12 +113,11 @@ impl NightJournal {
     /// # Steps
     /// 0. Refuse a non-empty journal of an older format next to `path`
     ///    (an empty one is removed), see [`check_legacy_logs`].
-    /// 1. Read every complete frame ([`read_frames`]); a missing file is an
-    ///    empty journal.
-    /// 2. Open the file in append mode (creating it if needed).
-    /// 3. If the file ends with a torn frame (the process died mid-write),
-    ///    truncate it to the end of the last complete frame and fsync, so
-    ///    the next frames append right after valid data.
+    /// 1. Open the file in append mode, creating it if needed
+    ///    ([`framed_file::Appender::open`]), and read every complete frame.
+    /// 2. If the file ends with a torn frame (the process died mid-write),
+    ///    it is truncated to the end of the last complete frame and fsynced,
+    ///    so the next frames append right after valid data.
     ///
     /// # Arguments
     /// * `path` – Journal file, usually
@@ -139,24 +133,8 @@ impl NightJournal {
     /// file, as opposed to a torn tail).
     pub fn open(path: &Utf8Path) -> Result<(Self, Vec<JournalEntry>)> {
         check_legacy_logs(path, LEGACY_JOURNAL_FILENAMES)?;
-        let read = read_frames::<Vec<JournalEntry>>(path)?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        if read.torn_tail {
-            tracing::warn!(
-                %path,
-                valid_len = read.valid_len,
-                "night journal ends with a torn frame, truncated"
-            );
-            file.set_len(read.valid_len)?;
-            file.sync_all()?;
-        }
-        let entries = read.frames.into_iter().flatten().collect();
-        Ok((
-            Self {
-                writer: BufWriter::new(file),
-            },
-            entries,
-        ))
+        let (log, frames) = framed_file::Appender::open(path)?;
+        Ok((Self { log }, frames.into_iter().flatten().collect()))
     }
 
     /// Append `entries` as one frame.
@@ -173,7 +151,7 @@ impl NightJournal {
     /// Serialization or I/O error.
     pub fn append(&mut self, entries: Vec<JournalEntry>) -> Result<()> {
         if !entries.is_empty() {
-            write_frame(&mut self.writer, &entries)?;
+            self.log.append(&entries)?;
         }
         Ok(())
     }
@@ -182,32 +160,22 @@ impl NightJournal {
     /// durable on return. The driver calls it once per batch, right before
     /// acknowledging the batch to the source.
     ///
-    /// `sync_data` (not `sync_all`): only the content and length matter, not
-    /// the file's timestamps.
-    ///
     /// # Errors
     /// I/O error.
     pub fn sync(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_data()?;
-        Ok(())
+        Ok(self.log.sync()?)
     }
 
     /// Empty the journal durably, because the night it described is closed
     /// and persisted in the snapshot.
     ///
-    /// Buffered entries are flushed first (then truncated with the rest),
-    /// so none lands *after* the truncation. Because the file is in append
-    /// mode, the next [`Self::append`] writes at offset 0.
+    /// See [`framed_file::Appender::truncate`]: the next [`Self::append`]
+    /// writes at offset 0.
     ///
     /// # Errors
     /// I/O error.
     pub fn truncate(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        let file = self.writer.get_ref();
-        file.set_len(0)?;
-        file.sync_all()?;
-        Ok(())
+        Ok(self.log.truncate()?)
     }
 }
 
@@ -266,7 +234,7 @@ mod tests {
 
         // Simulate a crash in the middle of the second frame.
         let len = std::fs::metadata(&path).unwrap().len();
-        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(len - 5).unwrap();
         drop(file);
 

@@ -46,10 +46,8 @@ use common::{
     load_fixture, night_fingerprint,
     stream::{engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
-};
+use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_io::{archive, snapshot};
 use fink_fat_stream::{
     AlertRecord, AlertSource, Driver, DriverConfig, DriverStats, ReplaySource, StreamPaths,
     record::UNIX_EPOCH_MJD,
@@ -70,12 +68,11 @@ const PARTITIONS: i32 = 4;
 /// `stream_resume.rs`).
 fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = BranchCollection::load_snapshot_from_disk(&paths.snapshot, ctx, config)
-        .expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
-    let archived = read_archived_log(&paths.archive).expect("read archive");
+    let archived = archive::read_log(&paths.archive).expect("read archive");
     (
         night_fingerprint(last_closed, &collection),
         format!("{:?}", collection.ids),
