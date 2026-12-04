@@ -4088,7 +4088,8 @@
         {
           "name": "night_id",
           "type": "bigint",
-          "nullable": false
+          "nullable": false,
+          "comment": "The night (night_summary.night_id, MJD of its dayObs)."
         },
         {
           "name": "lineage_id",

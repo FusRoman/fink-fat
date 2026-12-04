@@ -8,7 +8,7 @@ The lineages a night extended or seeded, one row per (night, lineage), written w
 
 | Name                | Type    | Default | Nullable | Children | Parents                                         | Comment                                                                                                   |
 | ------------------- | ------- | ------- | -------- | -------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| night_id            | bigint  |         | false    |          | [public.night_summary](public.night_summary.md) |                                                                                                           |
+| night_id            | bigint  |         | false    |          | [public.night_summary](public.night_summary.md) | The night (night_summary.night_id, MJD of its dayObs).                                                    |
 | lineage_id          | bigint  |         | false    |          |                                                 | Engine id of the lineage (branches.lineage_id); unique within a tracking run only.                        |
 | lineage_designation | text    |         | false    |          |                                                 | Lineage (branches.lineage_designation, by value: the lineage may since have been archived).               |
 | is_new              | boolean |         | false    |          |                                                 | true: seeded by the night's discovery. false: existed before and extended by an observation of the night. |
@@ -39,7 +39,7 @@ erDiagram
 "public.night_lineage_updates" }o--|| "public.night_summary" : "FOREIGN KEY (night_id) REFERENCES night_summary(night_id) ON DELETE CASCADE"
 
 "public.night_lineage_updates" {
-  bigint night_id FK ""
+  bigint night_id FK "The night (night_summary.night_id, MJD of its dayObs)."
   bigint lineage_id "Engine id of the lineage (branches.lineage_id); unique within a tracking run only."
   text lineage_designation "Lineage (branches.lineage_designation, by value: the lineage may since have been archived)."
   boolean is_new "true: seeded by the night's discovery. false: existed before and extended by an observation of the night."

@@ -150,6 +150,9 @@ COMMENT ON TABLE night_lineage_updates IS
 'night''s night_summary row. Only lineages still tracked when the night closed: a branch '
 'extended then pruned the same night leaves no row.';
 
+COMMENT ON COLUMN night_lineage_updates.night_id IS
+'The night (night_summary.night_id, MJD of its dayObs).';
+
 COMMENT ON COLUMN night_lineage_updates.lineage_id IS
 'Engine id of the lineage (branches.lineage_id); unique within a tracking run only.';
 

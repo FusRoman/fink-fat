@@ -307,7 +307,7 @@ erDiagram
   timestamp_with_time_zone synced_at "When the row was written."
 }
 "public.night_lineage_updates" {
-  bigint night_id FK ""
+  bigint night_id FK "The night (night_summary.night_id, MJD of its dayObs)."
   bigint lineage_id "Engine id of the lineage (branches.lineage_id); unique within a tracking run only."
   text lineage_designation "Lineage (branches.lineage_designation, by value: the lineage may since have been archived)."
   boolean is_new "true: seeded by the night's discovery. false: existed before and extended by an observation of the night."
