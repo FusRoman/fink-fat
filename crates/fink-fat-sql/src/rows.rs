@@ -253,7 +253,7 @@ pub struct LineageStatusRow {
     /// `active` or `trashed`.
     pub status: String,
     /// `seed`, `young` or `protected`
-    /// ([`LineageClass::as_str`](fink_fat_engine::topocentric_kf::branching::LineageClass::as_str)).
+    /// ([`LineageClass::as_column`](fink_fat_engine::topocentric_kf::branching::LineageClass::as_column)).
     pub class: String,
     /// Night the lineage went to the trash; `None` when active or unnamed.
     pub trashed_at_night: Option<i64>,

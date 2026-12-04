@@ -4,7 +4,9 @@ use dioxus::prelude::*;
 use crate::fit_pipeline::dataset::FitObservation;
 use crate::fit_pipeline::params::OrbitFitParams;
 #[cfg(feature = "server")]
-use crate::fit_pipeline::params::{SeedStrategy, MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
+use crate::fit_pipeline::params::SeedStrategy;
+#[cfg(feature = "server")]
+use crate::homepage::quality_tier::{MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
 
 /// Kick off an Outfit orbit fit for `lineage_designation`, restricted to
 /// `observation_ids`. Returns immediately with a job id; poll

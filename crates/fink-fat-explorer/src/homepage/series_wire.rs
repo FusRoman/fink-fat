@@ -30,11 +30,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::homepage::dynamic_pop_plot::PlotSeries;
 use crate::homepage::family::DynamicalFamily;
+use crate::homepage::lineage_class::LineageClass;
 use crate::homepage::quality_tier::QualityTier;
 
-/// URL path of the plain GET route serving the encoded payload (see
-/// `homepage::series_route`). Shared by the route and the client fetch.
+/// URL path prefix of the plain GET route serving the encoded payload of one
+/// lineage class (see `homepage::series_route`), followed by the class as
+/// stored in `lineage_status.class`. Shared by the route and the client
+/// fetch, through [`population_series_path`].
 pub const POPULATION_SERIES_PATH: &str = "/api/homepage/population-series";
+
+/// URL of the series payload of one lineage class.
+///
+/// # Arguments
+/// * `class` — the lineage class.
+///
+/// # Return
+/// [`POPULATION_SERIES_PATH`] followed by `/` and
+/// [`LineageClass::as_column`], e.g.
+/// `/api/homepage/population-series/protected`.
+pub fn population_series_path(class: LineageClass) -> String {
+    format!("{POPULATION_SERIES_PATH}/{}", class.as_column())
+}
 
 /// Leading bytes of every payload: a format tag plus its version. Bump the
 /// last byte on any layout change so a stale client fails loudly on

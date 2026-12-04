@@ -6,7 +6,7 @@ use std::collections::HashMap;
 /// Branches this bulk job submits to CND: every branch whose *latest* n-body
 /// fit converged (`orbit_fits.converged`), one row per branch.
 ///
-/// Deliberately not `fit_pipeline::params::ELIGIBLE_BRANCH_QUERY` (used by
+/// Deliberately not `fink_fat_ades::quality_tier::ELIGIBLE_BRANCH_QUERY` (used by
 /// `bulk_orbit_fit`) — that query answers "eligible *to be fit*" (enough
 /// observations/baseline), a different question from "has a fit that
 /// actually converged". Filtering on `orbit_fits.converged` directly matches

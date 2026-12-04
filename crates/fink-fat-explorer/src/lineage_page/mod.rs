@@ -474,18 +474,23 @@ pub fn LineagePage(lineage_id: String) -> Element {
                 },
             }
 
-            CrossMatchPanel {
-                skybot_hits,
-                cnd_hits,
-                open: cross_match_panel_open(),
-                on_close: move |_| cross_match_panel_open.set(false),
+            // Overlays are mounted only while open, so each opening starts
+            // from fresh hooks (see `AdesExportModal`).
+            if cross_match_panel_open() {
+                CrossMatchPanel {
+                    skybot_hits,
+                    cnd_hits,
+                    on_close: move |_| cross_match_panel_open.set(false),
+                }
             }
 
-            AdesExportModal {
-                lineage_designation: lineage_id.clone(),
-                mpc_codes: mpc_codes.clone(),
-                open: ades_modal_open(),
-                on_close: move |_| ades_modal_open.set(false),
+            if ades_modal_open() {
+                AdesExportModal {
+                    key: "{lineage_id}",
+                    lineage_designation: lineage_id.clone(),
+                    mpc_codes: mpc_codes.clone(),
+                    on_close: move |_| ades_modal_open.set(false),
+                }
             }
         }
     }

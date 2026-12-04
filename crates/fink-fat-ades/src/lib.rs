@@ -8,7 +8,7 @@
 //! Both consumers do their own I/O (`fink-fat-explorer` via async `sqlx` +
 //! `reqwest`, `fink-fat`'s CLI via the synchronous `postgres` crate +
 //! `reqwest::blocking`) and call into this crate only for request shaping,
-//! response parsing, and the submission-quality-tier decision — so the two
+//! response parsing, and the query text of the submission-quality tier — so the two
 //! can never silently drift on what an ADES document, a valid submission, or
 //! an "eligible for submission" lineage actually means.
 //!
@@ -27,10 +27,9 @@
 //!   production, JSON Submission Status API.
 //! - [`wamo`] — request-body building and response parsing for MPC's WAMO
 //!   per-observation status API.
-//! - [`quality_tier`] — the [`quality_tier::QualityTier`] submission-quality
-//!   cascade and its `well_sampled_nights`/cross-match query text, shared so
-//!   the CLI's eligibility gate and the explorer's homepage badge can never
-//!   disagree.
+//! - [`quality_tier`] — the SQL text reading the inputs of the
+//!   submission-quality tier (`fink_fat_types::QualityTier`), shared so the
+//!   CLI's eligibility gate and the explorer's badges can never disagree.
 //! - [`submitter_config`] — [`submitter_config::SubmitterConfig`], the
 //!   submitter/telescope identity shape shared by `fink-fat submit`'s
 //!   `--submitter-config` YAML file and the explorer's form that generates

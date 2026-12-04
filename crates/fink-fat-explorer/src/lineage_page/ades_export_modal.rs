@@ -48,17 +48,24 @@ fn default_submitter_config(mpc_codes: &[String], lineage_designation: &str) -> 
 
 /// Modal offered from the lineage page toolbar to export the lineage's
 /// observations as an ADES pre-submission XML file.
+///
+/// The parent mounts it **only while it is open**, keyed by
+/// `lineage_designation`, and unmounts it on `on_close`. Its form, export
+/// state and result are hooks initialized from the props: mounted once and
+/// kept across openings, they would keep the first opening's values (a
+/// previous export result, another lineage's `ack_message`).
+///
+/// # Arguments
+/// * `lineage_designation` — the lineage to export.
+/// * `mpc_codes` — the lineage's observatory codes, used to prefill the
+///   telescope fields ([`default_telescope`]).
+/// * `on_close` — called when the user dismisses the modal.
 #[component]
 pub fn AdesExportModal(
     lineage_designation: String,
     mpc_codes: Vec<String>,
-    open: bool,
     on_close: EventHandler<()>,
 ) -> Element {
-    if !open {
-        return rsx! {};
-    }
-
     let config = use_signal(|| default_submitter_config(&mpc_codes, &lineage_designation));
     let mut state = use_signal(|| ExportState::Idle);
     let mut result = use_signal(|| None::<AdesExportResult>);

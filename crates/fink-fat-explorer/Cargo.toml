@@ -12,12 +12,15 @@ plotly = "0.14.1"
 serde.workspace = true
 serde_json = "1.0"
 thiserror.workspace = true
-# Pure ADES/MPC domain logic and the QualityTier cascade, shared with the
-# `fink-fat submit` CLI — see `crates/fink-fat-ades`'s crate docs. Always-on
-# (not server-gated): its plain serializable types (`AdesHeaderInput`,
-# `QualityTier`, ...) cross the `#[server]` fn boundary, so the wasm client
-# build needs them too, same as this crate's own `serde`/`serde_json`.
+# Pure ADES/MPC domain logic and the query text of the quality tier, shared
+# with the `fink-fat submit` CLI — see `crates/fink-fat-ades`'s crate docs.
+# Always-on (not server-gated): its plain serializable types
+# (`AdesHeaderInput`, ...) cross the `#[server]` fn boundary, so the wasm
+# client build needs them too, same as this crate's own `serde`/`serde_json`.
 fink-fat-ades = { workspace = true }
+# Shared domain types (`LineageClass`, `QualityTier`). Always-on for the same
+# reason: they cross the `#[server]` fn boundary.
+fink-fat-types = { workspace = true }
 
 # Server-only dependencies — not compiled for wasm32.
 # fink-fat-engine pulls tokio (rt-multi-thread, fs) and getrandom without

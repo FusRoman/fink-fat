@@ -26,11 +26,11 @@ use rand::{rngs::SmallRng, SeedableRng};
 use super::params::FIT_RNG_SEED;
 
 /// How a stored fit was actually obtained — the `orbit_fits.fit_method`
-/// column. Moved to the shared [`fink_fat_ades::quality_tier`] crate (the
-/// `fink-fat submit` CLI's eligibility check needs it too, to reproduce
-/// [`crate::homepage::quality_tier::assign_quality_tier`]'s cascade without
-/// depending on this crate) and re-exported here under its original path.
-pub use fink_fat_ades::quality_tier::FitMethod;
+/// column. Defined in the shared `fink-fat-types` crate (the `fink-fat
+/// submit` CLI's eligibility check needs it too, for
+/// [`crate::homepage::quality_tier::assign_quality_tier`]'s cascade) and
+/// re-exported here under its original path.
+pub use fink_fat_types::quality_tier::FitMethod;
 
 /// Above this normalised RMS a numerically-finished fit is not considered
 /// converged — a least-squares solution whose residuals are ten times their

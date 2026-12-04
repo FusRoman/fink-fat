@@ -18,9 +18,11 @@ network.
 
 From the observations of a lineage's best branch to an MPC verdict:
 
-1. **Eligibility**: `quality_tier::assign_quality_tier` classifies the lineage
+1. **Eligibility**: `assign_quality_tier` (crate
+   [`fink-fat-types`](../fink-fat-types/README.md)) classifies the lineage
    (`WellSampledDiscovery`, `Discovery`, `WellSampledIdentified`,
-   `Identified`, `Unconstrained`, …). Only the discovery tiers are submitted.
+   `Identified`, `Unconstrained`, …) from the inputs read by the queries of
+   `quality_tier`. Only the discovery tiers are submitted.
 2. **Singleton nights**: `model::remove_singleton_nights` drops every
    observation alone in its night. The MPC rejects a whole batch that contains
    one.
@@ -92,7 +94,7 @@ fn to_ades_xml(
 | `mpc_submission` | `SubmitEndpoint`, request shaping and response parsing for `submit_xml` / `submit_xml_test`, and the test status page. |
 | `submission_status_api` | Response parsing for the JSON Submission Status API. |
 | `wamo` | Request body and response parsing for the WAMO per-observation status API. |
-| `quality_tier` | The `QualityTier` cascade and the SQL query text it needs, shared by the CLI eligibility gate and the explorer homepage badge. |
+| `quality_tier` | The SQL query text reading the inputs of the `QualityTier` cascade (defined in `fink-fat-types`), shared by the CLI eligibility gate and the explorer badges. |
 | `submitter_config` | `SubmitterConfig`: the submitter and telescope identity, read from `fink-fat submit --submitter-config` and produced by the explorer form. |
 | `format_epoch`, `lsst_band` | Formatting helpers used by `model`. |
 | `error` | `AdesError`, returned by every fallible function. |
