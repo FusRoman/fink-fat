@@ -10,7 +10,8 @@
 //! What a replay publishes:
 //!
 //! * [`a_replay_publishes_what_convert_would_load`]: a replay with a
-//!   database leaves the 8 loaded tables and `lineage_status` with exactly
+//!   database leaves the 8 loaded tables, `lineage_status` and
+//!   `lineage_overview` with exactly
 //!   the content `convert` loads from the same snapshot, archive and
 //!   observations, with the indexes /
 //!   foreign keys under their usual names.
@@ -71,7 +72,7 @@ use common::{
     sql::{
         TRAJECTORY_TABLES, UNREACHABLE_DATABASE_URL, advance, assert_tables_match_convert,
         build_rows, connect, count, database, digest, file_len, final_collection, fink_fat_db,
-        kalman_context, last_synced_night, lifecycle, lifecycle_sync_of, lock_database, new_run,
+        kalman_context, last_synced_night, lifecycle, lineage_sync_of, lock_database, new_run,
         observation_rows, open_sink, publish_observations, recorded_run, replay, reset_database,
         run_position, sync, sync_record_of, sync_state_record, table_digests, trajectory_digests,
     },
@@ -363,6 +364,7 @@ fn nightly_deltas_match_full_rewrites() {
         totals.mutated += counts.mutated;
         let by_delta = trajectory_digests(&mut client);
         assert_eq!(by_delta[0].0, collection.branches.len() as i64);
+        let overview_by_delta = digest(&mut client, "lineage_overview");
 
         // The same state, rewritten from scratch.
         sync_state::request_full_resync(&mut client).expect("request a full rewrite");
@@ -377,6 +379,12 @@ fn nightly_deltas_match_full_rewrites() {
                 night_id.0
             );
         }
+        assert_eq!(
+            overview_by_delta,
+            digest(&mut client, "lineage_overview"),
+            "night {}: lineage_overview, delta vs full rewrite",
+            night_id.0
+        );
     }
     eprintln!("deltas over the fixture: {totals:?}");
     assert!(
@@ -479,7 +487,7 @@ fn a_delta_repairs_diverging_tables() {
         &mut client,
         &delta,
         &rows,
-        &lifecycle_sync_of(&collection),
+        &lineage_sync_of(&collection),
         &sync_record_of(&collection),
     )
     .expect("apply");
@@ -671,7 +679,7 @@ fn a_failed_delta_leaves_the_tables_and_the_record_untouched() {
         &mut client,
         &delta,
         &rows,
-        &lifecycle_sync_of(&collection),
+        &lineage_sync_of(&collection),
         &sync_record_of(&collection),
     ));
     assert_eq!(
@@ -720,7 +728,7 @@ fn a_failed_rewrite_keeps_the_resync_request() {
     assert_foreign_key_violation(night_sync::rewrite_trajectory_tables(
         &mut client,
         &rows,
-        &lifecycle_sync_of(&collection),
+        &lineage_sync_of(&collection),
         &sync_record_of(&collection),
     ));
     assert_eq!(
@@ -790,7 +798,7 @@ fn a_failed_reset_keeps_the_explorer_history_linked() {
         &mut client,
         &rows,
         &[],
-        &lifecycle_sync_of(&other_run),
+        &lineage_sync_of(&other_run),
         &sync_record_of(&other_run),
     ));
     assert_eq!(

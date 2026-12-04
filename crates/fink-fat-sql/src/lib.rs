@@ -14,8 +14,11 @@
 //! denormalized copy of each branch's best hypothesis state that the
 //! explorer's homepage reads instead of probing `hypotheses`/`kf_state`
 //! once per branch), and `archived_trajectories`. Every write of the
-//! trajectory tables also writes `lineage_status` and completes
-//! `lineage_admin_commands` ([`lifecycle`]). See [`schema`] for their
+//! trajectory tables also writes, in its transaction ([`lineage_tables`]):
+//! `lineage_status` and the completed `lineage_admin_commands`
+//! ([`lifecycle`]), the reports of the nights it publishes
+//! (`night_summary`, `night_lineage_updates`, [`nights`]) and the
+//! per-lineage `lineage_overview` ([`overview`]). See [`schema`] for their
 //! persistence (all WAL-logged, all created by the refinery migrations) and
 //! the tables owned by the explorer and `submit`.
 //!
@@ -49,6 +52,9 @@
 //! | [`load`] | Bulk loads: [`write_bulk_tables`], [`load_trajectory_tables`] |
 //! | [`incremental`] | Idempotent inserts into `observations` / `archived_trajectories` |
 //! | [`lifecycle`] | `lineage_status` (classes, trash) and `lineage_admin_commands` |
+//! | [`nights`] | `night_summary` and `night_lineage_updates`, from the engine's night reports |
+//! | [`overview`] | `lineage_overview`, recomputed from `branches` and `lineage_status` |
+//! | [`lineage_tables`] | [`lineage_tables::write_lineage_tables`]: the three above, in one call |
 //! | [`night_sync`] | Nightly sync of the trajectory tables: delta, or full rewrite |
 //! | [`sync_state`] | `fink_fat_sync_state`: record of each write, delta or full rewrite |
 //! | [`error`] | [`SqlError`] |
@@ -79,8 +85,11 @@ pub mod error;
 pub mod family;
 pub mod incremental;
 pub mod lifecycle;
+pub mod lineage_tables;
 pub mod load;
 pub mod night_sync;
+pub mod nights;
+pub mod overview;
 pub mod rows;
 pub mod schema;
 pub mod sync_state;

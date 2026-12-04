@@ -15,6 +15,7 @@ use crate::engine_config::{
     lifecycle_config::LifecycleConfig, night_advance_params::NightAdvanceParams,
 };
 use crate::topocentric_kf::branching::archive::ArchivedTrajectory;
+use crate::topocentric_kf::branching::best_branch::take_best_branch;
 use crate::topocentric_kf::branching::branch::Branch;
 use crate::topocentric_kf::branching::lifecycle::{
     LifecycleMark, LineageClass, TrashedLineage, classify_branch, classify_lineage,
@@ -385,17 +386,17 @@ pub fn purge_stale_lineages<'state_lf, 'bank_config>(
                 .filter(|branch| classify_branch(branch, lifecycle) == LineageClass::Protected)
                 .collect();
             purge.trashed.push(TrashedLineage {
-                branch: best_by_cumulative_llr(protected),
+                branch: take_best_branch(protected)
+                    .expect("a protected lineage has a protected branch"),
                 trashed_at: now,
                 reason,
             });
             continue;
         }
 
-        // Archive the same branch the staleness decision was taken on (the
-        // lineage's best by `cumulative_llr`), so what gets reported is the
-        // arc the engine itself judged most plausible.
-        let best = best_by_cumulative_llr(lineage_branches);
+        // Archive the lineage's best branch (see `best_branch`), so what gets
+        // reported is the arc the engine itself judged most plausible.
+        let best = take_best_branch(lineage_branches).expect("lineage groups are never empty");
         if let Some(entry) = archive_entry(&best, params.archive_min_real_updates, current_step) {
             purge.archived.push(entry);
         }
@@ -489,7 +490,9 @@ where
     groups
 }
 
-/// Pick the branch with the highest `cumulative_llr` from a non-empty group.
+/// Pick the branch with the highest `cumulative_llr` from a non-empty
+/// group, the first on a tie: N-scan's own choice of a scan node's survivor
+/// (a lineage's representative follows [`take_best_branch`] instead).
 fn best_by_cumulative_llr<'state_lf, 'bank_config>(
     branches: Vec<Branch<'state_lf, 'bank_config>>,
 ) -> Branch<'state_lf, 'bank_config> {

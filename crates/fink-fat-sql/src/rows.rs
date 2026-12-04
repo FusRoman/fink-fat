@@ -266,3 +266,49 @@ pub struct LineageStatusRow {
     /// Night of the last reactivation; `None` when never, or unnamed.
     pub reactivated_at_night: Option<i64>,
 }
+
+/// One row of `night_summary`: what happened during one published night
+/// (see [`crate::nights`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NightSummaryRow {
+    /// Primary key: the night (MJD of its dayObs).
+    pub night_id: i64,
+    /// Alerts received; the sum of the six fates below.
+    pub n_received: i64,
+    /// Alerts accepted into the night.
+    pub n_accepted: i64,
+    /// Alerts without a source object, out of scope.
+    pub n_rejected_no_object: i64,
+    /// Alerts failing a quality cut.
+    pub n_rejected_cut: i64,
+    /// Alerts that could not be converted.
+    pub n_rejected_unconvertible: i64,
+    /// Alerts already accepted during the night.
+    pub n_rejected_duplicate: i64,
+    /// Alerts of a night already closed.
+    pub n_late: i64,
+    /// Visits advanced.
+    pub n_visits: i64,
+    /// Existing lineages extended during the night.
+    pub n_lineages_updated: i64,
+    /// Lineages seeded during the night.
+    pub n_new_lineages: i64,
+    /// Protected lineages trashed at the close.
+    pub n_trashed: i64,
+    /// Trashed lineages reactivated at the opening.
+    pub n_reactivated: i64,
+}
+
+/// One row of `night_lineage_updates`: a lineage a night extended or
+/// seeded (see [`crate::nights`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NightLineageUpdateRow {
+    /// The night (MJD of its dayObs).
+    pub night_id: i64,
+    /// Engine id of the lineage.
+    pub lineage_id: i64,
+    /// The lineage's designation.
+    pub lineage_designation: String,
+    /// Seeded during the night (`true`) or extended (`false`).
+    pub is_new: bool,
+}

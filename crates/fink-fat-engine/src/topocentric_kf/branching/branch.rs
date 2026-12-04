@@ -101,46 +101,6 @@ pub struct BranchSnapshot {
     pub lineage_designation: BranchId,
 }
 
-/// Layout of a [`BranchSnapshot`] in snapshot formats `0` to `2`, before
-/// [`Branch::n_nights`] and [`Branch::reactivated_at`] existed. Kept only to
-/// read those files.
-#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub(super) struct BranchSnapshotV2 {
-    pub bank: KFBankSnapshot,
-    pub cumulative_llr: f64,
-    pub lineage_id: u64,
-    pub parent_branch_id: u64,
-    pub branch_id: u64,
-    pub ancestor_at_scan_horizon: u64,
-    pub ancestor_creation_step: usize,
-    pub last_real_update_step: usize,
-    pub n_real_updates: usize,
-    pub lineage_designation: BranchId,
-}
-
-impl From<BranchSnapshotV2> for BranchSnapshot {
-    /// Upgrade a pre-format-`3` branch: never reactivated, and its night
-    /// count rebuilt as `min(n_real_updates, 2)`. That bound is exact up to
-    /// two nights — discovery seeds a lineage at a night's close, so any
-    /// extension happens on a later night — and a lower bound beyond.
-    fn from(v2: BranchSnapshotV2) -> Self {
-        Self {
-            bank: v2.bank,
-            cumulative_llr: v2.cumulative_llr,
-            lineage_id: v2.lineage_id,
-            parent_branch_id: v2.parent_branch_id,
-            branch_id: v2.branch_id,
-            ancestor_at_scan_horizon: v2.ancestor_at_scan_horizon,
-            ancestor_creation_step: v2.ancestor_creation_step,
-            last_real_update_step: v2.last_real_update_step,
-            n_nights: v2.n_real_updates.min(2),
-            n_real_updates: v2.n_real_updates,
-            reactivated_at: None,
-            lineage_designation: v2.lineage_designation,
-        }
-    }
-}
-
 impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     /// Convert to an owned, borrow-free snapshot suitable for on-disk
     /// persistence (see [`BranchSnapshot`]).

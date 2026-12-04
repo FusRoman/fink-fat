@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use dioxus::server::axum::body::Bytes;
+use fink_fat_engine::topocentric_kf::branching::best_branch::{best_first, ranked_llr};
 use sqlx::PgPool;
 
 use crate::fit_pipeline::params;
@@ -342,19 +343,6 @@ async fn fetch_latest_failures(
         .collect())
 }
 
-/// Postgres sorts NaN as *larger* than any other float, Infinity included, so
-/// an unsanitized `cumulative_llr` silently corrupted both "best branch per
-/// lineage" selection and column sorting. The SQL `CASE` that used to do this
-/// was duplicated across four queries; this is now the single copy, applied
-/// once at snapshot build time.
-fn sanitize_llr(llr: f64) -> f64 {
-    if llr.is_finite() {
-        llr
-    } else {
-        0.0
-    }
-}
-
 /// One branch, carrying exactly the columns the table and the plot render.
 /// `family` is the parsed enum (one byte) rather than the `TEXT` label, and
 /// the orbital elements are `f32` because the plot only ever feeds them to
@@ -364,7 +352,9 @@ pub struct BranchRow {
     pub lineage_id: i64,
     pub designation: Box<str>,
     pub lineage_designation: Box<str>,
-    /// Already passed through [`sanitize_llr`].
+    /// Already passed through [`ranked_llr`] (non-finite values count as 0:
+    /// Postgres sorts NaN above every number, which would corrupt both the
+    /// best-branch choice and the column sorts).
     pub cumulative_llr: f64,
     pub n_real_updates: i64,
     pub arc_length_days: f64,
@@ -621,7 +611,7 @@ fn assemble(
                 lineage_id: row.lineage_id,
                 designation: row.designation.into_boxed_str(),
                 lineage_designation: row.lineage_designation.into_boxed_str(),
-                cumulative_llr: sanitize_llr(row.cumulative_llr),
+                cumulative_llr: ranked_llr(row.cumulative_llr),
                 n_real_updates: row.n_real_updates,
                 arc_length_days: row.arc_length_days,
                 n_nights: row.n_nights,
@@ -647,16 +637,15 @@ fn assemble(
         })
         .collect();
 
-    // Exactly what `DISTINCT ON (lineage_id) ... ORDER BY lineage_id,
-    // cumulative_llr DESC` did: after this, each lineage's branches are
-    // contiguous and its best one comes first.
+    // After this, each lineage's branches are contiguous and its best one
+    // (the engine's best-branch rule, as `lineage_overview.best_branch_id`)
+    // comes first.
     branches.sort_by(|a, b| {
         a.lineage_id.cmp(&b.lineage_id).then_with(|| {
-            b.cumulative_llr
-                .partial_cmp(&a.cumulative_llr)
-                // Both sides are finite after `sanitize_llr`, so this arm is
-                // unreachable; it keeps the comparator total regardless.
-                .unwrap_or(std::cmp::Ordering::Equal)
+            best_first(
+                (a.cumulative_llr, a.branch_id as u64),
+                (b.cumulative_llr, b.branch_id as u64),
+            )
         })
     });
 
@@ -758,7 +747,7 @@ fn build_orders(
     })
 }
 
-/// `f64::total_cmp` is the right comparator here even though `sanitize_llr`
+/// `f64::total_cmp` is the right comparator here even though `ranked_llr`
 /// already removed the non-finite LLRs: `arc_length_days` and the median gap
 /// come straight from the database and are only trusted to be numbers.
 fn total_cmp_f64(a: f64, b: f64) -> std::cmp::Ordering {

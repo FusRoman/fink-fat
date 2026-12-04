@@ -145,11 +145,16 @@ pub enum EngineError {
 /// and [`decode_snapshot`](crate::topocentric_kf::branching::decode_snapshot)).
 #[derive(Debug, Error)]
 pub enum SnapshotError {
+    /// The file does not start with the snapshot magic.
+    #[error("not a fink-fat snapshot (no FFATSNAP header)")]
+    NotASnapshot,
+
     /// The file starts with the snapshot magic but is shorter than the header.
     #[error("snapshot header is truncated")]
     TruncatedHeader,
 
-    /// The header carries a format version this build cannot read.
+    /// The header carries another format version than this build's: the
+    /// snapshot was written by another fink-fat version (no upgrade exists).
     #[error("unsupported snapshot format version {0}")]
     UnsupportedVersion(u32),
 

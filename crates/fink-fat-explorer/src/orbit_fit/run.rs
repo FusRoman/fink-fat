@@ -119,10 +119,11 @@ async fn run_fit_job(
     }
 }
 
-/// Resolves a lineage's best branch — highest `cumulative_llr`, `NaN`/
-/// `Infinity` treated as neutral (0) rather than as the largest possible
-/// value (same rationale as `homepage::snapshot::sanitize_llr` for the same
-/// column). The single point of resolution for "which branch does this
+/// Resolves a lineage's best branch — highest
+/// `fink_fat_ranked_llr(cumulative_llr)` (`NaN`/`Infinity` treated as
+/// neutral, 0, rather than as the largest possible value), lowest
+/// `branch_id` on a tie: the engine's best-branch rule
+/// (`fink_fat_engine::topocentric_kf::branching::best_branch`). The single point of resolution for "which branch does this
 /// lineage currently point at": shared by `fetch_kalman_orbit`'s "current
 /// Kalman orbit" comparison in `latest::get_latest_orbit_fit_result` and by
 /// `lineage_page::observations_table::get_lineage_observations`, which the

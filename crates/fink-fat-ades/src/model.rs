@@ -200,8 +200,10 @@ pub struct ObservationRow {
     pub night_id: i64,
 }
 
-/// Resolves a lineage's best branch (highest `cumulative_llr`, NaN/Infinity
-/// treated as the lowest possible value so a corrupted value can never win).
+/// Resolves a lineage's best branch: the highest
+/// `fink_fat_ranked_llr(cumulative_llr)` (non-finite values count as 0, see
+/// that SQL function), the lowest `branch_id` on a tie — the rule of the
+/// engine's `best_branch` module, also behind `lineage_overview`.
 /// Bind `$1 = lineage_designation`; returns at most one row, `branch_id`.
 /// Shared verbatim by `fink-fat-explorer::orbit_fit::run::resolve_best_branch_id`
 /// (async `sqlx`) and the `fink-fat submit` CLI (synchronous `postgres`), so
@@ -210,14 +212,7 @@ pub const RESOLVE_BEST_BRANCH_QUERY: &str = "
     SELECT branch_id
     FROM branches
     WHERE lineage_designation = $1
-    ORDER BY (
-        CASE
-            WHEN cumulative_llr = 'NaN'::double precision THEN 0
-            WHEN cumulative_llr = 'Infinity'::double precision THEN 0
-            WHEN cumulative_llr = '-Infinity'::double precision THEN 0
-            ELSE cumulative_llr
-        END
-    ) DESC
+    ORDER BY fink_fat_ranked_llr(cumulative_llr) DESC, branch_id
     LIMIT 1
 ";
 

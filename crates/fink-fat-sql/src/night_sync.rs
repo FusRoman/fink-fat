@@ -21,9 +21,9 @@
 //!    2. `COPY` the created branches into the live tables, indexes and
 //!       foreign keys in place ([`copy_trajectory_rows`]);
 //!    3. update the anchors of the mutated branches;
-//!    4. write the lineage lifecycle ([`lifecycle::write_lifecycle`]:
+//!    4. write the lineage tables ([`write_lineage_tables`]:
 //!       `lineage_status` by difference, outcomes of the applied admin
-//!       commands);
+//!       commands, the pending night reports, `lineage_overview`);
 //!    5. record the sync ([`sync_state::record_sync`]).
 //!
 //! Computed against what the tables hold, a delta also repairs tables that
@@ -35,8 +35,9 @@
 //! A delta never rewrites a branch it keeps: rows built by an older
 //! fink-fat (another family classification, other observation statistics…)
 //! stay as they were. `fink-fat db resync` requests a rewrite of every row,
-//! in one transaction: delete everything, `COPY` every branch, replace
-//! `lineage_status` and record the command outcomes, record the sync. It writes the whole tables to the WAL and leaves their previous
+//! in one transaction: delete everything, `COPY` every branch, write the
+//! lineage tables (`lineage_status` replaced, see [`write_lineage_tables`]),
+//! record the sync. It writes the whole tables to the WAL and leaves their previous
 //! rows dead until autovacuum reclaims them: a recourse, not a routine.
 //!
 //! # Reset to another run ([`reset_to_run`])
@@ -84,7 +85,8 @@ use crate::{
     build::{ObsIndex, TrajectoryRows},
     copy::copy_archived_trajectories,
     delta::{AncestorFields, DbBranchIndex, NightDelta},
-    lifecycle::{self, LifecycleSync, StatusWrite},
+    lifecycle::StatusWrite,
+    lineage_tables::{LineageSync, write_lineage_tables},
     load::copy_trajectory_rows,
     rows::ArchivedRow,
     sync_state::{self, SyncRecord},
@@ -216,8 +218,8 @@ pub fn read_branch_index(client: &mut impl GenericClient) -> Result<DbBranchInde
 ///   are read here.
 /// * `created_rows` — the rows of `delta.created`
 ///   ([`TrajectoryRows::build_for`]).
-/// * `lifecycle` — `lineage_status` rows and command outcomes of the
-///   engine's state, written by difference.
+/// * `lineage` — the lineage tables' writes of the engine's state
+///   (`lineage_status` written by difference).
 /// * `record` — what to record in `fink_fat_sync_state`.
 ///
 /// # Returns
@@ -234,7 +236,7 @@ pub fn apply_night_delta<T>(
     client: &mut Client,
     delta: &NightDelta<'_, T>,
     created_rows: &TrajectoryRows,
-    lifecycle: &LifecycleSync,
+    lineage: &LineageSync,
     record: &SyncRecord,
 ) -> Result<DeltaCounts, SqlError> {
     let mut transaction = client.transaction()?;
@@ -265,7 +267,7 @@ pub fn apply_night_delta<T>(
         transaction.execute(UPDATE_ANCESTORS, &[&ids, &horizons, &steps])?;
     }
 
-    lifecycle::write_lifecycle(&mut transaction, lifecycle, StatusWrite::Diff)?;
+    write_lineage_tables(&mut transaction, lineage, StatusWrite::Diff)?;
     sync_state::record_sync(&mut transaction, record)?;
     transaction.commit()?;
     Ok(DeltaCounts::from(delta))
@@ -279,8 +281,8 @@ pub fn apply_night_delta<T>(
 /// * `client` — a connection, not in a transaction.
 /// * `rows` — the rows of every branch of the engine
 ///   ([`TrajectoryRows::build`]).
-/// * `lifecycle` — `lineage_status` rows (replacing every row) and command
-///   outcomes of the engine's state.
+/// * `lineage` — the lineage tables' writes of the engine's state
+///   (`lineage_status` replaced).
 /// * `record` — what to record in `fink_fat_sync_state` (clears a requested
 ///   rewrite).
 ///
@@ -293,14 +295,14 @@ pub fn apply_night_delta<T>(
 pub fn rewrite_trajectory_tables(
     client: &mut Client,
     rows: &TrajectoryRows,
-    lifecycle: &LifecycleSync,
+    lineage: &LineageSync,
     record: &SyncRecord,
 ) -> Result<(), SqlError> {
     let mut transaction = client.transaction()?;
     transaction.batch_execute(SYNC_LIMITS)?;
     transaction.batch_execute(DELETE_ALL_BRANCHES)?;
     copy_trajectory_rows(&mut transaction, rows, &ProgressBar::hidden())?;
-    lifecycle::write_lifecycle(&mut transaction, lifecycle, StatusWrite::Replace)?;
+    write_lineage_tables(&mut transaction, lineage, StatusWrite::Replace)?;
     sync_state::record_sync(&mut transaction, record)?;
     transaction.commit()?;
     Ok(())
@@ -317,8 +319,8 @@ pub fn rewrite_trajectory_tables(
 ///   ([`TrajectoryRows::build`]).
 /// * `archived` — the rows of the run's whole archive
 ///   ([`crate::build::build_archived_rows`]).
-/// * `lifecycle` — `lineage_status` rows (replacing every row) and command
-///   outcomes of the engine's state.
+/// * `lineage` — the lineage tables' writes of the engine's state
+///   (`lineage_status` replaced).
 /// * `record` — what to record in `fink_fat_sync_state`: the new run
 ///   (clears the reset request).
 ///
@@ -331,7 +333,7 @@ pub fn reset_to_run(
     client: &mut Client,
     rows: &TrajectoryRows,
     archived: &[ArchivedRow],
-    lifecycle: &LifecycleSync,
+    lineage: &LineageSync,
     record: &SyncRecord,
 ) -> Result<(), SqlError> {
     let mut transaction = client.transaction()?;
@@ -346,7 +348,7 @@ pub fn reset_to_run(
         archived,
         &ProgressBar::hidden(),
     )?;
-    lifecycle::write_lifecycle(&mut transaction, lifecycle, StatusWrite::Replace)?;
+    write_lineage_tables(&mut transaction, lineage, StatusWrite::Replace)?;
     sync_state::record_sync(&mut transaction, record)?;
     transaction.commit()?;
     Ok(())

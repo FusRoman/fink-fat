@@ -17,3 +17,4 @@ SET LOCAL statement_timeout = 0;
 -- Undoes bulk_load/drop_observations_indexes.sql.
 
 CREATE INDEX idx_observations_object_id ON observations (object_id);
+CREATE INDEX idx_observations_night_id ON observations (night_id);

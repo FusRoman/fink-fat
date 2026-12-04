@@ -23,7 +23,7 @@ use fink_fat_sql::{
     Survey,
     build::{TrajectoryRows, referenced_obs_ids},
     delta,
-    lifecycle::LifecycleSync,
+    lineage_tables::LineageSync,
     night_sync,
     rows::ObservationRow,
     sync_state::{self, RunPosition, SyncRecord, SyncState},
@@ -67,8 +67,10 @@ pub const TRAJECTORY_TABLES: [&str; 6] = [
     "branch_best_state",
 ];
 
-/// The 9 tables both the stream and `convert` load, in a fixed order.
-pub const TABLES: [&str; 9] = [
+/// The 10 tables both the stream and `convert` load, in a fixed order. The
+/// per-night tables are not among them: they are history, which `convert`
+/// does not rebuild (see [`night_digests`]).
+pub const TABLES: [&str; 10] = [
     "observations",
     "branches",
     "kf_bank",
@@ -78,6 +80,7 @@ pub const TABLES: [&str; 9] = [
     "branch_best_state",
     "archived_trajectories",
     "lineage_status",
+    "lineage_overview",
 ];
 
 /// Lineage class thresholds of the fixtures: their engine configurations
@@ -91,9 +94,9 @@ pub fn connect() -> Client {
     Client::connect(&database_url(), NoTls).expect("connect to the test Postgres")
 }
 
-/// Drop the tables the migrations create (all those these tests write), and
-/// the schemas the former nightly swap used, so each test starts from an
-/// empty database.
+/// Drop the tables and functions the migrations create (all those these
+/// tests write), and the schemas the former nightly swap used, so each test
+/// starts from an empty database.
 pub fn reset_database(client: &mut Client) {
     client
         .batch_execute(
@@ -101,8 +104,10 @@ pub fn reset_database(client: &mut Client) {
              DROP TABLE IF EXISTS branch_best_state, kf_state, hypotheses, branch_observations,
                  kf_bank, branches, archived_trajectories, observations, fink_fat_sync_state,
                  orbit_fit_failures, skybot_obs_status, lineage_status,
-                 lineage_admin_commands, refinery_schema_history
-                 CASCADE;",
+                 lineage_admin_commands, lineage_overview, night_lineage_updates,
+                 night_summary, refinery_schema_history
+                 CASCADE;
+             DROP FUNCTION IF EXISTS fink_fat_ranked_llr(DOUBLE PRECISION);",
         )
         .expect("reset the test database");
 }
@@ -168,9 +173,22 @@ pub fn trajectory_digests(client: &mut impl GenericClient) -> Vec<(i64, String)>
         .collect()
 }
 
-/// [`digest`] of each of the 9 loaded tables, in [`TABLES`] order.
+/// [`digest`] of each of the 10 loaded tables, in [`TABLES`] order.
 pub fn table_digests(client: &mut impl GenericClient) -> Vec<(i64, String)> {
     TABLES.iter().map(|table| digest(client, table)).collect()
+}
+
+/// Order-independent digests of the per-night tables: `night_summary`
+/// without its `synced_at` timestamp (different in every run), then
+/// `night_lineage_updates`.
+pub fn night_digests(client: &mut impl GenericClient) -> [(i64, String); 2] {
+    let summaries = digest(
+        client,
+        "(SELECT night_id, n_received, n_accepted, n_rejected_no_object, n_rejected_cut, \
+         n_rejected_unconvertible, n_rejected_duplicate, n_late, n_visits, \
+         n_lineages_updated, n_new_lineages, n_trashed, n_reactivated FROM night_summary)",
+    );
+    [summaries, digest(client, "night_lineage_updates")]
 }
 
 /// The single `bigint` a query returns.
@@ -239,7 +257,7 @@ pub fn final_collection<'a>(
     collection
 }
 
-/// Check that the 9 tables hold exactly what `convert` loads from
+/// Check that the 10 tables hold exactly what `convert` loads from
 /// `collection` and the observations already in the database — then leave
 /// them as `convert` loaded them.
 pub fn assert_tables_match_convert(
@@ -314,10 +332,10 @@ pub fn sync_record_of(collection: &BranchCollection<'_, '_>) -> SyncRecord {
     }
 }
 
-/// The lineage-lifecycle writes of a sync of `collection` (see
-/// [`lifecycle`]).
-pub fn lifecycle_sync_of(collection: &BranchCollection<'_, '_>) -> LifecycleSync {
-    LifecycleSync::of(collection, &lifecycle())
+/// The lineage-table writes of a sync of `collection` (see [`lifecycle`]
+/// for its class thresholds).
+pub fn lineage_sync_of(collection: &BranchCollection<'_, '_>) -> LineageSync {
+    LineageSync::of(collection, &lifecycle())
 }
 
 /// The trajectory-table rows of `branches`, their statistics computed from
