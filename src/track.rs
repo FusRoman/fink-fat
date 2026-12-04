@@ -59,7 +59,7 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
 
     let snapshot_path = engine_config.snapshot_path();
 
-    let mut collection = snapshot::load_or_empty(&snapshot_path, &kalman_context, &engine_config)?;
+    let mut collection = snapshot::load_or_start(&snapshot_path, &kalman_context, &engine_config)?;
 
     // Kept open and appended to for the whole run, independently of
     // `--snapshot-every`: archived trajectories are small (see

@@ -61,6 +61,7 @@ pub mod merge;
 pub mod night_session;
 pub mod orchestrate;
 pub mod pruning;
+pub mod run_id;
 pub mod visit;
 
 pub use archive::{ARCHIVE_LOG_FILENAME, ArchivedTrajectory};
@@ -72,3 +73,4 @@ pub use collection::{
     parse_snapshot_header, snapshot_header,
 };
 pub use night_session::{IdCounters, NightRefused, NightSession, VisitOutcome};
+pub use run_id::RunId;

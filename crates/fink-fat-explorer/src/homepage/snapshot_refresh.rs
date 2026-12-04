@@ -300,10 +300,9 @@ pub fn start_background_refresh() {
 mod tests {
     use super::*;
 
-    fn marker(branches: i64, overlay: i64) -> DataMarker {
+    fn marker(generation: i64, overlay: i64) -> DataMarker {
         DataMarker {
-            branches_filenode: branches,
-            best_state_filenode: 2,
+            sync_generation: generation,
             overlay_changes: overlay,
         }
     }
@@ -319,9 +318,9 @@ mod tests {
     }
 
     #[test]
-    fn a_convert_or_a_new_fit_triggers_a_rebuild() {
-        // `TRUNCATE` by `fink-fat convert` gives `branches` a new filenode.
-        assert!(needs_rebuild(Some(&marker(1, 5)), &marker(9, 5)));
+    fn a_sync_or_a_new_fit_triggers_a_rebuild() {
+        // A nightly sync or a `convert` bumps the sync generation.
+        assert!(needs_rebuild(Some(&marker(1, 5)), &marker(2, 5)));
         // A new orbit fit / failure / cross-match bumps the overlay counter.
         assert!(needs_rebuild(Some(&marker(1, 5)), &marker(1, 6)));
     }

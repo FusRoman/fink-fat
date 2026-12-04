@@ -26,6 +26,9 @@ pub mod skybot_search;
 pub mod submission_dashboard;
 pub mod submitter_config_form;
 pub mod survey;
+/// A dedicated Postgres database for the tests that need one.
+#[cfg(all(test, feature = "server"))]
+mod test_database;
 
 use dioxus::prelude::*;
 

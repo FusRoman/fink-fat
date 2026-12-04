@@ -249,9 +249,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Root CLI. Includes the black-box `tests/sql_convert.rs`, which
-          # needs the Postgres service below, and `tests/stream_kafka.rs`,
-          # which needs the Kafka broker started by `kafka: true`.
+          # Root CLI. Includes the database tests (`tests/sql_convert.rs`,
+          # `stream_sql.rs`, `sync_readers.rs`), which need the Postgres
+          # service below, and `tests/stream_kafka.rs`, which needs the Kafka
+          # broker started by `kafka: true` (and Postgres for its database
+          # tests).
           - crate: fink-fat
             cargo_flags: -p fink-fat --all-features
             kafka: true
@@ -272,7 +274,7 @@ jobs:
           - crate: fink-fat-explorer
             cargo_flags: -p fink-fat-explorer --no-default-features --features server
     # Throwaway Postgres for `tests/sql_convert.rs`, which exercises the real
-    # `fink-fat convert --format sql` path (COPY BINARY, UNLOGGED tables,
+    # `fink-fat convert --format sql` path (COPY BINARY, LOGGED tables,
     # deferred FK/index rebuild), the root stream tests, and the explorer's
     # reverse-search tests (which create their own database on this server).
     # Same credentials as the repo's `docker-compose.yml` `db` service.

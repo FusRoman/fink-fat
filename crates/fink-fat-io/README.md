@@ -63,8 +63,14 @@ deal with the network or a global subscriber have their own error:
   building the whole buffer in memory. That file is fsynced, then renamed
   over the target, and the parent directory is fsynced. At any moment the
   target holds either the previous snapshot or the new one, complete.
-- **Legacy files**: snapshots without a header are upgraded when they are
-  read.
+- **Legacy files**: snapshots without a header, or of an older format
+  version, are upgraded when they are read.
+- **Run identity**: `load_or_start` (used by `track` and the stream) makes
+  sure the collection belongs to a tracking run. A snapshot without a
+  `RunId` (a new storage, or a file older than run ids) gets a random one,
+  and is written **at once**, before the collection can be published
+  anywhere: a run id recorded in the database but lost to a crash would make
+  the next start look like another run.
 
 ### Framed logs and archive
 
@@ -116,7 +122,7 @@ let engine_config = config::load_engine_config(&config_path)?;
 let kalman_context = ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
 let mut collection =
-    snapshot::load_or_empty(&engine_config.snapshot_path(), &kalman_context, &engine_config)?;
+    snapshot::load_or_start(&engine_config.snapshot_path(), &kalman_context, &engine_config)?;
 let mut archive_log = archive::Appender::open(&engine_config.archive_log_path())?;
 
 // After each night:

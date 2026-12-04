@@ -31,8 +31,6 @@
 //!   connect_timeout: "10 sec"
 //!   flush_backoff_min: "30 sec"
 //!   flush_backoff_max: "15 min"
-//!   swap_retries: 12
-//!   swap_retry_delay: "10 sec"
 //! ```
 //!
 //! Every section but `engine_config`, `survey` and `source` is optional.
@@ -130,12 +128,6 @@ pub struct DatabaseConfig {
     /// …up to this, days (default 15 min).
     #[serde(deserialize_with = "de_time_days")]
     pub flush_backoff_max: f64,
-    /// Retries of the nightly swap when it times out on the explorer's locks
-    /// (default 12).
-    pub swap_retries: u32,
-    /// Pause between two swap attempts, days (default 10 s).
-    #[serde(deserialize_with = "de_time_days")]
-    pub swap_retry_delay: f64,
 }
 
 impl Default for DatabaseConfig {
@@ -145,8 +137,6 @@ impl Default for DatabaseConfig {
             connect_timeout: 10.0 / 86_400.0,
             flush_backoff_min: 30.0 / 86_400.0,
             flush_backoff_max: 15.0 / 1_440.0,
-            swap_retries: 12,
-            swap_retry_delay: 10.0 / 86_400.0,
         }
     }
 }
@@ -160,8 +150,6 @@ impl std::fmt::Debug for DatabaseConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("flush_backoff_min", &self.flush_backoff_min)
             .field("flush_backoff_max", &self.flush_backoff_max)
-            .field("swap_retries", &self.swap_retries)
-            .field("swap_retry_delay", &self.swap_retry_delay)
             .finish()
     }
 }
@@ -193,14 +181,6 @@ impl DatabaseConfig {
             days_to_duration(self.flush_backoff_min),
             days_to_duration(self.flush_backoff_max),
         )
-    }
-
-    /// The swap retry policy of [`fink_fat_sql::night_sync`].
-    pub fn swap_retry_policy(&self) -> fink_fat_sql::night_sync::SwapRetryPolicy {
-        fink_fat_sql::night_sync::SwapRetryPolicy {
-            retries: self.swap_retries,
-            delay: days_to_duration(self.swap_retry_delay),
-        }
     }
 }
 
@@ -382,12 +362,12 @@ mod tests {
         assert_eq!(config.database, None);
 
         let config = StreamConfig::from_yaml(
-            &format!("{base}database:\n  swap_retries: 3\n  connect_timeout: \"5 sec\"\n"),
+            &format!("{base}database:\n  connect_timeout: \"5 sec\"\n"),
             Utf8Path::new("s.yaml"),
         )
         .unwrap();
         let database = config.database.unwrap();
-        assert_eq!(database.swap_retries, 3);
+        assert_eq!(database.url, None);
         let close = |d: Duration, secs: f64| (d.as_secs_f64() - secs).abs() < 1e-6;
         assert!(close(database.connect_timeout(), 5.0));
         let (min, max) = database.flush_backoff();

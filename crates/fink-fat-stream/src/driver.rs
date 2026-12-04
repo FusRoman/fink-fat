@@ -95,7 +95,7 @@
 //! database through a [`SqlSink`] (see [`crate::sink`]): accepted alerts
 //! are queued for `observations` at every batch and flushed when Postgres
 //! is reachable; at every night close the archived trajectories are queued
-//! and the trajectory tables are swapped for the new collection. The
+//! and the trajectory tables are synced to the new collection. The
 //! database is a *view* of the driver's local state: its failures are
 //! logged and counted ([`DriverStats`]), never fatal, and caught up later.
 //!
@@ -212,7 +212,8 @@ pub struct DriverStats {
     pub n_archived_inserted: u64,
     /// Failed flushes of the SQL outbox (each retried later).
     pub n_flush_failures: usize,
-    /// Successful swaps of the trajectory tables.
+    /// Successful syncs of the trajectory tables (delta, full rewrite or
+    /// reset).
     pub n_nights_synced: usize,
     /// Failed syncs of the trajectory tables (each retried at the next
     /// close or start-up).
@@ -306,7 +307,9 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// # Steps
     /// 1. Create `storage_path` if missing.
     /// 2. Load the snapshot if there is one, else start from an empty
-    ///    collection (a first run).
+    ///    collection (a first run); either way the collection belongs to a
+    ///    run, persisted before anything is published
+    ///    ([`snapshot::load_or_start`]).
     /// 3. Open the archive log in append mode (cutting a torn last batch).
     /// 4. Open the journal (cutting a torn last frame) and read its entries.
     /// 5. With a `database:` configuration: open the SQL sink (and its
@@ -339,14 +342,14 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ) -> Result<Self> {
         std::fs::create_dir_all(engine_config.storage_path())?;
         let paths = StreamPaths::under(engine_config);
-        let collection = snapshot::load_or_empty(&paths.snapshot, kalman_context, engine_config)?;
+        let collection = snapshot::load_or_start(&paths.snapshot, kalman_context, engine_config)?;
         let archive = archive::Appender::open(&paths.archive)?;
         let (journal, entries) = NightJournal::open(&paths.journal)?;
         let ingestor = Ingestor::new(config.ingest.quality_cuts, config.ingest.conversion);
         let sink = config
             .database
             .as_ref()
-            .map(|database| SqlSink::open(database, &paths.sql_outbox))
+            .map(|database| SqlSink::open(database, &paths.sql_outbox, &paths.archive))
             .transpose()?;
 
         let mut driver = Self {
@@ -590,12 +593,14 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         match sink.sync_night(collection) {
             SyncOutcome::UpToDate => {}
             SyncOutcome::Synced {
+                kind,
                 n_branches,
                 duration,
             } => {
                 stats.n_nights_synced += 1;
                 StreamEvent::NightSynced {
                     night_id,
+                    kind,
                     n_branches,
                     duration,
                 }
@@ -886,7 +891,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ///    snapshot, journal truncation. Queued journal entries of this night
     ///    are dropped — the snapshot supersedes them.
     /// 4. Reset the per-night dedup set and go Idle with the new collection.
-    /// 5. Publish the new collection to the database (flush, then swap; see
+    /// 5. Publish the new collection to the database (flush, then sync; see
     ///    [`SqlSink::sync_night`]). Best effort: a failure is logged and the
     ///    next close or start-up catches up.
     ///

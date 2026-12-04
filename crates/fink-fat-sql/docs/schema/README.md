@@ -6,23 +6,23 @@ Tables written by the fink-fat engine (convert, streaming), fink-fat-explorer an
 
 ## Tables
 
-| Name                                                            | Columns | Comment                                                                                                                                                                                                                                                                       | Type       |
-| --------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| [public.observations](public.observations.md)                   | 13      | One row per alert (detection) fed to the tracker: its astrometry, photometry and epoch. Written by fink-fat convert (full reload from a parquet) and by the streaming pipeline (live, idempotent inserts). The only store of past alerts in the database, hence WAL-logged.   | BASE TABLE |
-| [public.archived_trajectories](public.archived_trajectories.md) | 29      | Closed trajectories: lineages that stopped being propagated (stale purge) but whose association history is kept as a result, with their final MAP Kalman state. Keyed by designation; only ever inserted into between full reloads.                                           | BASE TABLE |
-| [public.fink_fat_sync_state](public.fink_fat_sync_state.md)     | 3       | Single-row record of the last nightly swap of the trajectory tables by the streaming pipeline. Empty when no sync ever completed, or after a Postgres crash (UNLOGGED, like the trajectory tables), which makes the pipeline sync again.                                      | BASE TABLE |
-| [public.orbit_fits](public.orbit_fits.md)                       | 24      | Orbit fits computed by fink-fat-explorer (single lineage on demand, or bulk): Gauss IOD then n-body differential correction (outfit). Append-only history, one row per fit; owned by the explorer, never truncated by a load, no FK to the trajectory tables.                 | BASE TABLE |
-| [public.orbit_fit_failures](public.orbit_fit_failures.md)       | 3       | One row per failed bulk orbit fit (Gauss IOD found no orbit), so that the homepage quality tier can tell a failed branch from one never submitted. Owned by fink-fat-explorer, append-only.                                                                                   | BASE TABLE |
-| [public.cnd_queries](public.cnd_queries.md)                     | 7       | MPC Check Near-Duplicates (CND) checks of a lineage's observations, on demand or in bulk: one row per check attempt, including those that found nothing. Owned by fink-fat-explorer, append-only.                                                                             | BASE TABLE |
-| [public.skybot_bulk_jobs](public.skybot_bulk_jobs.md)           | 11      | One row per attempt of the explorer's bulk Skybot sweep (cross-match of every eligible observation with known objects). A partial unique index allows at most one running job.                                                                                                | BASE TABLE |
-| [public.skybot_obs_status](public.skybot_obs_status.md)         | 6       | One row per observation ever checked by Skybot (bulk sweep or per-lineage search), upserted on obs_id: the single source of truth of Skybot results. Only written on a successful request.                                                                                    | BASE TABLE |
-| [public.mpc_submissions](public.mpc_submissions.md)             | 16      | Every MPC submission attempt made by fink-fat submit (ADES XML), and the source of truth for what was already submitted. Owned by submit and the explorer's submission dashboard, append-only.                                                                                | BASE TABLE |
-| [public.branches](public.branches.md)                           | 15      | One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. Replaced as a whole by every load (convert, or the streaming pipeline's nightly swap). | BASE TABLE |
-| [public.kf_bank](public.kf_bank.md)                             | 4       | One row per branch: summary of its Kalman bank (the mixture of (ρ, ρ̇) hypotheses).                                                                                                                                                                                            | BASE TABLE |
-| [public.branch_observations](public.branch_observations.md)     | 3       | Association history of each branch: one row per observation of its track, in track order.                                                                                                                                                                                     | BASE TABLE |
-| [public.hypotheses](public.hypotheses.md)                       | 5       | One row per hypothesis of each branch's Kalman bank: one (ρ, ρ̇) mode of the Gaussian mixture.                                                                                                                                                                                 | BASE TABLE |
-| [public.kf_state](public.kf_state.md)                           | 21      | One row per hypothesis: its Kalman state in attributable coordinates (α, δ, α̇, δ̇, ρ, ρ̇), covariance and the dynamical family of the implied orbit.                                                                                                                            | BASE TABLE |
-| [public.branch_best_state](public.branch_best_state.md)         | 18      | One row per branch: copy of the state of its best hypothesis (largest log_weight), denormalized so the explorer homepage reads one row per branch instead of probing hypotheses and kf_state. Covariance and Kalman gain are left out.                                        | BASE TABLE |
+| Name                                                            | Columns | Comment                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Type       |
+| --------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| [public.observations](public.observations.md)                   | 13      | One row per alert (detection) fed to the tracker: its astrometry, photometry and epoch. Written by fink-fat convert (full reload from a parquet) and by the streaming pipeline (live, idempotent inserts). The only store of past alerts in the database, hence WAL-logged.                                                                                                                                                                                 | BASE TABLE |
+| [public.archived_trajectories](public.archived_trajectories.md) | 29      | Closed trajectories: lineages that stopped being propagated (stale purge) but whose association history is kept as a result, with their final MAP Kalman state. Keyed by designation; only ever inserted into between full reloads.                                                                                                                                                                                                                         | BASE TABLE |
+| [public.fink_fat_sync_state](public.fink_fat_sync_state.md)     | 12      | Single-row record of the last write of the trajectory tables: a nightly sync of the streaming pipeline (delta or full rewrite), or a convert. Empty until the first one, or until a `fink-fat db resync` requests one.                                                                                                                                                                                                                                      | BASE TABLE |
+| [public.orbit_fits](public.orbit_fits.md)                       | 24      | Orbit fits computed by fink-fat-explorer (single lineage on demand, or bulk): Gauss IOD then n-body differential correction (outfit). Append-only history, one row per fit; owned by the explorer, never truncated by a load, no FK to the trajectory tables.                                                                                                                                                                                               | BASE TABLE |
+| [public.orbit_fit_failures](public.orbit_fit_failures.md)       | 3       | One row per failed bulk orbit fit (Gauss IOD found no orbit), so that the homepage quality tier can tell a failed branch from one never submitted. Owned by fink-fat-explorer, append-only.                                                                                                                                                                                                                                                                 | BASE TABLE |
+| [public.cnd_queries](public.cnd_queries.md)                     | 7       | MPC Check Near-Duplicates (CND) checks of a lineage's observations, on demand or in bulk: one row per check attempt, including those that found nothing. Owned by fink-fat-explorer, append-only.                                                                                                                                                                                                                                                           | BASE TABLE |
+| [public.skybot_bulk_jobs](public.skybot_bulk_jobs.md)           | 11      | One row per attempt of the explorer's bulk Skybot sweep (cross-match of every eligible observation with known objects). A partial unique index allows at most one running job.                                                                                                                                                                                                                                                                              | BASE TABLE |
+| [public.skybot_obs_status](public.skybot_obs_status.md)         | 6       | One row per observation ever checked by Skybot (bulk sweep or per-lineage search), upserted on obs_id: the single source of truth of Skybot results. Only written on a successful request.                                                                                                                                                                                                                                                                  | BASE TABLE |
+| [public.mpc_submissions](public.mpc_submissions.md)             | 16      | Every MPC submission attempt made by fink-fat submit (ADES XML), and the source of truth for what was already submitted. Owned by submit and the explorer's submission dashboard, append-only.                                                                                                                                                                                                                                                              | BASE TABLE |
+| [public.branches](public.branches.md)                           | 15      | One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. A branch_id is never reused and its row never changes, except its two ancestor columns: the streaming pipeline's nightly delta deletes the branches the tracker replaced and inserts the new ones (convert, and `fink-fat db resync`, rewrite the table as a whole). | BASE TABLE |
+| [public.kf_bank](public.kf_bank.md)                             | 4       | One row per branch: summary of its Kalman bank (the mixture of (ρ, ρ̇) hypotheses).                                                                                                                                                                                                                                                                                                                                                                          | BASE TABLE |
+| [public.branch_observations](public.branch_observations.md)     | 3       | Association history of each branch: one row per observation of its track, in track order.                                                                                                                                                                                                                                                                                                                                                                   | BASE TABLE |
+| [public.hypotheses](public.hypotheses.md)                       | 5       | One row per hypothesis of each branch's Kalman bank: one (ρ, ρ̇) mode of the Gaussian mixture.                                                                                                                                                                                                                                                                                                                                                               | BASE TABLE |
+| [public.kf_state](public.kf_state.md)                           | 21      | One row per hypothesis: its Kalman state in attributable coordinates (α, δ, α̇, δ̇, ρ, ρ̇), covariance and the dynamical family of the implied orbit.                                                                                                                                                                                                                                                                                                          | BASE TABLE |
+| [public.branch_best_state](public.branch_best_state.md)         | 18      | One row per branch: copy of the state of its best hypothesis (largest log_weight), denormalized so the explorer homepage reads one row per branch instead of probing hypotheses and kf_state. Covariance and Kalman gain are left out.                                                                                                                                                                                                                      | BASE TABLE |
 
 ## Relations
 
@@ -38,7 +38,7 @@ erDiagram
 "public.orbit_fits" }o--o| "public.branches" : "by value, no FK"
 "public.orbit_fit_failures" }o--|| "public.branches" : "by value, no FK"
 "public.cnd_queries" }o--o| "public.branches" : "by value, no FK"
-"public.skybot_obs_status" }o--|| "public.branches" : "by value, no FK"
+"public.skybot_obs_status" }o--o| "public.branches" : "by value, no FK"
 "public.skybot_obs_status" |o--|| "public.observations" : "by value, no FK"
 "public.mpc_submissions" }o--o| "public.branches" : "by value, no FK"
 
@@ -90,13 +90,22 @@ erDiagram
 }
 "public.fink_fat_sync_state" {
   boolean singleton "Always TRUE: makes the table hold at most one row."
-  bigint last_synced_night "Last night (MJD of its dayObs) whose trajectories were swapped in."
-  timestamp_with_time_zone synced_at "When that swap committed."
+  bigint last_synced_night "Last night (MJD of its dayObs) whose trajectories were synced; NULL after a convert, which has no notion of a synced night."
+  timestamp_with_time_zone synced_at "When that write committed."
+  bigint sync_generation "Incremented by every write of the trajectory tables, in the same transaction: readers compare it to notice new data."
+  boolean resync_requested "Set by `fink-fat db resync`: the next sync of the streaming pipeline rewrites every row of the trajectory tables instead of applying a delta, then clears it."
+  bigint n_branches "Rows of `branches` after that write."
+  bigint n_lineages "Distinct lineages among those branches."
+  bigint n_archived "Rows of `archived_trajectories` after that write."
+  uuid run_id "Tracking run (random UUID drawn when the engine started from an empty storage) whose branches the trajectory tables hold. NULL until a run writes them, or after a convert of a snapshot older than run ids: the next sync then adopts its run."
+  bigint next_branch_id "Next branch id the engine would hand out after that write. A sync from the same run with a lower value comes from an older snapshot, and is refused."
+  bigint next_lineage_id "Next lineage id the engine would hand out after that write (see next_branch_id)."
+  boolean reset_requested "Set by `fink-fat db adopt-run`: if the next sync comes from another run (or an older snapshot), it resets the engine tables to that run instead of refusing; cleared by every write."
 }
 "public.orbit_fits" {
   bigint id "Identifier of the fit."
   text lineage_designation "Lineage fitted (branches.lineage_designation, by value)."
-  bigint branch_id "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed."
+  bigint branch_id "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone fitted_at "When the fit was stored."
   bigint__ observation_ids "Observations submitted to the fit (observations.id), before outlier rejection."
   integer n_observations_used "Observations kept by the fit after outlier rejection."
@@ -127,7 +136,7 @@ erDiagram
 "public.cnd_queries" {
   bigint id "Identifier of the check."
   text lineage_designation "Lineage checked (branches.lineage_designation, by value)."
-  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows."
+  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone queried_at "When the check ran."
   double_precision time_separation_s "Time tolerance of the near-duplicate search, seconds."
   double_precision angle_separation_arcsec "Angular tolerance of the near-duplicate search, arcsec."
@@ -149,7 +158,7 @@ erDiagram
 "public.skybot_obs_status" {
   bigint obs_id "Observation checked (observations.id, by value). Primary key."
   text lineage_designation "Lineage the observation was checked for."
-  bigint branch_id "Branch the observation was checked for."
+  bigint branch_id "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone checked_at "When it was last checked."
   double_precision radius_arcsec "Search radius, arcsec."
   jsonb hits "Known objects found, as a JSON array of SkybotHit ([] when none)."
@@ -157,7 +166,7 @@ erDiagram
 "public.mpc_submissions" {
   bigint id "Identifier of the attempt."
   text lineage_designation "Lineage submitted (branches.lineage_designation, by value)."
-  bigint branch_id "Branch submitted (branches.branch_id, by value)."
+  bigint branch_id "Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   text trk_sub "Tracklet identifier (ADES trkSub) sent to the MPC."
   text endpoint "test (submit_xml_test) or production (submit_xml)."
   text submission_id "Acknowledgement id returned by the MPC; NULL if the POST failed."

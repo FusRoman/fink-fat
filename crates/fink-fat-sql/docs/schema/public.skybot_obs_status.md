@@ -6,20 +6,19 @@ One row per observation ever checked by Skybot (bulk sweep or per-lineage search
 
 ## Columns
 
-| Name                | Type                     | Default | Nullable | Children | Parents                                       | Comment                                                           |
-| ------------------- | ------------------------ | ------- | -------- | -------- | --------------------------------------------- | ----------------------------------------------------------------- |
-| obs_id              | bigint                   |         | false    |          | [public.observations](public.observations.md) | Observation checked (observations.id, by value). Primary key.     |
-| lineage_designation | text                     |         | false    |          |                                               | Lineage the observation was checked for.                          |
-| branch_id           | bigint                   |         | false    |          | [public.branches](public.branches.md)         | Branch the observation was checked for.                           |
-| checked_at          | timestamp with time zone |         | false    |          |                                               | When it was last checked.                                         |
-| radius_arcsec       | double precision         |         | false    |          |                                               | Search radius, arcsec.                                            |
-| hits                | jsonb                    |         | false    |          |                                               | Known objects found, as a JSON array of SkybotHit ([] when none). |
+| Name                | Type                     | Default | Nullable | Children | Parents                                       | Comment                                                                                                                                                 |
+| ------------------- | ------------------------ | ------- | -------- | -------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| obs_id              | bigint                   |         | false    |          | [public.observations](public.observations.md) | Observation checked (observations.id, by value). Primary key.                                                                                           |
+| lineage_designation | text                     |         | false    |          |                                               | Lineage the observation was checked for.                                                                                                                |
+| branch_id           | bigint                   |         | true     |          | [public.branches](public.branches.md)         | Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`). |
+| checked_at          | timestamp with time zone |         | false    |          |                                               | When it was last checked.                                                                                                                               |
+| radius_arcsec       | double precision         |         | false    |          |                                               | Search radius, arcsec.                                                                                                                                  |
+| hits                | jsonb                    |         | false    |          |                                               | Known objects found, as a JSON array of SkybotHit ([] when none).                                                                                       |
 
 ## Constraints
 
 | Name                                           | Type        | Definition                   |
 | ---------------------------------------------- | ----------- | ---------------------------- |
-| skybot_obs_status_branch_id_not_null           | n           | NOT NULL branch_id           |
 | skybot_obs_status_checked_at_not_null          | n           | NOT NULL checked_at          |
 | skybot_obs_status_hits_not_null                | n           | NOT NULL hits                |
 | skybot_obs_status_lineage_designation_not_null | n           | NOT NULL lineage_designation |
@@ -41,12 +40,12 @@ One row per observation ever checked by Skybot (bulk sweep or per-lineage search
 erDiagram
 
 "public.skybot_obs_status" |o--|| "public.observations" : "by value, no FK"
-"public.skybot_obs_status" }o--|| "public.branches" : "by value, no FK"
+"public.skybot_obs_status" }o--o| "public.branches" : "by value, no FK"
 
 "public.skybot_obs_status" {
   bigint obs_id "Observation checked (observations.id, by value). Primary key."
   text lineage_designation "Lineage the observation was checked for."
-  bigint branch_id "Branch the observation was checked for."
+  bigint branch_id "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone checked_at "When it was last checked."
   double_precision radius_arcsec "Search radius, arcsec."
   jsonb hits "Known objects found, as a JSON array of SkybotHit ([] when none)."

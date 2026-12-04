@@ -1,98 +1,148 @@
-//! Nightly replacement of the 6 trajectory tables by an atomic schema swap,
-//! for the streaming pipeline.
+//! Nightly sync of the 6 trajectory tables, for the streaming pipeline: by
+//! **delta** in the common case, by a **full rewrite** when one was
+//! requested, by a **reset** to another tracking run when that was
+//! requested ([`crate::sync_state::plan_sync`]).
 //!
-//! # Why a swap
+//! # Why a delta
 //!
-//! `convert` replaces the trajectory tables with `DROP` + `CREATE` + `COPY` in one
-//! transaction: correct, but the `DROP` holds `ACCESS EXCLUSIVE` for the
-//! whole load (minutes at LSST scale), during which every explorer page
-//! touching these tables hangs. The streaming pipeline replaces them every
-//! night while the explorer is in use, so it builds the next generation
-//! aside and swaps it in with a few catalogue updates instead.
+//! The engine never reuses a `branch_id` and only rewrites the two anchor
+//! fields of a kept branch (see [`crate::delta`]), so a night's change is
+//! {branches created, branches removed, anchors moved}: proportional to the
+//! lineages the night touched, not to the size of the tables.
 //!
-//! # Steps ([`sync_trajectories`])
+//! # Delta ([`apply_night_delta`])
 //!
-//! 1. **Build** (one long transaction, invisible to the explorer): the
-//!    staging schema [`STAGING_SCHEMA`] is created (emptied of an
-//!    interrupted sync's leftovers, as is [`RETIRED_SCHEMA`]), and the 6
-//!    tables are created and loaded
-//!    there by the very scripts and loaders of `convert`, run with
-//!    `search_path = fink_fat_staging, public` (see
-//!    [`crate::schema`'s module doc](crate::schema#schema-independent-scripts)
-//!    and [`crate::load_trajectory_tables`]).
-//! 2. **Swap** (one short transaction, retried on lock timeout): the 6
-//!    `public` tables move to [`RETIRED_SCHEMA`] and the 6 staging tables to
-//!    `public`; [`SYNC_STATE_TABLE`] records the night.
-//! 3. **Cleanup**: the retired tables are dropped.
+//! 1. [`read_branch_index`] reads what the tables hold, the caller computes
+//!    the [`NightDelta`] ([`crate::delta::night_delta`]) and builds the rows
+//!    of the created branches ([`TrajectoryRows::build_for`], with the
+//!    [`ObsIndex`] of [`fetch_obs_index`]).
+//! 2. [`apply_night_delta`] writes it, in **one** transaction:
+//!    1. delete the removed branches from the 6 tables, children first;
+//!    2. `COPY` the created branches into the live tables, indexes and
+//!       foreign keys in place ([`copy_trajectory_rows`]);
+//!    3. update the anchors of the mutated branches;
+//!    4. record the sync ([`sync_state::record_sync`]).
 //!
-//! The explorer resolves `branches` by name, so after step 2 it reads the
-//! new tables, and its homepage change check (the filenode behind the name
-//! `branches`) sees a new relation and rebuilds its snapshot. A caller that
-//! inserts the night's archived trajectories ([`crate::incremental`]) right
-//! before the sync has them counted by that rebuild.
+//! Computed against what the tables hold, a delta also repairs tables that
+//! diverged from the engine (a failed sync, a crash, a `convert` of another
+//! snapshot) — as far as *which* branches they hold and their anchors go.
+//!
+//! # Full rewrite ([`rewrite_trajectory_tables`])
+//!
+//! A delta never rewrites a branch it keeps: rows built by an older
+//! fink-fat (another family classification, other observation statistics…)
+//! stay as they were. `fink-fat db resync` requests a rewrite of every row,
+//! in one transaction: delete everything, `COPY` every branch, record the
+//! sync. It writes the whole tables to the WAL and leaves their previous
+//! rows dead until autovacuum reclaims them: a recourse, not a routine.
+//!
+//! # Reset to another run ([`reset_to_run`])
+//!
+//! A sync from an engine that does not continue the run the tables hold is
+//! refused (see [`crate::sync_state`]). Once `fink-fat db adopt-run`
+//! requested it, the next such sync takes the engine tables over, in one
+//! transaction: the 6 trajectory tables and `archived_trajectories` are
+//! rewritten with the engine's run (its live branches, its whole archive),
+//! and the explorer's history is unlinked from the previous run's branches
+//! ([`detach_explorer_history`]). `observations` is kept: an alert is the
+//! same whatever run tracked it.
+//!
+//! # Readers
+//!
+//! Postgres' MVCC makes each of these transactions atomic for readers: the explorer
+//! sees the tables before or after the sync, never in between. Deletes,
+//! `COPY` and updates only take row-level locks, compatible with its
+//! `SELECT`s: no wait, no retry.
 //!
 //! # Preconditions
 //!
-//! * The tables exist ([`crate::schema::prepare_schema`]).
-//! * `observations` already holds every observation the branches reference:
-//!   `branch_observations.obs_id`'s foreign key is validated in step 1.
+//! `observations` holds every observation the written branches reference
+//! (`branch_observations.obs_id`'s foreign key is checked row by row).
 //!
-//! # Failure
+//! # Maintenance
 //!
-//! Each step is its own transaction. A failure in step 1 leaves `public`
-//! untouched (the staging leftovers are cleaned by the next sync); a
-//! failure in step 2 too (rolled back); a failure in step 3 leaves retired
-//! tables behind, dropped by the next sync's step 1.
-
-use std::{thread, time::Duration};
+//! Every night deletes as many rows as it inserts. The tables are created
+//! with low autovacuum thresholds (`sql/migrations/V3__incremental_sync.sql`)
+//! so dead rows are reclaimed and the planner statistics refreshed without
+//! an explicit `VACUUM` / `ANALYZE` here, which would lengthen every sync by
+//! a scan of the largest tables.
 
 use indicatif::ProgressBar;
-use postgres::{Client, GenericClient, error::SqlState};
+use postgres::{Client, GenericClient};
 
 use crate::{
     SqlError,
     build::{ObsIndex, TrajectoryRows},
-    load::load_trajectory_tables,
-    schema,
+    copy::copy_archived_trajectories,
+    delta::{AncestorFields, DbBranchIndex, NightDelta},
+    load::copy_trajectory_rows,
+    rows::ArchivedRow,
+    sync_state::{self, SyncRecord},
 };
 
-/// Schema the next generation of the trajectory tables is built in.
-pub const STAGING_SCHEMA: &str = "fink_fat_staging";
+/// Deletes of the removed branches, children before parents (each
+/// statement takes the removed `branch_id`s as `$1`). `kf_state` is reached
+/// through `hypotheses`, which is why it goes first.
+const DELETE_REMOVED_BRANCHES: [&str; 6] = [
+    "DELETE FROM branch_best_state WHERE branch_id = ANY($1)",
+    "DELETE FROM kf_state WHERE hypothesis_id IN \
+         (SELECT hypothesis_id FROM hypotheses WHERE branch_id = ANY($1))",
+    "DELETE FROM hypotheses WHERE branch_id = ANY($1)",
+    "DELETE FROM branch_observations WHERE branch_id = ANY($1)",
+    "DELETE FROM kf_bank WHERE branch_id = ANY($1)",
+    "DELETE FROM branches WHERE branch_id = ANY($1)",
+];
 
-/// Schema the previous generation is moved to by the swap, then dropped.
-pub const RETIRED_SCHEMA: &str = "fink_fat_retired";
+/// Deletes of every row of the 6 tables, children before parents (a full
+/// rewrite).
+const DELETE_ALL_BRANCHES: &str = "DELETE FROM branch_best_state; DELETE FROM kf_state; \
+     DELETE FROM hypotheses; DELETE FROM branch_observations; DELETE FROM kf_bank; \
+     DELETE FROM branches;";
 
-/// Single-row table holding the last night swapped in (see
-/// `sql/migrations/V1__baseline.sql`).
-pub const SYNC_STATE_TABLE: &str = "fink_fat_sync_state";
+/// Unlinks the explorer's history from the branches of the previous run
+/// (see [`detach_explorer_history`]).
+const DETACH_EXPLORER_HISTORY: &str = "\
+     UPDATE orbit_fits SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     UPDATE cnd_queries SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     UPDATE mpc_submissions SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     UPDATE skybot_obs_status SET branch_id = NULL WHERE branch_id IS NOT NULL; \
+     DELETE FROM orbit_fit_failures;";
 
-/// How the swap transaction copes with the explorer's locks.
-///
-/// The swap needs `ACCESS EXCLUSIVE` on the 6 public tables, so it waits for
-/// every running query on them (a homepage snapshot build, a bulk job…).
-/// Rather than queueing — which would block every explorer query arriving
-/// after it — it gives up after the `lock_timeout` set in
-/// `sql/night_sync/swap_trajectory_tables.sql` (5 s), and is retried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SwapRetryPolicy {
-    /// Retries after the first attempt.
-    pub retries: u32,
-    /// Pause between two attempts.
-    pub delay: Duration,
+/// Limits of a sync transaction (`SET LOCAL`: until its end). A long explorer
+/// query must not make the sync queue forever (every query arriving after it
+/// would queue too); the `COPY`s of a large night, or of a full rewrite,
+/// legitimately run long.
+const SYNC_LIMITS: &str = "SET LOCAL lock_timeout = '1min'; SET LOCAL statement_timeout = 0;";
+
+/// Update of the anchors of the mutated branches, one array per column.
+const UPDATE_ANCESTORS: &str = "UPDATE branches AS b \
+     SET ancestor_at_scan_horizon = u.horizon, ancestor_creation_step = u.step \
+     FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) AS u (branch_id, horizon, step) \
+     WHERE b.branch_id = u.branch_id";
+
+/// Row counts of an applied delta, for the caller's report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeltaCounts {
+    /// Branches inserted.
+    pub created: usize,
+    /// Branches deleted.
+    pub removed: usize,
+    /// Branches whose anchors were updated.
+    pub mutated: usize,
 }
 
-impl Default for SwapRetryPolicy {
-    /// 12 retries, 10 s apart: about 3 minutes of tries in all.
-    fn default() -> Self {
+impl<T> From<&NightDelta<'_, T>> for DeltaCounts {
+    fn from(delta: &NightDelta<'_, T>) -> Self {
         Self {
-            retries: 12,
-            delay: Duration::from_secs(10),
+            created: delta.created.len(),
+            removed: delta.removed.len(),
+            mutated: delta.mutated.len(),
         }
     }
 }
 
 /// `(night_id, mjd_tt)` of the given observations, read from `observations`
-/// — the [`ObsIndex`] [`TrajectoryRows::build`] needs to compute each
+/// — the [`ObsIndex`] [`TrajectoryRows::build_for`] needs to compute each
 /// branch's statistics when the observations themselves are not in memory
 /// (the streaming pipeline keeps only the open night's).
 ///
@@ -117,10 +167,8 @@ pub fn fetch_obs_index(client: &mut impl GenericClient, ids: &[i64]) -> Result<O
         .collect())
 }
 
-/// The last night swapped in, `None` if no sync ever completed — or if
-/// Postgres crashed since: [`SYNC_STATE_TABLE`] is UNLOGGED like the
-/// trajectory tables, so both are emptied together and the caller knows it
-/// must sync again.
+/// What the trajectory tables hold: every `branch_id` with its anchors (one
+/// scan of `branches`).
 ///
 /// # Arguments
 ///
@@ -128,102 +176,179 @@ pub fn fetch_obs_index(client: &mut impl GenericClient, ids: &[i64]) -> Result<O
 ///
 /// # Errors
 ///
-/// [`SqlError::Postgres`] on query failure (e.g. the table does not exist:
-/// run [`crate::schema::prepare_schema`] first).
-pub fn last_synced_night(client: &mut impl GenericClient) -> Result<Option<i64>, SqlError> {
+/// [`SqlError::Postgres`] on query failure.
+pub fn read_branch_index(client: &mut impl GenericClient) -> Result<DbBranchIndex, SqlError> {
     Ok(client
-        .query_opt(
-            &format!("SELECT last_synced_night FROM {SYNC_STATE_TABLE}"),
+        .query(
+            "SELECT branch_id, ancestor_at_scan_horizon, ancestor_creation_step FROM branches",
             &[],
         )?
-        .map(|row| row.get(0)))
+        .iter()
+        .map(|row| {
+            (
+                row.get(0),
+                AncestorFields {
+                    ancestor_at_scan_horizon: row.get(1),
+                    ancestor_creation_step: row.get(2),
+                },
+            )
+        })
+        .collect())
 }
 
-/// Replace the public trajectory tables by `rows` (see the
-/// [module doc](self)).
+/// Write `delta` to the trajectory tables and record the sync, in one
+/// transaction (see the [module doc](self#delta-apply_night_delta)).
 ///
 /// # Arguments
 ///
-/// * `client` — a connection, not in a transaction (each step opens its
-///   own).
-/// * `rows` — the new content of the 6 trajectory tables.
-/// * `night_id` — night recorded in [`SYNC_STATE_TABLE`].
-/// * `policy` — retries of the swap on lock timeout.
+/// * `client` — a connection, not in a transaction.
+/// * `delta` — the difference to apply; only its `removed` and `mutated`
+///   are read here.
+/// * `created_rows` — the rows of `delta.created`
+///   ([`TrajectoryRows::build_for`]).
+/// * `record` — what to record in `fink_fat_sync_state`.
+///
+/// # Returns
+///
+/// The row counts applied.
 ///
 /// # Errors
 ///
-/// [`SqlError::Postgres`] when a step fails, or when the swap still times
-/// out on locks after `policy.retries` retries. `public` is unchanged
-/// unless the swap committed.
-pub fn sync_trajectories(
+/// [`SqlError::Postgres`] when a statement fails — notably a created branch
+/// referencing an observation absent from `observations`, or a `branch_id`
+/// already in the tables. The transaction is then dropped: the tables keep
+/// their previous state, and the next sync computes a new delta.
+pub fn apply_night_delta<T>(
     client: &mut Client,
-    rows: &TrajectoryRows,
-    night_id: i64,
-    policy: SwapRetryPolicy,
-) -> Result<(), SqlError> {
-    build_staging(client, rows)?;
-    let mut attempt = 0;
-    loop {
-        match swap(client, night_id) {
-            Ok(()) => break,
-            Err(SqlError::Postgres(e))
-                if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) && attempt < policy.retries =>
-            {
-                attempt += 1;
-                tracing::warn!(
-                    attempt,
-                    retries = policy.retries,
-                    "trajectory swap timed out on the explorer's locks, retrying"
-                );
-                thread::sleep(policy.delay);
-            }
-            Err(e) => return Err(e),
+    delta: &NightDelta<'_, T>,
+    created_rows: &TrajectoryRows,
+    record: &SyncRecord,
+) -> Result<DeltaCounts, SqlError> {
+    let mut transaction = client.transaction()?;
+    transaction.batch_execute(SYNC_LIMITS)?;
+
+    if !delta.removed.is_empty() {
+        for statement in DELETE_REMOVED_BRANCHES {
+            transaction.execute(statement, &[&delta.removed])?;
         }
     }
-    let mut transaction = client.transaction()?;
-    transaction.batch_execute(schema::DROP_RETIRED_TRAJECTORY_TABLES_SQL)?;
+
+    copy_trajectory_rows(&mut transaction, created_rows, &ProgressBar::hidden())?;
+
+    if !delta.mutated.is_empty() {
+        let (ids, (horizons, steps)): (Vec<i64>, (Vec<i64>, Vec<i64>)) = delta
+            .mutated
+            .iter()
+            .map(|(branch_id, fields)| {
+                (
+                    *branch_id,
+                    (
+                        fields.ancestor_at_scan_horizon,
+                        fields.ancestor_creation_step,
+                    ),
+                )
+            })
+            .unzip();
+        transaction.execute(UPDATE_ANCESTORS, &[&ids, &horizons, &steps])?;
+    }
+
+    sync_state::record_sync(&mut transaction, record)?;
     transaction.commit()?;
-    Ok(())
+    Ok(DeltaCounts::from(delta))
 }
 
-/// Step 1: (re)create the staging schema and load `rows` into it.
+/// Replace every row of the 6 trajectory tables by `rows` and record the
+/// sync, in one transaction (see the [module doc](self#full-rewrite-rewrite_trajectory_tables)).
 ///
-/// Leftovers of an interrupted sync are removed first, in both private
-/// schemas: the staging tables (rebuilt here) and retired tables a failed
-/// cleanup left behind — the swap could not move the current tables there
-/// otherwise.
-fn build_staging(client: &mut Client, rows: &TrajectoryRows) -> Result<(), SqlError> {
+/// # Arguments
+///
+/// * `client` — a connection, not in a transaction.
+/// * `rows` — the rows of every branch of the engine
+///   ([`TrajectoryRows::build`]).
+/// * `record` — what to record in `fink_fat_sync_state` (clears a requested
+///   rewrite).
+///
+/// # Errors
+///
+/// [`SqlError::Postgres`] when a statement fails — notably a branch
+/// referencing an observation absent from `observations`. The transaction
+/// is then dropped: the tables keep their previous rows, and the rewrite
+/// stays requested.
+pub fn rewrite_trajectory_tables(
+    client: &mut Client,
+    rows: &TrajectoryRows,
+    record: &SyncRecord,
+) -> Result<(), SqlError> {
     let mut transaction = client.transaction()?;
-    transaction.batch_execute(schema::DROP_RETIRED_TRAJECTORY_TABLES_SQL)?;
-    transaction.batch_execute(schema::PREPARE_STAGING_SCHEMA_SQL)?;
-    // From here on, unqualified names resolve to the staging schema first:
-    // new tables are created there, and every later statement finds the
-    // staging table (or index) of a name before the public one — the
-    // staging copies all exist once the creation script ran, so the
-    // `DROP … IF EXISTS` of `load_trajectory_tables` never reaches `public`.
-    // Only `observations`, which has no staging copy, resolves to `public`
-    // (referenced by `branch_observations`).
-    transaction.batch_execute(&format!(
-        "SET LOCAL search_path = {STAGING_SCHEMA}, public;"
-    ))?;
-    transaction.batch_execute(schema::CREATE_TRAJECTORY_TABLES_SQL)?;
-    load_trajectory_tables(&mut transaction, rows, &ProgressBar::hidden())?;
+    transaction.batch_execute(SYNC_LIMITS)?;
+    transaction.batch_execute(DELETE_ALL_BRANCHES)?;
+    copy_trajectory_rows(&mut transaction, rows, &ProgressBar::hidden())?;
+    sync_state::record_sync(&mut transaction, record)?;
     transaction.commit()?;
     Ok(())
 }
 
-/// Step 2: swap the tables and record `night_id` — one transaction.
-fn swap(client: &mut Client, night_id: i64) -> Result<(), SqlError> {
+/// Reset the engine tables to another tracking run and record the sync, in
+/// one transaction (see the
+/// [module doc](self#reset-to-another-run-reset_to_run)).
+///
+/// # Arguments
+///
+/// * `client` — a connection, not in a transaction.
+/// * `rows` — the rows of every live branch of the engine
+///   ([`TrajectoryRows::build`]).
+/// * `archived` — the rows of the run's whole archive
+///   ([`crate::build::build_archived_rows`]).
+/// * `record` — what to record in `fink_fat_sync_state`: the new run
+///   (clears the reset request).
+///
+/// # Errors
+///
+/// [`SqlError::Postgres`] when a statement fails (see
+/// [`rewrite_trajectory_tables`]). The transaction is then dropped: nothing
+/// changes, and the reset stays requested.
+pub fn reset_to_run(
+    client: &mut Client,
+    rows: &TrajectoryRows,
+    archived: &[ArchivedRow],
+    record: &SyncRecord,
+) -> Result<(), SqlError> {
     let mut transaction = client.transaction()?;
-    transaction.batch_execute(schema::SWAP_TRAJECTORY_TABLES_SQL)?;
-    transaction.execute(
-        &format!(
-            "INSERT INTO {SYNC_STATE_TABLE} (last_synced_night, synced_at) VALUES ($1, now()) \
-             ON CONFLICT (singleton) DO UPDATE \
-             SET last_synced_night = EXCLUDED.last_synced_night, synced_at = EXCLUDED.synced_at"
-        ),
-        &[&night_id],
+    transaction.batch_execute(SYNC_LIMITS)?;
+    transaction.batch_execute(DELETE_ALL_BRANCHES)?;
+    transaction.batch_execute("DELETE FROM archived_trajectories;")?;
+    detach_explorer_history(&mut transaction)?;
+    copy_trajectory_rows(&mut transaction, rows, &ProgressBar::hidden())?;
+    copy_archived_trajectories(
+        &mut transaction,
+        "archived_trajectories",
+        archived,
+        &ProgressBar::hidden(),
     )?;
+    sync_state::record_sync(&mut transaction, record)?;
     transaction.commit()?;
+    Ok(())
+}
+
+/// Unlink the explorer's history from the branches the engine tables held,
+/// before they are replaced by those of another run (whose `branch_id`s
+/// name other branches).
+///
+/// * `orbit_fits`, `cnd_queries`, `mpc_submissions`, `skybot_obs_status`:
+///   `branch_id` set to `NULL`. The rows stay, still found by
+///   `lineage_designation` (derived from the observations, not from an
+///   id) or by `obs_id`.
+/// * `orbit_fit_failures`: emptied — its rows mean nothing without their
+///   branch; a failed fit is attempted again.
+///
+/// # Arguments
+///
+/// * `client` — the transaction of the reset.
+///
+/// # Errors
+///
+/// [`SqlError::Postgres`] on statement failure.
+pub fn detach_explorer_history(client: &mut impl GenericClient) -> Result<(), SqlError> {
+    client.batch_execute(DETACH_EXPLORER_HISTORY)?;
     Ok(())
 }

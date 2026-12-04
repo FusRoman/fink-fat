@@ -2,8 +2,8 @@
 
 Security updates are installed every night by ``dnf-automatic``; this installs everything
 else and reboots when needed. The containers are stopped first, cleanly (the stream flushes
-its outbox, Postgres checkpoints: its UNLOGGED tables only survive a clean shutdown), since an
-upgrade of Docker would otherwise stop them without their grace period. They are started again
+its outbox, Postgres checkpoints, so its next start needs no crash recovery), since an upgrade
+of Docker would otherwise stop them without their grace period. They are started again
 whatever happens, and the role's health checks decide.
 
 Everything is pure except :func:`upgrade_role` and the waits for a machine

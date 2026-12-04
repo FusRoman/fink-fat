@@ -713,7 +713,7 @@
     {
       "name": "public.fink_fat_sync_state",
       "type": "BASE TABLE",
-      "comment": "Single-row record of the last nightly swap of the trajectory tables by the streaming pipeline. Empty when no sync ever completed, or after a Postgres crash (UNLOGGED, like the trajectory tables), which makes the pipeline sync again.",
+      "comment": "Single-row record of the last write of the trajectory tables: a nightly sync of the streaming pipeline (delta or full rewrite), or a convert. Empty until the first one, or until a `fink-fat db resync` requests one.",
       "columns": [
         {
           "name": "singleton",
@@ -725,15 +725,75 @@
         {
           "name": "last_synced_night",
           "type": "bigint",
-          "nullable": false,
-          "comment": "Last night (MJD of its dayObs) whose trajectories were swapped in."
+          "nullable": true,
+          "comment": "Last night (MJD of its dayObs) whose trajectories were synced; NULL after a convert, which has no notion of a synced night."
         },
         {
           "name": "synced_at",
           "type": "timestamp with time zone",
           "nullable": false,
           "default": "now()",
-          "comment": "When that swap committed."
+          "comment": "When that write committed."
+        },
+        {
+          "name": "sync_generation",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Incremented by every write of the trajectory tables, in the same transaction: readers compare it to notice new data."
+        },
+        {
+          "name": "resync_requested",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Set by `fink-fat db resync`: the next sync of the streaming pipeline rewrites every row of the trajectory tables instead of applying a delta, then clears it."
+        },
+        {
+          "name": "n_branches",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Rows of `branches` after that write."
+        },
+        {
+          "name": "n_lineages",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Distinct lineages among those branches."
+        },
+        {
+          "name": "n_archived",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Rows of `archived_trajectories` after that write."
+        },
+        {
+          "name": "run_id",
+          "type": "uuid",
+          "nullable": true,
+          "comment": "Tracking run (random UUID drawn when the engine started from an empty storage) whose branches the trajectory tables hold. NULL until a run writes them, or after a convert of a snapshot older than run ids: the next sync then adopts its run."
+        },
+        {
+          "name": "next_branch_id",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Next branch id the engine would hand out after that write. A sync from the same run with a lower value comes from an older snapshot, and is refused."
+        },
+        {
+          "name": "next_lineage_id",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Next lineage id the engine would hand out after that write (see next_branch_id)."
+        },
+        {
+          "name": "reset_requested",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Set by `fink-fat db adopt-run`: if the next sync comes from another run (or an older snapshot), it resets the engine tables to that run instead of refusing; cleared by every write."
         }
       ],
       "indexes": [
@@ -748,13 +808,53 @@
       ],
       "constraints": [
         {
-          "name": "fink_fat_sync_state_last_synced_night_not_null",
+          "name": "fink_fat_sync_state_n_archived_not_null",
           "type": "n",
-          "def": "NOT NULL last_synced_night",
+          "def": "NOT NULL n_archived",
           "table": "public.fink_fat_sync_state",
           "referenced_table": "",
           "columns": [
-            "last_synced_night"
+            "n_archived"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_n_branches_not_null",
+          "type": "n",
+          "def": "NOT NULL n_branches",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "n_branches"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_n_lineages_not_null",
+          "type": "n",
+          "def": "NOT NULL n_lineages",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "n_lineages"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_reset_requested_not_null",
+          "type": "n",
+          "def": "NOT NULL reset_requested",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "reset_requested"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_resync_requested_not_null",
+          "type": "n",
+          "def": "NOT NULL resync_requested",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "resync_requested"
           ]
         },
         {
@@ -775,6 +875,16 @@
           "referenced_table": "",
           "columns": [
             "singleton"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_sync_generation_not_null",
+          "type": "n",
+          "def": "NOT NULL sync_generation",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "sync_generation"
           ]
         },
         {
@@ -820,7 +930,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed."
+          "comment": "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "fitted_at",
@@ -1320,7 +1430,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch checked (branches.branch_id, by value); NULL for older rows."
+          "comment": "Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "queried_at",
@@ -1666,8 +1776,8 @@
         {
           "name": "branch_id",
           "type": "bigint",
-          "nullable": false,
-          "comment": "Branch the observation was checked for."
+          "nullable": true,
+          "comment": "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "checked_at",
@@ -1715,16 +1825,6 @@
         }
       ],
       "constraints": [
-        {
-          "name": "skybot_obs_status_branch_id_not_null",
-          "type": "n",
-          "def": "NOT NULL branch_id",
-          "table": "public.skybot_obs_status",
-          "referenced_table": "",
-          "columns": [
-            "branch_id"
-          ]
-        },
         {
           "name": "skybot_obs_status_checked_at_not_null",
           "type": "n",
@@ -1808,7 +1908,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch submitted (branches.branch_id, by value)."
+          "comment": "Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "trk_sub",
@@ -2042,7 +2142,7 @@
     {
       "name": "public.branches",
       "type": "BASE TABLE",
-      "comment": "One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. Replaced as a whole by every load (convert, or the streaming pipeline's nightly swap).",
+      "comment": "One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. A branch_id is never reused and its row never changes, except its two ancestor columns: the streaming pipeline's nightly delta deletes the branches the tracker replaced and inserts the new ones (convert, and `fink-fat db resync`, rewrite the table as a whole).",
       "columns": [
         {
           "name": "branch_id",
@@ -3464,7 +3564,7 @@
       "parent_columns": [
         "branch_id"
       ],
-      "parent_cardinality": "exactly_one",
+      "parent_cardinality": "zero_or_one",
       "def": "by value, no FK",
       "virtual": true
     },

@@ -28,6 +28,8 @@ hifitime = { workspace = true }
 # UT1 download from the JPL and the user cache directory it is kept in.
 ureq = { version = "3.0.10", default-features = false, features = ["rustls"] }
 directories = "6.0.0"
+# Draws the `RunId` of a new tracking run (`snapshot::load_or_start`).
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

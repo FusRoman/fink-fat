@@ -14,8 +14,8 @@ SET LOCAL statement_timeout = 0;
 
 -- Dropped before the trajectory tables' COPYs and rebuilt by
 -- bulk_load/restore_trajectory_constraints.sql right after — see
--- `schema::drop_trajectory_constraints`. Unqualified names, for the same
--- reason as in tables/engine/trajectory_tables.sql.
+-- `schema::drop_trajectory_constraints`. The tables, indexes and foreign
+-- keys are those of migrations/V3__incremental_sync.sql.
 
 DROP INDEX IF EXISTS idx_hypotheses_branch_log_weight;
 DROP INDEX IF EXISTS idx_branches_lineage_designation;

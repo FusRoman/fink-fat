@@ -586,7 +586,7 @@ Components larger than `max_component_size` (default 8) are dissolved.
 
 | File (under `storage_path`) | Content |
 | --- | --- |
-| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters and the last closed night. A file without the header is a legacy snapshot, upgraded on read. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
+| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters, the last closed night and the `RunId` of the tracking run (the namespace of those IDs). A file without the header, or of an older format version, is upgraded on read. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
 | `archived_trajectories.rkyvlog` | Append-only `framed_log`. Each frame is a little-endian `u64` length followed by an rkyv `Vec<ArchivedTrajectory>` (one batch per night). A truncated last frame is ignored on read. A corrupt complete frame is an error. |
 
 The engine only converts between these formats and bytes. Reading and writing

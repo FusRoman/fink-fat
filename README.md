@@ -174,12 +174,24 @@ fink-fat config check --engine config/engine_config.yaml --stream stream.yaml
 export FINK_FAT_DATABASE_URL=postgres://finkfat:finkfat@localhost:5432/finkfat_test
 fink-fat db status            # applied and pending migrations (--json for scripts); read-only
 fink-fat db migrate           # apply the pending ones now
+fink-fat db resync            # make the stream's next sync rewrite every trajectory row
+fink-fat db adopt-run         # let the stream take the database over from another tracking run
 ```
 
 `config check` uses the loaders of production and contacts nothing. It also lists
 the engine parameters absent from the file, with the default they take (`--json`
 for scripts). `db migrate`
 is optional: `stream`, `convert --format sql` and `submit` migrate when they start.
+`db resync` is a recourse: the stream normally writes only each night's changes
+to the trajectory tables, so the rows of the branches it keeps stay as they were
+first written. Run it when they must be recomputed (an upgrade that changes how a
+column is filled), or when the tables are suspected to diverge from the tracker.
+`db adopt-run` is for a tracker whose storage was started again from scratch (or
+restored from an older snapshot) over a database it already published to: the
+stream refuses to sync such a *tracking run* over the previous one, and logs an
+error naming this command. Once run, the stream's next sync resets the engine
+tables to its run and unlinks the explorer's history (fits, checks,
+submissions) from the previous run's branches.
 
 ### Export results
 
@@ -417,9 +429,9 @@ slower: see the [explorer README](crates/fink-fat-explorer/README.md).
 | Stage | Where to look | Expected |
 | --- | --- | --- |
 | Kafka | stream logs | `caught up with the Kafka stream` once the backlog is consumed |
-| Migrations | `SELECT version, name FROM refinery_schema_history;` | `V1 baseline` |
+| Migrations | `SELECT version, name FROM refinery_schema_history;` | `V1 baseline` … `V3 incremental_sync` |
 | Alerts → `observations` | `SELECT count(*) FROM observations;` | grows after every batch |
-| Night close → trajectory tables | `SELECT * FROM fink_fat_sync_state;` and `SELECT count(*) FROM branches;` | a new `last_synced_night` at every night close |
+| Night close → trajectory tables | `SELECT * FROM fink_fat_sync_state;` and `SELECT count(*) FROM branches;` | a new `last_synced_night` and `sync_generation` at every night close |
 | Explorer | app-prod logs, homepage | a new `homepage snapshot vN` within a minute of each night close (or **Tools → Refresh**) |
 
 Run the queries with:
@@ -447,7 +459,7 @@ arrives. Until the first close, the homepage is empty.
 - **Database outage**: `docker compose stop db`, let the stream run (it logs
   the failures and keeps tracking), then `docker compose start db`. The
   outbox (`sql_outbox.v2.rkyvlog`) catches up with a backoff of up to 15 min. A
-  missed night swap is caught up at the next close or the next start.
+  missed night sync is caught up at the next close or the next start.
 
 ### 9. Stop and clean up
 
@@ -457,22 +469,41 @@ docker compose --profile prod down   # add -v to also delete the database
 rm -rf local_e2e/storage             # to start the tracker again from scratch
 ```
 
-`UNLOGGED` tables (the trajectory tables and `fink_fat_sync_state`) are
-emptied by Postgres after an unclean shutdown. At its next start, the stream
-sees that the database is behind and publishes its snapshot again.
+Starting the tracker again from scratch while keeping the database is a new
+tracking run: its syncs are refused until `fink-fat db adopt-run` (see
+[Check a configuration, inspect the database schema](#check-a-configuration-inspect-the-database-schema) above).
+
+Every table is WAL-logged: an unclean shutdown of Postgres loses no committed
+sync. If the trajectory tables are ever suspected to diverge from the
+tracker's state, `fink-fat db resync` makes the stream rewrite them at its
+next night close or start.
 
 ### Without Fink access: Kafka integration tests
 
 The `kafka` Compose profile starts a local Redpanda broker. The integration
 tests use it to check the Kafka source against a replay (several partitions,
-resume at the committed offsets, real Fink alerts), and `tests/stream_sql.rs`
-checks the Postgres sink:
+resume at the committed offsets, real Fink alerts) and, with the `db`
+service, the whole chain from Kafka to the database. `tests/stream_sql.rs`
+checks the Postgres sink and the nightly sync, and `tests/sync_readers.rs`
+checks that explorer readers never see a half-applied sync nor block one:
 
 ```bash
 docker compose up -d db
 docker compose --profile kafka up -d kafka
 KAFKA_BOOTSTRAP=localhost:19092 cargo test -p fink-fat --test stream_kafka
-cargo test -p fink-fat --test stream_sql
+cargo test -p fink-fat --test stream_sql --test sync_readers
+```
+
+`tests/sync_bench.rs` measures the duration and WAL volume of a delta, a
+full rewrite and a `convert`, night by night. It is ignored by default, and
+replays `tests/data` unless `FINK_FAT_SYNC_BENCH_DATA` names other
+observations (a directory of `night_id_<n>.parquet`, or one parquet in the
+`track` input format), with `FINK_FAT_SYNC_BENCH_CONFIG` as their engine
+configuration and `FINK_FAT_SYNC_BENCH_NIGHTS` as a night limit:
+
+```bash
+FINK_FAT_SYNC_BENCH_DATA=/path/to/nights FINK_FAT_SYNC_BENCH_CONFIG=/path/to/config.yaml \
+  cargo test --release -p fink-fat --test sync_bench -- --ignored --nocapture
 ```
 
 ## Documentation

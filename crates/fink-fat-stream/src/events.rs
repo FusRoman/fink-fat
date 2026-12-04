@@ -13,8 +13,8 @@
 //! | [`StreamEvent::LateAlert`] | DEBUG | an alert of a closed night arrived |
 //! | [`StreamEvent::SqlFlushed`] | DEBUG | the SQL outbox was inserted into Postgres |
 //! | [`StreamEvent::SqlFlushFailed`] | WARN | Postgres refused or could not be reached; rows stay queued |
-//! | [`StreamEvent::NightSynced`] | INFO | the trajectory tables were swapped in |
-//! | [`StreamEvent::NightSyncFailed`] | WARN | the swap failed; retried at the next close or start-up |
+//! | [`StreamEvent::NightSynced`] | INFO (WARN for a reset) | the trajectory tables were synced (delta, full rewrite, or reset to this run) |
+//! | [`StreamEvent::NightSyncFailed`] | WARN (ERROR when the database holds another run) | the sync failed; retried at the next close or start-up |
 //!
 //! Per-alert events are DEBUG: at Rubin rates they would flood the INFO log;
 //! their totals are in [`DriverStats`](crate::DriverStats). Enable them
@@ -24,7 +24,11 @@ use std::time::Duration;
 
 use photom::NightId;
 
-use crate::{clock::CloseTrigger, ingest::Rejection, sink::SinkFailure};
+use crate::{
+    clock::CloseTrigger,
+    ingest::Rejection,
+    sink::{SinkFailure, SyncKind},
+};
 
 /// Driver-level events (see the [module doc](self)).
 pub enum StreamEvent<'a> {
@@ -111,9 +115,11 @@ pub enum StreamEvent<'a> {
     NightSynced {
         /// Last closed night of the published collection.
         night_id: Option<NightId>,
-        /// Rows loaded into `branches`.
+        /// Delta (with its row counts), full rewrite or reset.
+        kind: SyncKind,
+        /// Rows of `branches` after the sync.
         n_branches: usize,
-        /// Staging build + swap.
+        /// Wall-clock time of the sync.
         duration: Duration,
     },
     /// Publishing the trajectory tables failed; retried at the next close
@@ -131,6 +137,7 @@ fink_fat_engine::impl_log_target!(
     "stream",
     "Streaming driver: night open/close, recovery, alerts not tracked",
     [
+        tracing::Level::ERROR,
         tracing::Level::WARN,
         tracing::Level::INFO,
         tracing::Level::DEBUG
@@ -226,6 +233,22 @@ impl StreamEvent<'_> {
             ),
             Self::NightSynced {
                 night_id,
+                kind: SyncKind::Delta(counts),
+                n_branches,
+                duration,
+            } => tracing::info!(
+                target: TARGET,
+                ?night_id,
+                n_branches,
+                n_created = counts.created,
+                n_removed = counts.removed,
+                n_mutated = counts.mutated,
+                duration_s = duration.as_secs_f64(),
+                "trajectory tables synced by delta"
+            ),
+            Self::NightSynced {
+                night_id,
+                kind: SyncKind::Full,
                 n_branches,
                 duration,
             } => tracing::info!(
@@ -233,7 +256,28 @@ impl StreamEvent<'_> {
                 ?night_id,
                 n_branches,
                 duration_s = duration.as_secs_f64(),
-                "trajectory tables swapped in"
+                "trajectory tables fully rewritten"
+            ),
+            Self::NightSynced {
+                night_id,
+                kind: SyncKind::Reset,
+                n_branches,
+                duration,
+            } => tracing::warn!(
+                target: TARGET,
+                ?night_id,
+                n_branches,
+                duration_s = duration.as_secs_f64(),
+                "engine tables reset to this tracking run (explorer history unlinked)"
+            ),
+            Self::NightSyncFailed {
+                night_id,
+                failure: failure @ SinkFailure::Diverged(_),
+            } => tracing::error!(
+                target: TARGET,
+                ?night_id,
+                %failure,
+                "trajectory sync refused: the database holds another tracking run"
             ),
             Self::NightSyncFailed { night_id, failure } => tracing::warn!(
                 target: TARGET,

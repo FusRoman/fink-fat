@@ -6,24 +6,24 @@ Every MPC submission attempt made by fink-fat submit (ADES XML), and the source 
 
 ## Columns
 
-| Name                | Type                     | Default         | Nullable | Children | Parents                               | Comment                                                                                   |
-| ------------------- | ------------------------ | --------------- | -------- | -------- | ------------------------------------- | ----------------------------------------------------------------------------------------- |
-| id                  | bigint                   |                 | false    |          |                                       | Identifier of the attempt.                                                                |
-| lineage_designation | text                     |                 | false    |          |                                       | Lineage submitted (branches.lineage_designation, by value).                               |
-| branch_id           | bigint                   |                 | true     |          | [public.branches](public.branches.md) | Branch submitted (branches.branch_id, by value).                                          |
-| trk_sub             | text                     |                 | false    |          |                                       | Tracklet identifier (ADES trkSub) sent to the MPC.                                        |
-| endpoint            | text                     |                 | false    |          |                                       | test (submit_xml_test) or production (submit_xml).                                        |
-| submission_id       | text                     |                 | true     |          |                                       | Acknowledgement id returned by the MPC; NULL if the POST failed.                          |
-| observation_ids     | bigint[]                 |                 | false    |          |                                       | Observations submitted (observations.id, by value); GIN-indexed for the duplicate check.  |
-| xml                 | text                     |                 | false    |          |                                       | Full ADES payload sent, for audit.                                                        |
-| ack_message         | text                     |                 | false    |          |                                       | Acknowledgement message returned by the MPC.                                              |
-| ac2_email           | text                     |                 | false    |          |                                       | Contact email the MPC acknowledgement was sent to.                                        |
-| submitted_at        | timestamp with time zone | now()           | false    |          |                                       | When the submission was sent.                                                             |
-| verdict             | text                     | 'pending'::text | false    |          |                                       | pending, accepted, rejected or error; refreshed from the explorer's submission dashboard. |
-| verdict_checked_at  | timestamp with time zone |                 | true     |          |                                       | When the verdict was last refreshed.                                                      |
-| verdict_detail      | jsonb                    |                 | true     |          |                                       | Raw status payload behind the verdict, as JSON.                                           |
-| wamo_detail         | jsonb                    |                 | true     |          |                                       | Per-observation processing status from MPC WAMO, as JSON (production submissions only).   |
-| wamo_checked_at     | timestamp with time zone |                 | true     |          |                                       | When wamo_detail was last refreshed.                                                      |
+| Name                | Type                     | Default         | Nullable | Children | Parents                               | Comment                                                                                                                           |
+| ------------------- | ------------------------ | --------------- | -------- | -------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| id                  | bigint                   |                 | false    |          |                                       | Identifier of the attempt.                                                                                                        |
+| lineage_designation | text                     |                 | false    |          |                                       | Lineage submitted (branches.lineage_designation, by value).                                                                       |
+| branch_id           | bigint                   |                 | true     |          | [public.branches](public.branches.md) | Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`). |
+| trk_sub             | text                     |                 | false    |          |                                       | Tracklet identifier (ADES trkSub) sent to the MPC.                                                                                |
+| endpoint            | text                     |                 | false    |          |                                       | test (submit_xml_test) or production (submit_xml).                                                                                |
+| submission_id       | text                     |                 | true     |          |                                       | Acknowledgement id returned by the MPC; NULL if the POST failed.                                                                  |
+| observation_ids     | bigint[]                 |                 | false    |          |                                       | Observations submitted (observations.id, by value); GIN-indexed for the duplicate check.                                          |
+| xml                 | text                     |                 | false    |          |                                       | Full ADES payload sent, for audit.                                                                                                |
+| ack_message         | text                     |                 | false    |          |                                       | Acknowledgement message returned by the MPC.                                                                                      |
+| ac2_email           | text                     |                 | false    |          |                                       | Contact email the MPC acknowledgement was sent to.                                                                                |
+| submitted_at        | timestamp with time zone | now()           | false    |          |                                       | When the submission was sent.                                                                                                     |
+| verdict             | text                     | 'pending'::text | false    |          |                                       | pending, accepted, rejected or error; refreshed from the explorer's submission dashboard.                                         |
+| verdict_checked_at  | timestamp with time zone |                 | true     |          |                                       | When the verdict was last refreshed.                                                                                              |
+| verdict_detail      | jsonb                    |                 | true     |          |                                       | Raw status payload behind the verdict, as JSON.                                                                                   |
+| wamo_detail         | jsonb                    |                 | true     |          |                                       | Per-observation processing status from MPC WAMO, as JSON (production submissions only).                                           |
+| wamo_checked_at     | timestamp with time zone |                 | true     |          |                                       | When wamo_detail was last refreshed.                                                                                              |
 
 ## Constraints
 
@@ -60,7 +60,7 @@ erDiagram
 "public.mpc_submissions" {
   bigint id "Identifier of the attempt."
   text lineage_designation "Lineage submitted (branches.lineage_designation, by value)."
-  bigint branch_id "Branch submitted (branches.branch_id, by value)."
+  bigint branch_id "Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   text trk_sub "Tracklet identifier (ADES trkSub) sent to the MPC."
   text endpoint "test (submit_xml_test) or production (submit_xml)."
   text submission_id "Acknowledgement id returned by the MPC; NULL if the POST failed."

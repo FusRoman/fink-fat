@@ -6,16 +6,16 @@
 //! about 35 MB at 214k branches — and every homepage server function becomes
 //! an in-memory scan.
 //!
-//! The build itself reads two narrow tables `fink-fat convert` prepares for
-//! it: `branches` (with its precomputed observation statistics) and
+//! The build itself reads two narrow tables the writers (the streaming
+//! pipeline's nightly sync, `fink-fat convert`) prepare for it: `branches` (with its precomputed observation statistics) and
 //! `branch_best_state` (each branch's best hypothesis state), so the build
 //! never does a per-branch lookup into the large `kf_state` table. The
 //! remaining queries (fits, failures,
 //! cross-matches, counts) are small and run concurrently.
 //!
-//! The data changes when `fink-fat convert` rewrites the bulk-loaded tables
-//! (`TRUNCATE ... CASCADE` then `COPY`), and when the explorer records orbit
-//! fits, fit failures or cross-matches. When to rebuild is decided by
+//! The data changes when a writer updates the trajectory tables (every
+//! nightly sync of the streaming pipeline, every `fink-fat convert`), and
+//! when the explorer records orbit fits, fit failures or cross-matches. When to rebuild is decided by
 //! [`crate::homepage::snapshot_refresh`], from the [`DataMarker`] each
 //! snapshot is built from.
 //!
@@ -109,8 +109,8 @@ const HYPOTHESIS_COUNT_QUERY: &str =
 /// Cheap fingerprint of everything the snapshot is built from, see
 /// [`DataMarker`].
 const DATA_MARKER_QUERY: &str = "
-    SELECT pg_relation_filenode('branches')::bigint AS branches_filenode,
-           pg_relation_filenode('branch_best_state')::bigint AS best_state_filenode,
+    SELECT COALESCE((SELECT sync_generation FROM fink_fat_sync_state), 0)::bigint
+               AS sync_generation,
            COALESCE((
                SELECT sum(n_tup_ins + n_tup_upd + n_tup_del)
                FROM pg_stat_user_tables
@@ -120,16 +120,16 @@ const DATA_MARKER_QUERY: &str = "
 ";
 
 /// Cheap fingerprint of the database content a [`Snapshot`] is built from:
-/// two catalog lookups and one statistics view, no table scan. A snapshot
+/// one single-row table and one statistics view, no table scan. A snapshot
 /// stores the marker read just before its build; a different marker means
 /// the data changed since.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DataMarker {
-    /// Physical file of `branches`. `fink-fat convert` `TRUNCATE`s it, which
-    /// always allocates a new file, so this changes on every convert.
-    pub branches_filenode: i64,
-    /// Same for `branch_best_state`, truncated in the same transaction.
-    pub best_state_filenode: i64,
+    /// `fink_fat_sync_state.sync_generation`: incremented by every write of
+    /// the trajectory tables (nightly delta or rebuild, `convert`) in the
+    /// transaction of the write, so it changes exactly when they do. `0`
+    /// before the first write.
+    pub sync_generation: i64,
     /// Cumulative inserted + updated + deleted rows in the tables the
     /// explorer writes to while running (orbit fits, fit failures, CND and
     /// Skybot cross-matches), from Postgres' activity statistics. Only
@@ -148,9 +148,9 @@ pub struct DataMarker {
 /// The marker.
 ///
 /// # Errors
-/// The query failing, including when `branch_best_state` does not exist
-/// yet, i.e. the database was loaded by a `fink-fat convert` that predates
-/// it.
+/// The query failing, including when `fink_fat_sync_state` lacks
+/// `sync_generation`, i.e. the database was never migrated by a fink-fat
+/// that has it (`fink-fat db migrate`).
 pub async fn read_data_marker(pool: &PgPool) -> Result<DataMarker, sqlx::Error> {
     sqlx::query_as(DATA_MARKER_QUERY).fetch_one(pool).await
 }
@@ -890,6 +890,11 @@ impl Snapshot {
     }
 }
 
+/// [`DataMarker`] against a real Postgres (see the module doc).
+#[cfg(test)]
+#[path = "snapshot_db_tests.rs"]
+mod db_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,8 +1001,7 @@ mod tests {
 
     fn test_marker() -> DataMarker {
         DataMarker {
-            branches_filenode: 1,
-            best_state_filenode: 2,
+            sync_generation: 1,
             overlay_changes: 0,
         }
     }

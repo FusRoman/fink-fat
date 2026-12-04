@@ -110,15 +110,23 @@ its source of truth:
 | --- | --- | --- |
 | accepted alerts → `observations` | every batch | queued in `sql_outbox.v2.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
 | archived trajectories → `archived_trajectories` | every night close | same queue |
-| live branches → the 6 trajectory tables | every night close | atomic swap (see `fink-fat-sql`'s README) |
+| live branches → the 6 trajectory tables | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README) |
 
 Postgres failures are logged and counted, never fatal:
 
 - the outbox keeps everything through outages and restarts;
 - flush retries are spaced by an exponential backoff;
-- a failed swap is caught up at the next night close, or at the next start-up.
+- a failed sync is caught up at the next night close, or at the next start-up.
   On start-up, the driver publishes its snapshot if the database's
-  `fink_fat_sync_state` is behind.
+  `fink_fat_sync_state` is behind. Each sync compares the tables with the
+  snapshot, so it also repairs whatever a failed one left;
+- `fink-fat db resync` makes the next sync rewrite every row of the
+  trajectory tables instead of applying a delta;
+- a sync from another tracking run than the one the tables hold (a storage
+  started again from scratch, an older snapshot) is refused and logged as an
+  ERROR, at every close and start-up, until `fink-fat db adopt-run`: the next
+  sync then resets the engine tables to this run, reading its whole archive
+  back from the archive log.
 
 The URL comes from `database.url` or from the `FINK_FAT_DATABASE_URL`
 environment variable, which keeps the password out of the YAML. It is never
@@ -300,7 +308,6 @@ strings (`"90 s"`, `"3 min"`, `"15 min"`), as in the engine configuration.
 | `database.url` | `FINK_FAT_DATABASE_URL` | Connection URL. |
 | `database.connect_timeout` | 10 s | |
 | `database.flush_backoff_min`, `database.flush_backoff_max` | 30 s, 15 min | Outbox retry backoff. |
-| `database.swap_retries`, `database.swap_retry_delay` | 12, 10 s | Retries of the nightly swap when its lock times out. |
 | `source.kind` | required | `kafka` or `replay`. |
 
 Kafka source (`kind: kafka`):
@@ -351,11 +358,20 @@ workspace root for the complete wiring.
 - `tests/stream_resume.rs` (workspace root) stops a replay mid-night and
   restarts it from storage. It checks that the final state matches an
   uninterrupted run.
-- `tests/stream_sql.rs` (workspace root, needs `docker compose up -d db`) checks
-  three things:
+- `tests/stream_sql.rs` (workspace root, needs `docker compose up -d db`)
+  checks the sink:
   - a replay with a database leaves exactly the tables `convert` would load;
   - a replay against an unreachable server catches up at restart;
+  - each nightly delta leaves the tables a full rewrite gives, and repairs
+    tables that diverged;
+  - a failed sync (an observation missing) writes nothing and keeps its
+    request; the next one succeeds;
+  - `fink-fat db resync` and `db adopt-run` take effect at the next start-up;
+    another run, or an older snapshot, is refused until then;
   - the inserts are idempotent.
+- `tests/sync_readers.rs` (workspace root, same database) checks that a
+  reader never sees a half-applied sync and that a sync never waits for an
+  open reader.
 - `tests/stream_kafka.rs` (workspace root) needs a broker:
   `docker compose --profile kafka up -d kafka`, then
   `KAFKA_BOOTSTRAP=localhost:19092`. It checks:
@@ -369,7 +385,11 @@ workspace root for the complete wiring.
   - an undecodable message is skipped and committed;
   - a raised stop flag stops at once;
   - the twelve real Fink alerts, over three partitions, come out in arrival
-    order.
+    order;
+  - with the database too (`docker compose up -d db`): a run leaves the
+    tables `convert` would load, and a run stopped mid-night — with the
+    database up, or unreachable until the restart — publishes every row
+    exactly once.
 
   Without `KAFKA_BOOTSTRAP` these tests return at once, unless
   `FINK_FAT_REQUIRE_KAFKA=1` (set by the CI job that starts a broker), which
