@@ -10,12 +10,9 @@
 //!
 //! # Database
 //!
-//! The server of `$DATABASE_URL` (default: the repo's docker-compose `db`
-//! service, as the root crate's tests). A dedicated database,
-//! [`TEST_DATABASE`], is recreated once per test binary, so neither the
-//! development database nor the root crate's test database is touched.
-//! Each test seeds its own disjoint ids (see [`Ids`]), so the tests can run
-//! in parallel on it.
+//! A dedicated database, [`TEST_DATABASE`], recreated once per test binary
+//! (see [`crate::test_database`]). Each test seeds its own disjoint ids (see
+//! [`Ids`]), so the tests can run in parallel on it.
 
 use std::sync::OnceLock;
 
@@ -26,49 +23,14 @@ use super::{fetch_lineages_for_object, fetch_lineages_for_objects, MAX_BATCH_SIZ
 use crate::api::error::ApiError;
 use crate::api::types::{BatchReverseSearchResponse, LineageMatch};
 
-/// Default server: the `db` service of the repo's `docker-compose.yml`.
-const DEFAULT_DATABASE_URL: &str = "postgres://finkfat:finkfat@localhost:5432/finkfat_test";
-
 /// Database recreated for these tests.
 const TEST_DATABASE: &str = "fink_fat_explorer_reverse_search_test";
 
-/// URL of [`TEST_DATABASE`], recreated with the full schema on first use.
-///
-/// Synchronous on purpose, and called outside any async runtime: the
-/// `postgres` client `fink-fat-sql` uses runs its own runtime.
+/// URL of [`TEST_DATABASE`], recreated with the full schema on first use
+/// (synchronously: call it outside any async runtime).
 fn test_database_url() -> &'static str {
     static URL: OnceLock<String> = OnceLock::new();
-    URL.get_or_init(|| {
-        let server =
-            std::env::var("DATABASE_URL").unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_string());
-        let mut admin = postgres::Client::connect(&server, postgres::NoTls).unwrap_or_else(|e| {
-            panic!("connect to {server}: {e} (is `docker compose up -d db` running?)")
-        });
-        // Two separate statements: several statements in one simple query
-        // run as an implicit transaction block, where Postgres refuses
-        // `DROP DATABASE` / `CREATE DATABASE`.
-        admin
-            .batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {TEST_DATABASE} WITH (FORCE)"
-            ))
-            .expect("drop the test database");
-        admin
-            .batch_execute(&format!("CREATE DATABASE {TEST_DATABASE}"))
-            .expect("create the test database");
-        let mut config: postgres::Config = server.parse().expect("DATABASE_URL");
-        config.dbname(TEST_DATABASE);
-        let mut client = config
-            .connect(postgres::NoTls)
-            .expect("connect to the test database");
-        fink_fat_sql::schema::migrate(&mut client).expect("create the schema");
-
-        let (base, query) = match server.split_once('?') {
-            Some((base, query)) => (base, format!("?{query}")),
-            None => (server.as_str(), String::new()),
-        };
-        let (server_root, _) = base.rsplit_once('/').expect("DATABASE_URL has a database");
-        format!("{server_root}/{TEST_DATABASE}{query}")
-    })
+    URL.get_or_init(|| crate::test_database::recreate(TEST_DATABASE))
 }
 
 /// Run `test` against a fresh pool on [`TEST_DATABASE`], in its own runtime

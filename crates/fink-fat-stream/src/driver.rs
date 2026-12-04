@@ -212,7 +212,8 @@ pub struct DriverStats {
     pub n_archived_inserted: u64,
     /// Failed flushes of the SQL outbox (each retried later).
     pub n_flush_failures: usize,
-    /// Successful swaps of the trajectory tables.
+    /// Successful syncs of the trajectory tables (delta, full rewrite or
+    /// reset).
     pub n_nights_synced: usize,
     /// Failed syncs of the trajectory tables (each retried at the next
     /// close or start-up).
@@ -890,7 +891,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ///    snapshot, journal truncation. Queued journal entries of this night
     ///    are dropped — the snapshot supersedes them.
     /// 4. Reset the per-night dedup set and go Idle with the new collection.
-    /// 5. Publish the new collection to the database (flush, then swap; see
+    /// 5. Publish the new collection to the database (flush, then sync; see
     ///    [`SqlSink::sync_night`]). Best effort: a failure is logged and the
     ///    next close or start-up catches up.
     ///

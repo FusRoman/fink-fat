@@ -101,16 +101,23 @@ pub fn synthetic_alerts(obs_dataset: &ObsDataset) -> Vec<AlertRecord> {
 
 /// The test engine configuration, storing under `storage`.
 pub fn engine_config(storage: &Utf8Path) -> EngineConfig {
-    let yaml = std::fs::read_to_string(CONFIG_PATH).expect("read test config");
-    assert!(yaml.contains("storage_path: ./storage\n"));
-    let yaml = yaml.replace(
-        "storage_path: ./storage\n",
-        &format!("storage_path: {storage}\n"),
-    );
-    let path = storage.join("engine_config.yaml");
+    engine_config_from(Utf8Path::new(CONFIG_PATH), storage)
+}
+
+/// The engine configuration of the YAML file `path`, its top-level
+/// `storage_path` replaced by (or set to) `storage`.
+pub fn engine_config_from(path: &Utf8Path, storage: &Utf8Path) -> EngineConfig {
+    let yaml = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let mut lines: Vec<String> = yaml
+        .lines()
+        .filter(|line| !line.starts_with("storage_path:"))
+        .map(str::to_owned)
+        .collect();
+    lines.push(format!("storage_path: {storage}"));
+    let copy = storage.join("engine_config.yaml");
     std::fs::create_dir_all(storage).expect("create storage");
-    std::fs::write(&path, yaml).expect("write engine config");
-    fink_fat_io::config::load_engine_config(&path).expect("load engine config")
+    std::fs::write(&copy, lines.join("\n") + "\n").expect("write engine config");
+    fink_fat_io::config::load_engine_config(&copy).expect("load engine config")
 }
 
 pub fn storage_dir(tmp: &TempDir, name: &str) -> Utf8PathBuf {

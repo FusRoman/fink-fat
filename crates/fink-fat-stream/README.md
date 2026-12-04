@@ -358,11 +358,20 @@ workspace root for the complete wiring.
 - `tests/stream_resume.rs` (workspace root) stops a replay mid-night and
   restarts it from storage. It checks that the final state matches an
   uninterrupted run.
-- `tests/stream_sql.rs` (workspace root, needs `docker compose up -d db`) checks
-  three things:
+- `tests/stream_sql.rs` (workspace root, needs `docker compose up -d db`)
+  checks the sink:
   - a replay with a database leaves exactly the tables `convert` would load;
   - a replay against an unreachable server catches up at restart;
+  - each nightly delta leaves the tables a full rewrite gives, and repairs
+    tables that diverged;
+  - a failed sync (an observation missing) writes nothing and keeps its
+    request; the next one succeeds;
+  - `fink-fat db resync` and `db adopt-run` take effect at the next start-up;
+    another run, or an older snapshot, is refused until then;
   - the inserts are idempotent.
+- `tests/sync_readers.rs` (workspace root, same database) checks that a
+  reader never sees a half-applied sync and that a sync never waits for an
+  open reader.
 - `tests/stream_kafka.rs` (workspace root) needs a broker:
   `docker compose --profile kafka up -d kafka`, then
   `KAFKA_BOOTSTRAP=localhost:19092`. It checks:
@@ -376,7 +385,11 @@ workspace root for the complete wiring.
   - an undecodable message is skipped and committed;
   - a raised stop flag stops at once;
   - the twelve real Fink alerts, over three partitions, come out in arrival
-    order.
+    order;
+  - with the database too (`docker compose up -d db`): a run leaves the
+    tables `convert` would load, and a run stopped mid-night — with the
+    database up, or unreachable until the restart — publishes every row
+    exactly once.
 
   Without `KAFKA_BOOTSTRAP` these tests return at once, unless
   `FINK_FAT_REQUIRE_KAFKA=1` (set by the CI job that starts a broker), which

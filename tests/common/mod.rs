@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod kafka;
+pub mod sql;
 pub mod stream;
 
 use std::fs::File;
@@ -42,8 +43,13 @@ pub const RESUME_AFTER: usize = N_NIGHTS / 2;
 
 /// Night fixture files of `tests/data`, sorted by night id.
 pub fn sorted_night_paths() -> Vec<PathBuf> {
-    let mut nights: Vec<(u32, PathBuf)> = std::fs::read_dir(DATA_DIR)
-        .expect("read tests/data dir")
+    sorted_night_paths_in(Path::new(DATA_DIR))
+}
+
+/// The `night_id_<n>.parquet` files of `dir`, sorted by night id `n`.
+pub fn sorted_night_paths_in(dir: &Path) -> Vec<PathBuf> {
+    let mut nights: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let path = entry.path();
@@ -150,21 +156,39 @@ pub fn night_fingerprint(night_id: NightId, collection: &BranchCollection) -> St
 /// chronological order. The [`TempDir`] holds the combined parquet and must
 /// outlive the dataset.
 pub fn load_fixture() -> (TempDir, ObsDataset, Vec<NightId>) {
-    let paths: Vec<PathBuf> = sorted_night_paths().into_iter().take(N_NIGHTS).collect();
-    assert!(!paths.is_empty(), "tests/data must contain night fixtures");
+    load_nights(N_NIGHTS)
+}
 
+/// The fixture's first `n_nights` nights (all of them if it has fewer), as
+/// [`load_fixture`] gives them.
+pub fn load_nights(n_nights: usize) -> (TempDir, ObsDataset, Vec<NightId>) {
+    let paths: Vec<PathBuf> = sorted_night_paths().into_iter().take(n_nights).collect();
+    assert!(!paths.is_empty(), "tests/data must contain night fixtures");
+    load_night_files(&paths)
+}
+
+/// Night parquet files (one per night, the format of `tests/data`) as one
+/// dataset, with its night ids in chronological order. The [`TempDir`]
+/// holds the combined parquet and must outlive the dataset.
+pub fn load_night_files(paths: &[PathBuf]) -> (TempDir, ObsDataset, Vec<NightId>) {
     let tmp = TempDir::new().expect("tempdir");
     let combined = tmp.path().join("combined.parquet");
-    write_combined_parquet(&paths, &combined);
-    let obs_dataset = load_data(combined.to_str().expect("utf8"), None);
+    write_combined_parquet(paths, &combined);
+    let (obs_dataset, night_ids) = load_observations(&combined);
+    (tmp, obs_dataset, night_ids)
+}
 
+/// A parquet of observations (the input format of `fink-fat track`) as a
+/// dataset, with its night ids in chronological order.
+pub fn load_observations(path: &Path) -> (ObsDataset, Vec<NightId>) {
+    let obs_dataset = load_data(path.to_str().expect("utf8"), None);
     let mut night_ids: Vec<NightId> = obs_dataset
         .iter_night_id()
         .expect("dataset must have a night index")
         .copied()
         .collect();
     night_ids.sort_unstable();
-    (tmp, obs_dataset, night_ids)
+    (obs_dataset, night_ids)
 }
 
 /// Observations of `night_id`, in the dataset's night order.

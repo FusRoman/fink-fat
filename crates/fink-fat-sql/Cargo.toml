@@ -27,3 +27,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # `ObservationRow` is journaled by the streaming pipeline's SQL outbox.
 rkyv = { workspace = true, features = ["pointer_width_64"] }
+
+[dev-dependencies]
+# Property test of the delta computation (`src/delta.rs`).
+proptest = "1.9.0"

@@ -890,6 +890,11 @@ impl Snapshot {
     }
 }
 
+/// [`DataMarker`] against a real Postgres (see the module doc).
+#[cfg(test)]
+#[path = "snapshot_db_tests.rs"]
+mod db_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

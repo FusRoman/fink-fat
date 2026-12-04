@@ -377,14 +377,25 @@ database over an untrusted network.
 
 ## Tests
 
-Unit tests cover the pure row building and the numbering of the embedded
-migrations (`cargo test -p fink-fat-sql`). The
-root crate tests both writers end to end against a real Postgres:
-`tests/sql_convert.rs` covers the full reload, and `tests/stream_sql.rs` covers
-the streaming writes (same content as `convert`, outage catch-up,
-idempotence). Both apply the migrations to the test database:
+Unit tests cover the pure row building, the delta computation (with a
+property test: whatever the tables hold, writing the delta to them gives the
+engine's branches), the sync plan and the numbering of the embedded
+migrations (`cargo test -p fink-fat-sql`). The root crate tests the writers
+end to end against a real Postgres:
+
+- `tests/sql_convert.rs` covers the full reload;
+- `tests/stream_sql.rs` covers the streaming writes: same content as
+  `convert`, deltas equal to full rewrites, self-repair, failures rolled back
+  whole with their requests kept, refusal of another run and reset, the
+  upgrade of a V2 database by V3, outage catch-up, idempotence;
+- `tests/sync_readers.rs` covers what readers see during a sync (only
+  committed states, no lock wait);
+- `tests/sync_bench.rs` (ignored by default) measures delta, full rewrite and
+  `convert`.
+
+They apply the migrations to the test database:
 
 ```bash
 docker compose up -d db
-cargo test -p fink-fat --test sql_convert --test stream_sql
+cargo test -p fink-fat --test sql_convert --test stream_sql --test sync_readers
 ```

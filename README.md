@@ -482,14 +482,28 @@ next night close or start.
 
 The `kafka` Compose profile starts a local Redpanda broker. The integration
 tests use it to check the Kafka source against a replay (several partitions,
-resume at the committed offsets, real Fink alerts), and `tests/stream_sql.rs`
-checks the Postgres sink:
+resume at the committed offsets, real Fink alerts) and, with the `db`
+service, the whole chain from Kafka to the database. `tests/stream_sql.rs`
+checks the Postgres sink and the nightly sync, and `tests/sync_readers.rs`
+checks that explorer readers never see a half-applied sync nor block one:
 
 ```bash
 docker compose up -d db
 docker compose --profile kafka up -d kafka
 KAFKA_BOOTSTRAP=localhost:19092 cargo test -p fink-fat --test stream_kafka
-cargo test -p fink-fat --test stream_sql
+cargo test -p fink-fat --test stream_sql --test sync_readers
+```
+
+`tests/sync_bench.rs` measures the duration and WAL volume of a delta, a
+full rewrite and a `convert`, night by night. It is ignored by default, and
+replays `tests/data` unless `FINK_FAT_SYNC_BENCH_DATA` names other
+observations (a directory of `night_id_<n>.parquet`, or one parquet in the
+`track` input format), with `FINK_FAT_SYNC_BENCH_CONFIG` as their engine
+configuration and `FINK_FAT_SYNC_BENCH_NIGHTS` as a night limit:
+
+```bash
+FINK_FAT_SYNC_BENCH_DATA=/path/to/nights FINK_FAT_SYNC_BENCH_CONFIG=/path/to/config.yaml \
+  cargo test --release -p fink-fat --test sync_bench -- --ignored --nocapture
 ```
 
 ## Documentation

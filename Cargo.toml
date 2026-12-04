@@ -140,6 +140,9 @@ rdkafka = { workspace = true }
 apache-avro = { workspace = true }
 # Waits on rdkafka's `AdminClient` futures (multi-partition test topics).
 futures-executor = "0.3.34"
+# `tests/stream_sql.rs` brings a database to an older schema version than
+# `fink_fat_sql::schema::migrate` does, to test the upgrade from it.
+refinery = { workspace = true }
 husky-rs = "0.4.0"
 
 [profile.release]

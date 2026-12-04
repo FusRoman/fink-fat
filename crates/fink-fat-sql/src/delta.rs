@@ -162,6 +162,8 @@ pub fn lineage_count(branches: &[Branch]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     /// A stand-in branch: `(branch_id, ancestor_at_scan_horizon,
@@ -254,5 +256,70 @@ mod tests {
         assert_eq!(created_ids(&delta), [4]);
         assert_eq!(delta.removed, [30, 31]);
         assert_eq!(delta.mutated, [(2, fields(1, 0))]);
+    }
+
+    /// `tables` after `delta` is written to them, as
+    /// `night_sync::apply_night_delta` does: removed rows deleted, created
+    /// rows inserted, mutated anchors updated. Panics on a write the tables
+    /// would refuse or ignore: deleting or updating an absent branch,
+    /// inserting a present one.
+    fn apply(mut tables: DbBranchIndex, delta: &NightDelta<'_, Fake>) -> DbBranchIndex {
+        for branch_id in &delta.removed {
+            assert!(
+                tables.remove(branch_id).is_some(),
+                "{branch_id} not in the tables"
+            );
+        }
+        for &&(branch_id, horizon, step) in &delta.created {
+            let previous = tables.insert(branch_id, fields(horizon, step));
+            assert!(previous.is_none(), "{branch_id} already in the tables");
+        }
+        for &(branch_id, anchors) in &delta.mutated {
+            let previous = tables.insert(branch_id, anchors);
+            assert!(previous.is_some(), "{branch_id} not in the tables");
+        }
+        tables
+    }
+
+    /// Branches with distinct ids, in an arbitrary order. Ids and anchors
+    /// come from small ranges, so that two draws share many ids, some with
+    /// the same anchors and some not.
+    fn branches() -> impl Strategy<Value = Vec<Fake>> {
+        prop::collection::btree_map(0_i64..64, (0_i64..3, 0_i64..3), 0..40)
+            .prop_map(|branches| {
+                branches
+                    .into_iter()
+                    .map(|(branch_id, (horizon, step))| (branch_id, horizon, step))
+                    .collect::<Vec<_>>()
+            })
+            .prop_shuffle()
+    }
+
+    proptest! {
+        /// Whatever the tables hold, writing the delta to them gives exactly
+        /// the engine's branches — the self-repair of the module doc — and
+        /// the delta is listed as documented.
+        #[test]
+        fn writing_the_delta_gives_the_engines_branches(
+            tables in branches(),
+            engine in branches(),
+        ) {
+            let tables = db(&tables);
+            let delta = diff(&tables, &engine);
+
+            prop_assert_eq!(apply(tables.clone(), &delta), db(&engine));
+            prop_assert_eq!(delta.is_empty(), tables == db(&engine));
+
+            let absent: Vec<&Fake> = engine
+                .iter()
+                .filter(|(branch_id, ..)| !tables.contains_key(branch_id))
+                .collect();
+            prop_assert_eq!(&delta.created, &absent, "created: in the engine's order");
+            prop_assert!(delta.removed.windows(2).all(|w| w[0] < w[1]), "removed: ascending");
+            prop_assert!(
+                delta.mutated.windows(2).all(|w| w[0].0 < w[1].0),
+                "mutated: ascending"
+            );
+        }
     }
 }
