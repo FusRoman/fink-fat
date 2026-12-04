@@ -3,14 +3,18 @@
 //! `COPY` of their rows it shares with the nightly sync
 //! ([`copy_trajectory_rows`]).
 
-use fink_fat_engine::topocentric_kf::branching::BranchCollection;
+use fink_fat_engine::{
+    engine_config::lifecycle_config::LifecycleConfig, topocentric_kf::branching::BranchCollection,
+};
 use indicatif::ProgressBar;
 use postgres::Transaction;
 
 use crate::{
     SqlError,
     build::{self, TrajectoryRows},
-    copy, delta, night_sync,
+    copy, delta,
+    lifecycle::{self, LifecycleSync, StatusWrite},
+    night_sync,
     rows::ObservationRow,
     schema,
     sync_state::{self, EngineMark, RunPosition, SyncRecord},
@@ -121,7 +125,7 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 
 /// Full reload: loads `branch_collection` and `observation_rows` into the
 /// Postgres database at `database_url`, replacing whatever the 8 loaded
-/// tables held.
+/// tables and `lineage_status` held.
 ///
 /// # Steps
 /// 0. Migrate the persistent tables to the latest schema version
@@ -137,19 +141,23 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 /// 7. If the snapshot does not continue the run the tables held
 ///    ([`sync_state::divergence`]), unlink the explorer's history from the
 ///    replaced branches ([`night_sync::detach_explorer_history`]).
-/// 8. Record the load in `fink_fat_sync_state` ([`sync_state::record_sync`],
+/// 8. Replace `lineage_status` and record the outcomes of the snapshot's
+///    applied admin commands ([`lifecycle::write_lifecycle`]).
+/// 9. Record the load in `fink_fat_sync_state` ([`sync_state::record_sync`],
 ///    no synced night, the snapshot's run): the explorer sees a new
 ///    `sync_generation`.
 ///
-/// Steps 1 – 8 run in a single transaction: a failure partway through
+/// Steps 1 – 9 run in a single transaction: a failure partway through
 /// leaves the previous contents untouched; a migration applied by step 0
 /// stays applied. The explorer's reads of these tables wait for the commit
 /// (`TRUNCATE` holds `ACCESS EXCLUSIVE`).
 ///
 /// # Arguments
 ///
-/// * `branch_collection` — the loaded snapshot to convert (`branches`, and
-///   `archived` holding the run's whole archive).
+/// * `branch_collection` — the loaded snapshot to convert (`branches` and
+///   `trashed`, whose branches are all loaded, and `archived` holding the
+///   run's whole archive).
+/// * `lifecycle_config` — the class thresholds of `lineage_status`.
 /// * `observation_rows` — every observation to load into `observations`;
 ///   also the source of each branch's [`build::ObsStats`].
 /// * `database_url` — a Postgres connection string
@@ -167,6 +175,7 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 /// discard every change made so far.
 pub fn write_bulk_tables(
     branch_collection: &BranchCollection,
+    lifecycle_config: &LifecycleConfig,
     observation_rows: &[ObservationRow],
     database_url: &str,
 ) -> Result<(), SqlError> {
@@ -229,13 +238,20 @@ pub fn write_bulk_tables(
         night_sync::detach_explorer_history(&mut transaction)?;
     }
 
-    // 8. No synced night: the stream's next sync applies a delta from here.
+    // 8.
+    lifecycle::write_lifecycle(
+        &mut transaction,
+        &LifecycleSync::of(branch_collection, lifecycle_config),
+        StatusWrite::Replace,
+    )?;
+
+    // 9. No synced night: the stream's next sync applies a delta from here.
     sync_state::record_sync(
         &mut transaction,
         &SyncRecord {
             last_synced_night: None,
             n_branches: trajectory_rows.branches.len() as i64,
-            n_lineages: delta::lineage_count(&branch_collection.branches) as i64,
+            n_lineages: delta::lineage_count(branch_collection.published_branches()) as i64,
             run,
         },
     )?;

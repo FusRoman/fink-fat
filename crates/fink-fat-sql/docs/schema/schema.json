@@ -3431,6 +3431,376 @@
           ]
         }
       ]
+    },
+    {
+      "name": "public.lineage_status",
+      "type": "BASE TABLE",
+      "comment": "Lifecycle of every lineage present in the trajectory tables (branches.lineage_designation): its class and whether it is tracked or in the trash. Mirrors the engine; written by every sync of the streaming pipeline and by every convert, never by hand (see lineage_admin_commands).",
+      "columns": [
+        {
+          "name": "lineage_designation",
+          "type": "text",
+          "nullable": false,
+          "comment": "Lineage (branches.lineage_designation, by value)."
+        },
+        {
+          "name": "lineage_id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Engine id of the lineage (branches.lineage_id); unique within a tracking run only."
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "comment": "active: tracked by the engine. trashed: stale and protected, out of tracking until an admin deletes (archives) or reactivates it; its branches stay in the trajectory tables."
+        },
+        {
+          "name": "class",
+          "type": "text",
+          "nullable": false,
+          "comment": "seed: never extended since its founding pair. protected: at least the configured real updates and nights (engine configuration, lifecycle section); a stale protected lineage goes to the trash instead of being dropped. young: everything else. Seeds and young lineages are archived or discarded by the engine when stale."
+        },
+        {
+          "name": "trashed_at_night",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Night (MJD of its dayObs) the lineage went to the trash; NULL when active, or when the night was advanced without a name."
+        },
+        {
+          "name": "trash_reason",
+          "type": "text",
+          "nullable": true,
+          "comment": "Why the engine judged it stale: stale_low_llr (coasted max_lineage_lifetime_nights with its score at or below stale_llr_floor), stale_hard_age (coasted hard_stale_nights). NULL when active."
+        },
+        {
+          "name": "reactivated",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Whether an admin ever reactivated the lineage out of the trash."
+        },
+        {
+          "name": "reactivated_at_night",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Night (MJD of its dayObs) of the last reactivation; its staleness age counts from there. NULL when never reactivated, or when the night was advanced without a name."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "lineage_status_pkey",
+          "def": "CREATE UNIQUE INDEX lineage_status_pkey ON public.lineage_status USING btree (lineage_designation)",
+          "table": "public.lineage_status",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_status_trashed",
+          "def": "CREATE INDEX idx_lineage_status_trashed ON public.lineage_status USING btree (trashed_at_night, lineage_designation) WHERE (status = 'trashed'::text)",
+          "table": "public.lineage_status",
+          "columns": [
+            "trashed_at_night",
+            "lineage_designation"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "lineage_status_check",
+          "type": "CHECK",
+          "def": "CHECK (((status = 'trashed'::text) = (trash_reason IS NOT NULL)))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status",
+            "trash_reason"
+          ]
+        },
+        {
+          "name": "lineage_status_check1",
+          "type": "CHECK",
+          "def": "CHECK (((status = 'trashed'::text) OR (trashed_at_night IS NULL)))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status",
+            "trashed_at_night"
+          ]
+        },
+        {
+          "name": "lineage_status_check2",
+          "type": "CHECK",
+          "def": "CHECK ((reactivated OR (reactivated_at_night IS NULL)))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "reactivated",
+            "reactivated_at_night"
+          ]
+        },
+        {
+          "name": "lineage_status_class_check",
+          "type": "CHECK",
+          "def": "CHECK ((class = ANY (ARRAY['seed'::text, 'young'::text, 'protected'::text])))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "class"
+          ]
+        },
+        {
+          "name": "lineage_status_class_not_null",
+          "type": "n",
+          "def": "NOT NULL class",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "class"
+          ]
+        },
+        {
+          "name": "lineage_status_lineage_designation_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_designation",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "lineage_status_lineage_id_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_id",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "lineage_id"
+          ]
+        },
+        {
+          "name": "lineage_status_reactivated_not_null",
+          "type": "n",
+          "def": "NOT NULL reactivated",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "reactivated"
+          ]
+        },
+        {
+          "name": "lineage_status_status_check",
+          "type": "CHECK",
+          "def": "CHECK ((status = ANY (ARRAY['active'::text, 'trashed'::text])))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "lineage_status_status_not_null",
+          "type": "n",
+          "def": "NOT NULL status",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "lineage_status_trash_reason_check",
+          "type": "CHECK",
+          "def": "CHECK ((trash_reason = ANY (ARRAY['stale_low_llr'::text, 'stale_hard_age'::text])))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "trash_reason"
+          ]
+        },
+        {
+          "name": "lineage_status_pkey",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (lineage_designation)",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "public.lineage_admin_commands",
+      "type": "BASE TABLE",
+      "comment": "Queue of admin commands on trashed lineages. Inserted by an admin; read by the streaming pipeline when it opens a night (pending: outcome NULL, in id order), applied by the engine, and completed by the sync that publishes the night, in the same transaction. A command is applied once: the engine also remembers the commands it applied until a sync recorded them.",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false
+        },
+        {
+          "name": "lineage_designation",
+          "type": "text",
+          "nullable": false,
+          "comment": "Lineage targeted (lineage_status.lineage_designation, by value)."
+        },
+        {
+          "name": "action",
+          "type": "text",
+          "nullable": false,
+          "comment": "delete: archive the trashed lineage (archived_trajectories) and drop it from the trash and the trajectory tables. reactivate: track it again, its staleness age counted from the reactivation; it goes back to the trash if it goes stale again."
+        },
+        {
+          "name": "requested_at",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": "now()",
+          "comment": "When the command was queued."
+        },
+        {
+          "name": "outcome",
+          "type": "text",
+          "nullable": true,
+          "comment": "What applying it did: deleted, reactivated, or not_in_trash (no trashed lineage with this designation: unknown, tracked, or already taken out by an earlier command). NULL while pending."
+        },
+        {
+          "name": "applied_at_night",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Night (MJD of its dayObs) at whose opening the engine applied it; NULL while pending, or when the night was advanced without a name."
+        },
+        {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "comment": "When its outcome was written; NULL while pending."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "lineage_admin_commands_pkey",
+          "def": "CREATE UNIQUE INDEX lineage_admin_commands_pkey ON public.lineage_admin_commands USING btree (id)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "idx_lineage_admin_commands_pending",
+          "def": "CREATE INDEX idx_lineage_admin_commands_pending ON public.lineage_admin_commands USING btree (id) WHERE (outcome IS NULL)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "idx_lineage_admin_commands_lineage",
+          "def": "CREATE INDEX idx_lineage_admin_commands_lineage ON public.lineage_admin_commands USING btree (lineage_designation, id)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "lineage_designation",
+            "id"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "lineage_admin_commands_action_check",
+          "type": "CHECK",
+          "def": "CHECK ((action = ANY (ARRAY['delete'::text, 'reactivate'::text])))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "action"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_action_not_null",
+          "type": "n",
+          "def": "NOT NULL action",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "action"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_check",
+          "type": "CHECK",
+          "def": "CHECK (((outcome IS NULL) = (recorded_at IS NULL)))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "outcome",
+            "recorded_at"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_check1",
+          "type": "CHECK",
+          "def": "CHECK (((outcome IS NOT NULL) OR (applied_at_night IS NULL)))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "outcome",
+            "applied_at_night"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_id_not_null",
+          "type": "n",
+          "def": "NOT NULL id",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_lineage_designation_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_designation",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_outcome_check",
+          "type": "CHECK",
+          "def": "CHECK ((outcome = ANY (ARRAY['deleted'::text, 'reactivated'::text, 'not_in_trash'::text])))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "outcome"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_requested_at_not_null",
+          "type": "n",
+          "def": "NOT NULL requested_at",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "requested_at"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_pkey",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (id)",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "id"
+          ]
+        }
+      ]
     }
   ],
   "relations": [

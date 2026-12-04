@@ -1,4 +1,5 @@
-//! Row shapes for every table [`crate::write_bulk_tables`] bulk-loads.
+//! Row shapes for every table [`crate::write_bulk_tables`] bulk-loads, and
+//! for `lineage_status` ([`crate::lifecycle`]).
 //!
 //! Plain data only — no I/O, no Postgres types. One struct per table, built
 //! by [`crate::build`] from a [`fink_fat_engine::topocentric_kf::branching::BranchCollection`]
@@ -238,4 +239,30 @@ pub struct ObservationRow {
     pub mjd_tt: f64,
     /// The alert's survey, stored as its [`Survey::as_str`] name.
     pub survey: Survey,
+}
+
+/// One row of `lineage_status`: the lifecycle of one lineage present in the
+/// trajectory tables (see [`crate::lifecycle`]). Compared field by field to
+/// what the table holds, hence `PartialEq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageStatusRow {
+    /// Primary key: the lineage's designation.
+    pub lineage_designation: String,
+    /// Engine id of the lineage.
+    pub lineage_id: i64,
+    /// `active` or `trashed`.
+    pub status: String,
+    /// `seed`, `young` or `protected`
+    /// ([`LineageClass::as_str`](fink_fat_engine::topocentric_kf::branching::LineageClass::as_str)).
+    pub class: String,
+    /// Night the lineage went to the trash; `None` when active or unnamed.
+    pub trashed_at_night: Option<i64>,
+    /// Why it went to the trash
+    /// ([`StaleReason::as_str`](fink_fat_engine::topocentric_kf::branching::StaleReason::as_str));
+    /// `None` when active.
+    pub trash_reason: Option<String>,
+    /// Whether an admin ever reactivated it.
+    pub reactivated: bool,
+    /// Night of the last reactivation; `None` when never, or unnamed.
+    pub reactivated_at_night: Option<i64>,
 }

@@ -12,7 +12,7 @@
 //!    removes lineages, so the config is a real lever.
 //!
 //! The fine-grained NaN/-inf/boundary decision logic is covered exhaustively
-//! by the unit + property tests on `lineage_is_stale` in
+//! by the unit + property tests on `stale_reason` in
 //! `crates/fink-fat-engine/src/topocentric_kf/branching/pruning.rs`.
 
 use std::collections::HashMap;

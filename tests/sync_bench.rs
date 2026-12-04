@@ -35,8 +35,8 @@ use camino::Utf8Path;
 use common::{
     database_url, load_night_files, load_nights, load_observations, sorted_night_paths_in,
     sql::{
-        TRAJECTORY_TABLES, advance, connect, count, kalman_context, lock_database, new_run,
-        observation_rows, open_sink, publish_observations, reset_database, sync,
+        TRAJECTORY_TABLES, advance, connect, count, kalman_context, lifecycle, lock_database,
+        new_run, observation_rows, open_sink, publish_observations, reset_database, sync,
     },
     stream::{engine_config, engine_config_from, storage_dir},
 };
@@ -196,7 +196,7 @@ fn delta_and_full_rewrite_cost_per_night() {
 
     let observations = observation_rows(&mut client);
     let (converted, convert) = measured(&mut client, || {
-        write_bulk_tables(&collection, &observations, &database_url())
+        write_bulk_tables(&collection, &lifecycle(), &observations, &database_url())
     });
     converted.expect("convert");
 

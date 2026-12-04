@@ -52,6 +52,8 @@ use crate::{
     spacetime_bucket::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchSnapshot,
+        branch::BranchSnapshotV2,
+        lifecycle::{AppliedCommand, TrashedLineage, TrashedLineageSnapshot},
         night_session::{IdCounters, NightSession},
         orchestrate::{GateRecord, OrchestrateEvent},
         run_id::RunId,
@@ -75,7 +77,9 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FFATSNAP";
 /// * `0` — legacy, header-less file (implicit; never written any more).
 /// * `1` — header, plus persisted [`IdCounters`] and last closed night.
 /// * `2` — plus the [`RunId`].
-pub const SNAPSHOT_VERSION: u32 = 2;
+/// * `3` — plus the trash and the pending admin-command outcomes, and two
+///   new branch fields (`n_nights`, `reactivated_at`).
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Byte length of the snapshot header: magic, version, padding.
 pub const SNAPSHOT_HEADER_LEN: usize = 16;
@@ -186,6 +190,17 @@ pub struct BranchCollection<'state_lf, 'bank_config> {
     /// offline) is a deliberate trade-off to avoid a signature change
     /// rippling through every offline consumer of `.archived`.
     pub archived: Vec<ArchivedTrajectory>,
+    /// Protected lineages out of the live set, waiting for an admin to
+    /// delete or reactivate them (see [`lifecycle`](super::lifecycle)).
+    /// Persisted, never propagated; their branches stay in the database's
+    /// trajectory tables ([`Self::published_branches`]).
+    pub trashed: Vec<TrashedLineage<'state_lf, 'bank_config>>,
+    /// Admin commands applied by the engine whose outcome the database may
+    /// not have recorded yet (see
+    /// [`lifecycle`](super::lifecycle#exactly-once)). Persisted; a caller
+    /// clears it once a sync recorded them. Recording them again is
+    /// harmless.
+    pub pending_command_outcomes: Vec<AppliedCommand>,
 }
 
 /// Owned, borrow-free snapshot of a [`BranchCollection`], for persisting the
@@ -211,13 +226,29 @@ pub struct BranchCollectionSnapshot {
     pub last_closed_night_id: Option<u32>,
     /// See [`BranchCollection::run_id`].
     pub run_id: Option<RunId>,
+    /// See [`BranchCollection::trashed`].
+    pub trashed: Vec<TrashedLineageSnapshot>,
+    /// See [`BranchCollection::pending_command_outcomes`].
+    pub pending_command_outcomes: Vec<AppliedCommand>,
+}
+
+/// Payload of a format-`2` snapshot, kept only to read files written
+/// before the trash existed.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct BranchCollectionSnapshotV2 {
+    branches: Vec<BranchSnapshotV2>,
+    last_night_consumed_then_pruned_ids: HashSet<ObsId>,
+    current_step: usize,
+    ids: IdCounters,
+    last_closed_night_id: Option<u32>,
+    run_id: Option<RunId>,
 }
 
 /// Payload of a format-`1` snapshot, kept only to read files written
 /// before the [`RunId`] was persisted.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct BranchCollectionSnapshotV1 {
-    branches: Vec<BranchSnapshot>,
+    branches: Vec<BranchSnapshotV2>,
     last_night_consumed_then_pruned_ids: HashSet<ObsId>,
     current_step: usize,
     ids: IdCounters,
@@ -228,7 +259,7 @@ struct BranchCollectionSnapshotV1 {
 /// files written before the format was versioned.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct BranchCollectionSnapshotV0 {
-    branches: Vec<BranchSnapshot>,
+    branches: Vec<BranchSnapshotV2>,
     last_night_consumed_then_pruned_ids: HashSet<ObsId>,
     current_step: usize,
 }
@@ -239,7 +270,7 @@ impl From<BranchCollectionSnapshotV0> for BranchCollectionSnapshot {
     /// ids of lineages archived before the upgrade may be issued again.
     fn from(legacy: BranchCollectionSnapshotV0) -> Self {
         let ids = IdCounters::above(legacy.branches.iter().map(|b| (b.branch_id, b.lineage_id)));
-        Self {
+        BranchCollectionSnapshotV2 {
             branches: legacy.branches,
             last_night_consumed_then_pruned_ids: legacy.last_night_consumed_then_pruned_ids,
             current_step: legacy.current_step,
@@ -247,6 +278,7 @@ impl From<BranchCollectionSnapshotV0> for BranchCollectionSnapshot {
             last_closed_night_id: None,
             run_id: None,
         }
+        .into()
     }
 }
 
@@ -254,13 +286,31 @@ impl From<BranchCollectionSnapshotV1> for BranchCollectionSnapshot {
     /// Upgrade a format-`1` payload: everything is kept, the run is unknown
     /// (`fink_fat_io::snapshot::load_or_start` gives it one).
     fn from(v1: BranchCollectionSnapshotV1) -> Self {
-        Self {
+        BranchCollectionSnapshotV2 {
             branches: v1.branches,
             last_night_consumed_then_pruned_ids: v1.last_night_consumed_then_pruned_ids,
             current_step: v1.current_step,
             ids: v1.ids,
             last_closed_night_id: v1.last_closed_night_id,
             run_id: None,
+        }
+        .into()
+    }
+}
+
+impl From<BranchCollectionSnapshotV2> for BranchCollectionSnapshot {
+    /// Upgrade a format-`2` payload: an empty trash, no pending command
+    /// outcome, and each branch upgraded (see [`BranchSnapshotV2`]).
+    fn from(v2: BranchCollectionSnapshotV2) -> Self {
+        Self {
+            branches: v2.branches.into_iter().map(BranchSnapshot::from).collect(),
+            last_night_consumed_then_pruned_ids: v2.last_night_consumed_then_pruned_ids,
+            current_step: v2.current_step,
+            ids: v2.ids,
+            last_closed_night_id: v2.last_closed_night_id,
+            run_id: v2.run_id,
+            trashed: Vec::new(),
+            pending_command_outcomes: Vec::new(),
         }
     }
 }
@@ -282,6 +332,12 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<BranchCollectionSnapshot, Snapsho
         } => rkyv::from_bytes::<BranchCollectionSnapshot, rkyv::rancor::Error>(
             &bytes[SNAPSHOT_HEADER_LEN..],
         )
+        .map_err(decode_err),
+        SnapshotFormat::Versioned { version: 2 } => rkyv::from_bytes::<
+            BranchCollectionSnapshotV2,
+            rkyv::rancor::Error,
+        >(&bytes[SNAPSHOT_HEADER_LEN..])
+        .map(BranchCollectionSnapshot::from)
         .map_err(decode_err),
         SnapshotFormat::Versioned { version: 1 } => rkyv::from_bytes::<
             BranchCollectionSnapshotV1,
@@ -407,6 +463,12 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             ids: self.ids,
             last_closed_night_id: self.last_closed_night_id.map(u32::from),
             run_id: self.run_id,
+            trashed: self
+                .trashed
+                .iter()
+                .map(TrashedLineage::to_snapshot)
+                .collect(),
+            pending_command_outcomes: self.pending_command_outcomes.clone(),
         }
     }
 
@@ -437,6 +499,14 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             // archive, which lives entirely in the separate append-only log
             // instead.
             archived: Vec::new(),
+            trashed: snapshot
+                .trashed
+                .into_iter()
+                .map(|t| {
+                    TrashedLineage::from_snapshot(t, kalman_context, &engine_config.kfbank_config)
+                })
+                .collect(),
+            pending_command_outcomes: snapshot.pending_command_outcomes,
         }
     }
 
@@ -458,7 +528,18 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             run_id: None,
             last_closed_night_id: None,
             archived: Vec::new(),
+            trashed: Vec::new(),
+            pending_command_outcomes: Vec::new(),
         }
+    }
+
+    /// Every branch the database's trajectory tables hold for this
+    /// collection: the live branches, then the trashed lineages' (see
+    /// [`Self::trashed`]).
+    pub fn published_branches(&self) -> impl Iterator<Item = &Branch<'state_lf, 'bank_config>> {
+        self.branches
+            .iter()
+            .chain(self.trashed.iter().map(|trashed| &trashed.branch))
     }
 
     pub fn len(&self) -> usize {
@@ -567,6 +648,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topocentric_kf::branching::lifecycle::{CommandOutcome, LifecycleMark};
 
     /// Branch-free snapshot carrying distinctive values in every other field.
     fn sample_snapshot() -> BranchCollectionSnapshot {
@@ -580,6 +662,12 @@ mod tests {
             },
             last_closed_night_id: Some(60_312),
             run_id: Some(RunId(0xfeed)),
+            trashed: Vec::new(),
+            pending_command_outcomes: vec![AppliedCommand {
+                command_id: 42,
+                outcome: CommandOutcome::Reactivated,
+                applied_at: LifecycleMark::new(11, Some(NightId(60_311))),
+            }],
         }
     }
 
@@ -593,6 +681,8 @@ mod tests {
         assert_eq!(a.ids, b.ids);
         assert_eq!(a.last_closed_night_id, b.last_closed_night_id);
         assert_eq!(a.run_id, b.run_id);
+        assert_eq!(a.trashed.len(), b.trashed.len());
+        assert_eq!(a.pending_command_outcomes, b.pending_command_outcomes);
     }
 
     #[test]
@@ -705,6 +795,32 @@ mod tests {
         assert_eq!(upgraded.ids, v1.ids);
         assert_eq!(upgraded.last_closed_night_id, Some(61_000));
         assert_eq!(upgraded.run_id, None);
+        assert!(upgraded.trashed.is_empty());
+    }
+
+    #[test]
+    fn v2_bytes_are_upgraded_with_an_empty_trash() {
+        let v2 = BranchCollectionSnapshotV2 {
+            branches: Vec::new(),
+            last_night_consumed_then_pruned_ids: HashSet::from([4]),
+            current_step: 5,
+            ids: IdCounters {
+                next_branch_id: 30,
+                next_lineage_id: 8,
+            },
+            last_closed_night_id: Some(61_000),
+            run_id: Some(RunId(7)),
+        };
+        let mut bytes = snapshot_header(2).to_vec();
+        bytes.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&v2).unwrap());
+
+        let upgraded = decode_snapshot(&aligned(&bytes)).unwrap();
+        assert_eq!(upgraded.current_step, 5);
+        assert_eq!(upgraded.ids, v2.ids);
+        assert_eq!(upgraded.last_closed_night_id, Some(61_000));
+        assert_eq!(upgraded.run_id, Some(RunId(7)));
+        assert!(upgraded.trashed.is_empty());
+        assert!(upgraded.pending_command_outcomes.is_empty());
     }
 
     #[test]

@@ -114,8 +114,10 @@ use std::{
 
 use camino::Utf8PathBuf;
 use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::BranchCollection,
+    engine_config::{
+        EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
+    },
+    topocentric_kf::branching::{AdminCommand, BranchCollection},
 };
 use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::rows::ObservationRow;
@@ -248,8 +250,9 @@ struct OpenNight<'ctx, 'cfg> {
 /// of state): into the [`LiveNight`] when a night opens, and back out of it
 /// when the night closes.
 enum Phase<'ctx, 'cfg> {
-    /// No open night; the collection the next night will start from.
-    Idle(BranchCollection<'ctx, 'cfg>),
+    /// No open night; the collection the next night will start from
+    /// (boxed, like the open night: both are much larger than `Poisoned`).
+    Idle(Box<BranchCollection<'ctx, 'cfg>>),
     /// A night is open (boxed: much larger than the other variants).
     Open(Box<OpenNight<'ctx, 'cfg>>),
     /// Placeholder left by `std::mem::replace` while a transition moves the
@@ -364,7 +367,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             pending: Vec::new(),
             sink,
             pending_rows: Vec::new(),
-            phase: Phase::Idle(collection),
+            phase: Phase::Idle(Box::new(collection)),
             event_time: f64::NEG_INFINITY,
             stats: DriverStats::default(),
         };
@@ -575,6 +578,12 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// [`SqlSink::sync_night`]) and record the outcome. A no-op without a
     /// sink.
     ///
+    /// Once the database holds the collection (synced now, or already up to
+    /// date), the outcomes of the admin commands it applied are recorded
+    /// there: they are dropped from
+    /// [`BranchCollection::pending_command_outcomes`]. The snapshot on disk
+    /// may still list them; recording them again after a restart is a no-op.
+    ///
     /// The caller must first force a flush ([`Self::flush_sink`]`(true)`),
     /// which records its own outcome: the sync refuses to run while rows
     /// are pending.
@@ -583,20 +592,22 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// pass a collection it owns while the driver is borrowed.
     fn sync_collection(
         sink: Option<&mut SqlSink>,
-        collection: &BranchCollection<'ctx, 'cfg>,
+        collection: &mut BranchCollection<'ctx, 'cfg>,
+        lifecycle_config: &LifecycleConfig,
         stats: &mut DriverStats,
     ) {
         let Some(sink) = sink else {
             return;
         };
         let night_id = collection.last_closed_night_id;
-        match sink.sync_night(collection) {
-            SyncOutcome::UpToDate => {}
+        match sink.sync_night(collection, lifecycle_config) {
+            SyncOutcome::UpToDate => collection.pending_command_outcomes.clear(),
             SyncOutcome::Synced {
                 kind,
                 n_branches,
                 duration,
             } => {
+                collection.pending_command_outcomes.clear();
                 stats.n_nights_synced += 1;
                 StreamEvent::NightSynced {
                     night_id,
@@ -627,8 +638,13 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             return Ok(());
         }
         self.flush_sink(true)?;
-        if let Phase::Idle(collection) = &self.phase {
-            Self::sync_collection(self.sink.as_mut(), collection, &mut self.stats);
+        if let Phase::Idle(collection) = &mut self.phase {
+            Self::sync_collection(
+                self.sink.as_mut(),
+                collection,
+                &self.engine_config.lifecycle,
+                &mut self.stats,
+            );
         }
         Ok(())
     }
@@ -841,6 +857,12 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// Transition Idle → Open: move the idle collection into a new
     /// [`LiveNight`] for `night_id`, with a fresh clock and assembler.
     ///
+    /// With a SQL sink, the pending admin commands on trashed lineages are
+    /// read first and applied to the new night before its first visit
+    /// ([`LiveNight::apply_admin_commands`]). Best effort: if they cannot
+    /// be read, the night opens without them and they are read again at
+    /// the next opening.
+    ///
     /// # Errors
     /// The engine refused the night (it is not after the collection's last
     /// closed night). The collection is put back and the driver stays
@@ -850,11 +872,12 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// # Panics
     /// When a night is already open.
     fn open_night(&mut self, night_id: NightId) -> Result<()> {
+        let commands = self.fetch_admin_commands(night_id);
         let Phase::Idle(collection) = std::mem::replace(&mut self.phase, Phase::Poisoned) else {
             unreachable!("a night is only opened from the idle phase");
         };
-        let live = match LiveNight::begin(
-            collection,
+        let mut live = match LiveNight::begin(
+            *collection,
             night_id,
             self.config.ingest.error_model,
             self.kalman_context,
@@ -862,17 +885,42 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         ) {
             Ok(live) => live,
             Err(refused) => {
-                self.phase = Phase::Idle(*refused.collection);
+                self.phase = Phase::Idle(refused.collection);
                 return Err(refused.error.into());
             }
         };
+        let applied = live.apply_admin_commands(&commands);
         self.phase = Phase::Open(Box::new(OpenNight {
             live,
             clock: NightClock::open(night_id, &self.config.clock),
             assembler: VisitAssembler::new(self.config.assembler.visit_idle_timeout),
         }));
         StreamEvent::NightOpened { night_id }.emit();
+        if !applied.is_empty() {
+            StreamEvent::AdminCommandsApplied {
+                night_id,
+                applied: &applied,
+            }
+            .emit();
+        }
         Ok(())
+    }
+
+    /// The pending admin commands, read through the SQL sink when opening
+    /// `night_id` (see [`SqlSink::fetch_admin_commands`]). Empty without a
+    /// sink, or when they cannot be read (logged).
+    fn fetch_admin_commands(&mut self, night_id: NightId) -> Vec<AdminCommand> {
+        let Some(sink) = &mut self.sink else {
+            return Vec::new();
+        };
+        sink.fetch_admin_commands().unwrap_or_else(|failure| {
+            StreamEvent::AdminCommandsUnavailable {
+                night_id,
+                failure: &failure,
+            }
+            .emit();
+            Vec::new()
+        })
     }
 
     /// Transition Open → Idle: finish, close and persist the open night.
@@ -968,8 +1016,13 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
 
         // 5. Database (best effort): forced flush (counted), then sync.
         self.flush_sink(true)?;
-        Self::sync_collection(self.sink.as_mut(), &collection, &mut self.stats);
-        self.phase = Phase::Idle(collection);
+        Self::sync_collection(
+            self.sink.as_mut(),
+            &mut collection,
+            &self.engine_config.lifecycle,
+            &mut self.stats,
+        );
+        self.phase = Phase::Idle(Box::new(collection));
         Ok(())
     }
 

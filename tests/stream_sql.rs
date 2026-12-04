@@ -10,8 +10,9 @@
 //! What a replay publishes:
 //!
 //! * [`a_replay_publishes_what_convert_would_load`]: a replay with a
-//!   database leaves the 8 tables with exactly the content `convert` loads
-//!   from the same snapshot, archive and observations, with the indexes /
+//!   database leaves the 8 loaded tables and `lineage_status` with exactly
+//!   the content `convert` loads from the same snapshot, archive and
+//!   observations, with the indexes /
 //!   foreign keys under their usual names.
 //! * [`a_database_outage_is_caught_up_at_restart`]: a replay against an
 //!   unreachable server keeps everything in the outbox; a restart with the
@@ -70,9 +71,9 @@ use common::{
     sql::{
         TRAJECTORY_TABLES, UNREACHABLE_DATABASE_URL, advance, assert_tables_match_convert,
         build_rows, connect, count, database, digest, file_len, final_collection, fink_fat_db,
-        kalman_context, last_synced_night, lock_database, new_run, observation_rows, open_sink,
-        publish_observations, recorded_run, replay, reset_database, run_position, sync,
-        sync_record_of, sync_state_record, table_digests, trajectory_digests,
+        kalman_context, last_synced_night, lifecycle, lifecycle_sync_of, lock_database, new_run,
+        observation_rows, open_sink, publish_observations, recorded_run, replay, reset_database,
+        run_position, sync, sync_record_of, sync_state_record, table_digests, trajectory_digests,
     },
     stream::{DIA_OBJECT_ID_OFFSET, engine_config, storage_dir, synthetic_alerts},
 };
@@ -208,7 +209,7 @@ fn one_night_ahead<'a>(
         collection = advance(collection, obs_dataset, night_id, config, ctx);
         publish_observations(sink, obs_dataset, night_id);
         let index = night_sync::read_branch_index(client).expect("read the index");
-        let delta = delta::night_delta(&index, &collection.branches);
+        let delta = delta::night_delta(&index, collection.published_branches());
         let tonight: HashSet<i64> = night_observations(obs_dataset, night_id)
             .iter()
             .map(|observation| *observation.id() as i64)
@@ -391,11 +392,11 @@ fn nightly_deltas_match_full_rewrites() {
     );
     assert_eq!(
         count(&mut client, "SELECT n_branches FROM fink_fat_sync_state"),
-        collection.branches.len() as i64
+        collection.published_branches().count() as i64
     );
     assert_eq!(
         count(&mut client, "SELECT n_lineages FROM fink_fat_sync_state"),
-        delta::lineage_count(&collection.branches) as i64
+        delta::lineage_count(collection.published_branches()) as i64
     );
     assert_eq!(state.run, Some(run_position(&collection)));
     for table in TRAJECTORY_TABLES {
@@ -466,7 +467,7 @@ fn a_delta_repairs_diverging_tables() {
 
     // One delta, computed against what the tables now hold.
     let index = night_sync::read_branch_index(&mut client).expect("read the index");
-    let delta = delta::night_delta(&index, &collection.branches);
+    let delta = delta::night_delta(&index, collection.published_branches());
     let created_ids: Vec<i64> = delta.created.iter().map(|b| b.branch_id as i64).collect();
     assert_eq!(created_ids, [missing]);
     assert_eq!(delta.removed, [moved + 1_000_000_000_000]);
@@ -474,9 +475,14 @@ fn a_delta_repairs_diverging_tables() {
     assert_eq!(delta.mutated[0].0, moved);
 
     let rows = build_rows(&mut client, &delta.created);
-    let counts =
-        night_sync::apply_night_delta(&mut client, &delta, &rows, &sync_record_of(&collection))
-            .expect("apply");
+    let counts = night_sync::apply_night_delta(
+        &mut client,
+        &delta,
+        &rows,
+        &lifecycle_sync_of(&collection),
+        &sync_record_of(&collection),
+    )
+    .expect("apply");
     assert_eq!(
         counts,
         DeltaCounts {
@@ -527,7 +533,10 @@ fn an_empty_delta_only_advances_the_record() {
     );
 
     // Synced: the same night again is up to date.
-    assert!(matches!(sink.sync_night(&unchanged), SyncOutcome::UpToDate));
+    assert!(matches!(
+        sink.sync_night(&unchanged, &lifecycle()),
+        SyncOutcome::UpToDate
+    ));
 }
 
 /// `convert` of a snapshot of the run, then the stream further on in the
@@ -550,8 +559,13 @@ fn a_converted_older_snapshot_is_caught_up_by_a_delta() {
         older = advance(older, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
     }
-    fink_fat_sql::write_bulk_tables(&older, &observation_rows(&mut client), &database_url())
-        .expect("convert");
+    fink_fat_sql::write_bulk_tables(
+        &older,
+        &lifecycle(),
+        &observation_rows(&mut client),
+        &database_url(),
+    )
+    .expect("convert");
     let converted = sync_state_record(&mut client);
     assert_eq!(converted.last_synced_night, None);
     assert_eq!(converted.run, Some(run_position(&older)));
@@ -640,14 +654,14 @@ fn a_failed_delta_leaves_the_tables_and_the_record_untouched() {
 
     // The night's delta, its rows built while every observation is there.
     let index = night_sync::read_branch_index(&mut client).expect("read the index");
-    let delta = delta::night_delta(&index, &collection.branches);
+    let delta = delta::night_delta(&index, collection.published_branches());
     let rows = build_rows(&mut client, &delta.created);
     delete_a_referenced_observation(&mut client, &delta.created, night_id);
     let tables = trajectory_digests(&mut client);
     let state = sync_state_record(&mut client);
 
     // The sink checks the observations before writing anything.
-    assert_missing_observations(sink.sync_night(&collection), 1);
+    assert_missing_observations(sink.sync_night(&collection, &lifecycle()), 1);
     assert_eq!(trajectory_digests(&mut client), tables);
     assert_eq!(sync_state_record(&mut client), state);
 
@@ -657,6 +671,7 @@ fn a_failed_delta_leaves_the_tables_and_the_record_untouched() {
         &mut client,
         &delta,
         &rows,
+        &lifecycle_sync_of(&collection),
         &sync_record_of(&collection),
     ));
     assert_eq!(
@@ -701,10 +716,11 @@ fn a_failed_rewrite_keeps_the_resync_request() {
     let state = sync_state_record(&mut client);
     assert!(state.resync_requested);
 
-    assert_missing_observations(sink.sync_night(&collection), 1);
+    assert_missing_observations(sink.sync_night(&collection, &lifecycle()), 1);
     assert_foreign_key_violation(night_sync::rewrite_trajectory_tables(
         &mut client,
         &rows,
+        &lifecycle_sync_of(&collection),
         &sync_record_of(&collection),
     ));
     assert_eq!(
@@ -769,11 +785,12 @@ fn a_failed_reset_keeps_the_explorer_history_linked() {
     let history = explorer_history(&mut client);
     assert_eq!(history, (1, 1));
 
-    assert_missing_observations(sink.sync_night(&other_run), 1);
+    assert_missing_observations(sink.sync_night(&other_run, &lifecycle()), 1);
     assert_foreign_key_violation(night_sync::reset_to_run(
         &mut client,
         &rows,
         &[],
+        &lifecycle_sync_of(&other_run),
         &sync_record_of(&other_run),
     ));
     assert_eq!(
@@ -921,7 +938,7 @@ fn an_older_snapshot_of_the_run_is_refused() {
     let published = trajectory_digests(&mut client);
 
     // The older state of the same run: refused, nothing written.
-    match sink.sync_night(&older) {
+    match sink.sync_night(&older, &lifecycle()) {
         SyncOutcome::Failed(SinkFailure::Diverged(Divergence::OlderSnapshot { .. })) => {}
         other => panic!("an older snapshot must be refused, got {other:?}"),
     }
@@ -933,7 +950,7 @@ fn an_older_snapshot_of_the_run_is_refused() {
         run_id: Some(RunId(newer.run_id.expect("a run").0 ^ 1)),
         ..newer.clone()
     };
-    match sink.sync_night(&other_run) {
+    match sink.sync_night(&other_run, &lifecycle()) {
         SyncOutcome::Failed(SinkFailure::Diverged(Divergence::OtherRun { .. })) => {}
         other => panic!("another run must be refused, got {other:?}"),
     }
@@ -1081,12 +1098,18 @@ fn the_v3_migration_upgrades_a_v2_database_with_data() {
     assert_eq!(restarted.n_nights_synced, 1);
     assert_eq!(restarted.n_sync_failures, 0);
 
+    let latest = embedded::migrations::runner()
+        .get_migrations()
+        .iter()
+        .map(|migration| i64::from(migration.version()))
+        .max();
     assert_eq!(
-        count(
+        Some(count(
             &mut client,
             "SELECT max(version)::bigint FROM refinery_schema_history"
-        ),
-        3
+        )),
+        latest,
+        "the restart applies every later migration"
     );
     assert_eq!(
         count(

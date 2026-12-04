@@ -134,6 +134,13 @@ pub fn night_fingerprint(night_id: NightId, collection: &BranchCollection) -> St
             .collect(),
     );
     let archived = combine_unordered(collection.archived.iter().map(archived_hash).collect());
+    let trashed = combine_unordered(
+        collection
+            .trashed
+            .iter()
+            .map(|t| branch_hash(t.branch.to_snapshot()))
+            .collect(),
+    );
     let consumed_then_pruned = combine_unordered(
         collection
             .last_night_consumed_then_pruned_ids
@@ -142,12 +149,13 @@ pub fn night_fingerprint(night_id: NightId, collection: &BranchCollection) -> St
             .collect(),
     );
     format!(
-        "night={} step={} branches={} archived={} ctp={} h_branches={branches:016x} \
-         h_archived={archived:016x} h_ctp={consumed_then_pruned:016x}",
+        "night={} step={} branches={} archived={} trashed={} ctp={} h_branches={branches:016x} \
+         h_archived={archived:016x} h_trashed={trashed:016x} h_ctp={consumed_then_pruned:016x}",
         night_id.0,
         collection.current_step,
         collection.branches.len(),
         collection.archived.len(),
+        collection.trashed.len(),
         collection.last_night_consumed_then_pruned_ids.len(),
     )
 }

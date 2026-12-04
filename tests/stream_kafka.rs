@@ -427,7 +427,7 @@ fn assert_a_stopped_run_publishes_every_row_once(
     assert_tables_match_convert(&mut client, &collection, "resumed Kafka run");
 }
 
-/// Row count of each of the 8 loaded tables, in `common::sql::TABLES` order.
+/// Row count of each of the 9 loaded tables, in `common::sql::TABLES` order.
 fn table_sizes(client: &mut postgres::Client) -> Vec<i64> {
     table_digests(client)
         .into_iter()

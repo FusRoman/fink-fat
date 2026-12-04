@@ -13,7 +13,9 @@
 //! `branch_observations`, `hypotheses`, `kf_state`, `branch_best_state` — a
 //! denormalized copy of each branch's best hypothesis state that the
 //! explorer's homepage reads instead of probing `hypotheses`/`kf_state`
-//! once per branch), and `archived_trajectories`. See [`schema`] for their
+//! once per branch), and `archived_trajectories`. Every write of the
+//! trajectory tables also writes `lineage_status` and completes
+//! `lineage_admin_commands` ([`lifecycle`]). See [`schema`] for their
 //! persistence (all WAL-logged, all created by the refinery migrations) and
 //! the tables owned by the explorer and `submit`.
 //!
@@ -46,6 +48,7 @@
 //! | [`copy`] | `COPY ... FROM STDIN BINARY` loaders, one per table |
 //! | [`load`] | Bulk loads: [`write_bulk_tables`], [`load_trajectory_tables`] |
 //! | [`incremental`] | Idempotent inserts into `observations` / `archived_trajectories` |
+//! | [`lifecycle`] | `lineage_status` (classes, trash) and `lineage_admin_commands` |
 //! | [`night_sync`] | Nightly sync of the trajectory tables: delta, or full rewrite |
 //! | [`sync_state`] | `fink_fat_sync_state`: record of each write, delta or full rewrite |
 //! | [`error`] | [`SqlError`] |
@@ -75,6 +78,7 @@ pub mod delta;
 pub mod error;
 pub mod family;
 pub mod incremental;
+pub mod lifecycle;
 pub mod load;
 pub mod night_sync;
 pub mod rows;

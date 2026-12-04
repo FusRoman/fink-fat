@@ -429,7 +429,7 @@ slower: see the [explorer README](crates/fink-fat-explorer/README.md).
 | Stage | Where to look | Expected |
 | --- | --- | --- |
 | Kafka | stream logs | `caught up with the Kafka stream` once the backlog is consumed |
-| Migrations | `SELECT version, name FROM refinery_schema_history;` | `V1 baseline` … `V3 incremental_sync` |
+| Migrations | `SELECT version, name FROM refinery_schema_history;` | `V1 baseline` … `V4 lineage_lifecycle` |
 | Alerts → `observations` | `SELECT count(*) FROM observations;` | grows after every batch |
 | Night close → trajectory tables | `SELECT * FROM fink_fat_sync_state;` and `SELECT count(*) FROM branches;` | a new `last_synced_night` and `sync_generation` at every night close |
 | Explorer | app-prod logs, homepage | a new `homepage snapshot vN` within a minute of each night close (or **Tools → Refresh**) |

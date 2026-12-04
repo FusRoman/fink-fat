@@ -11,10 +11,14 @@
 //! with a single test: the writes it checks follow each other on one
 //! record.
 
-use fink_fat_engine::topocentric_kf::branching::{BranchCollection, IdCounters, RunId};
+use fink_fat_engine::{
+    engine_config::lifecycle_config::LifecycleConfig,
+    topocentric_kf::branching::{BranchCollection, IdCounters, RunId},
+};
 use fink_fat_sql::{
     build::TrajectoryRows,
     delta::NightDelta,
+    lifecycle::LifecycleSync,
     night_sync,
     sync_state::{self, RunPosition, SyncRecord},
     write_bulk_tables,
@@ -81,14 +85,28 @@ fn the_marker_changes_with_every_write_of_the_trajectory_tables() {
         );
         previous = current;
     };
-    night_sync::rewrite_trajectory_tables(&mut client, &empty, &record(61_000, 1))
+    let no_lifecycle = LifecycleSync::default();
+    night_sync::rewrite_trajectory_tables(&mut client, &empty, &no_lifecycle, &record(61_000, 1))
         .expect("full rewrite");
     check("full rewrite");
-    night_sync::apply_night_delta(&mut client, &nothing, &empty, &record(61_001, 1))
-        .expect("delta");
+    night_sync::apply_night_delta(
+        &mut client,
+        &nothing,
+        &empty,
+        &no_lifecycle,
+        &record(61_001, 1),
+    )
+    .expect("delta");
     check("empty delta");
-    night_sync::reset_to_run(&mut client, &empty, &[], &record(61_002, 2)).expect("reset");
+    night_sync::reset_to_run(&mut client, &empty, &[], &no_lifecycle, &record(61_002, 2))
+        .expect("reset");
     check("reset");
-    write_bulk_tables(&BranchCollection::empty(), &[], &url).expect("convert");
+    write_bulk_tables(
+        &BranchCollection::empty(),
+        &LifecycleConfig::default(),
+        &[],
+        &url,
+    )
+    .expect("convert");
     check("convert");
 }

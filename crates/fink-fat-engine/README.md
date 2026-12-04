@@ -211,7 +211,7 @@ phase is simply skipped.
                 ▼                            │
        N-scan pruning (once per night)       │
                 ▼                            │
-       stale-lineage purge → archive         │
+  stale-lineage purge → archive / trash      │
                 ▼                            ▼
        unclaimed observations ──► tracklet linker ──► new KF banks
                 │                                         │
@@ -549,6 +549,18 @@ lineage is processed in parallel:
   `archive_min_real_updates` real updates. Stopping the propagation of a
   coasting lineage (whose error box keeps growing and mis-associating) and
   keeping its reconstruction are two separate concerns.
+- **Trash** (`branching::lifecycle`): a stale lineage that is **protected**
+  (at least `protected_min_real_updates` real updates over at least
+  `protected_min_nights` nights, section `lifecycle`) is neither archived nor
+  discarded. Its best protected branch, bank included, goes to
+  `BranchCollection::trashed`, persisted with the snapshot and published with
+  the live branches. Only an admin command takes it out
+  (`NightSession::apply_admin_commands`, before the night's first visit):
+  `Delete` archives it, `Reactivate` puts it back in the live set with its
+  staleness age counted from the reactivation (`Branch::staleness_origin`),
+  so it goes back to the trash if it goes stale again. Applied commands stay
+  in `BranchCollection::pending_command_outcomes` until the database records
+  them, and are never applied twice.
 
 ### 4. Discovery
 
@@ -586,7 +598,7 @@ Components larger than `max_component_size` (default 8) are dissolved.
 
 | File (under `storage_path`) | Content |
 | --- | --- |
-| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters, the last closed night and the `RunId` of the tracking run (the namespace of those IDs). A file without the header, or of an older format version, is upgraded on read. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
+| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters, the last closed night, the `RunId` of the tracking run (the namespace of those IDs), the trashed lineages and the outcomes of admin commands not yet recorded by the database (format 3). A file without the header, or of an older format version, is upgraded on read. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
 | `archived_trajectories.rkyvlog` | Append-only `framed_log`. Each frame is a little-endian `u64` length followed by an rkyv `Vec<ArchivedTrajectory>` (one batch per night). A truncated last frame is ignored on read. A corrupt complete frame is an error. |
 
 The engine only converts between these formats and bytes. Reading and writing
@@ -647,6 +659,7 @@ reads the file and the process environment and calls it:
 | `seeding_grid_config` | `GridConfig` | ρ / ρ̇ grid bounds and resolution, populations, covariance floors. |
 | `advance_params` | `NightAdvanceParams` | Visits, prefilter, search region (`top_k`, `radius_strategy`, cones), candidate filters, `branch_cap`, `n_scan`, stale / archive policy, photometric model (`limiting_magnitude`, `completeness_width_mag`, `photometric_sigma_mag`). |
 | `merge_params` | `MergeParams` | Fragment linkage thresholds. |
+| `lifecycle` | `LifecycleConfig` | Protected lineages, trashed instead of dropped when stale: `protected_min_real_updates` (6), `protected_min_nights` (2). |
 | `healpix_depth` | `u8` | Spatial index depth (default 8, ≈ 13.7′ cells). |
 | `storage_path` | path | Snapshot, archive and log directory (default `./storage`). |
 | `log_level`, `log_targets`, `log_retention_days` | | Logging (used by the CLI). |
