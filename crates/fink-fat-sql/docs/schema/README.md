@@ -25,6 +25,15 @@ Tables written by the fink-fat engine (convert, streaming), fink-fat-explorer an
 | [public.branch_best_state](public.branch_best_state.md)           | 18      | One row per branch: copy of the state of its best hypothesis (largest log_weight), denormalized so the explorer homepage reads one row per branch instead of probing hypotheses and kf_state. Covariance and Kalman gain are left out.                                                                                                                                                                                                                      | BASE TABLE |
 | [public.lineage_status](public.lineage_status.md)                 | 8       | Lifecycle of every lineage present in the trajectory tables (branches.lineage_designation): its class and whether it is tracked or in the trash. Mirrors the engine; written by every sync of the streaming pipeline and by every convert, never by hand (see lineage_admin_commands).                                                                                                                                                                      | BASE TABLE |
 | [public.lineage_admin_commands](public.lineage_admin_commands.md) | 7       | Queue of admin commands on trashed lineages. Inserted by an admin; read by the streaming pipeline when it opens a night (pending: outcome NULL, in id order), applied by the engine, and completed by the sync that publishes the night, in the same transaction. A command is applied once: the engine also remembers the commands it applied until a sync recorded them.                                                                                  | BASE TABLE |
+| [public.night_summary](public.night_summary.md)                   | 14      | One row per night published by the streaming pipeline: what happened during it. Written once, by the sync that publishes the night (in its transaction); a row already there is never overwritten. Nights tracked in batch (fink-fat track) have no row.                                                                                                                                                                                                    | BASE TABLE |
+| [public.night_lineage_updates](public.night_lineage_updates.md)   | 4       | The lineages a night extended or seeded, one row per (night, lineage), written with the night's night_summary row. Only lineages still tracked when the night closed: a branch extended then pruned the same night leaves no row.                                                                                                                                                                                                                           | BASE TABLE |
+| [public.lineage_overview](public.lineage_overview.md)             | 12      | One row per lineage of the trajectory tables (active or trashed): its best branch and the figures the lineage lists sort on, with its lifecycle. Derived from branches and lineage_status, recomputed in the transaction of every sync of the streaming pipeline and of every convert (a row is only rewritten when it changes); never written by hand.                                                                                                     | BASE TABLE |
+
+## Stored procedures and functions
+
+| Name                       | ReturnType | Arguments            | Type     |
+| -------------------------- | ---------- | -------------------- | -------- |
+| public.fink_fat_ranked_llr | float8     | llr double precision | FUNCTION |
 
 ## Relations
 
@@ -37,6 +46,7 @@ erDiagram
 "public.hypotheses" }o--|| "public.branches" : "FOREIGN KEY (branch_id) REFERENCES branches(branch_id)"
 "public.kf_state" |o--|| "public.hypotheses" : "FOREIGN KEY (hypothesis_id) REFERENCES hypotheses(hypothesis_id)"
 "public.branch_best_state" |o--|| "public.branches" : "FOREIGN KEY (branch_id) REFERENCES branches(branch_id)"
+"public.night_lineage_updates" }o--|| "public.night_summary" : "FOREIGN KEY (night_id) REFERENCES night_summary(night_id) ON DELETE CASCADE"
 "public.orbit_fits" }o--o| "public.branches" : "by value, no FK"
 "public.orbit_fit_failures" }o--|| "public.branches" : "by value, no FK"
 "public.cnd_queries" }o--o| "public.branches" : "by value, no FK"
@@ -279,6 +289,42 @@ erDiagram
   text outcome "What applying it did: deleted, reactivated, or not_in_trash (no trashed lineage with this designation: unknown, tracked, or already taken out by an earlier command). NULL while pending."
   bigint applied_at_night "Night (MJD of its dayObs) at whose opening the engine applied it; NULL while pending, or when the night was advanced without a name."
   timestamp_with_time_zone recorded_at "When its outcome was written; NULL while pending."
+}
+"public.night_summary" {
+  bigint night_id "The night (MJD of its dayObs), as observations.night_id."
+  bigint n_received "Alerts received while the night was open, plus those rejected while no night was open just before it. The sum of the six fates below. An alert redelivered by the source after a restart of the pipeline is counted once."
+  bigint n_accepted "Alerts accepted into the night (the night's rows of observations)."
+  bigint n_rejected_no_object "Alerts without a diaObjectId (associated with a known solar-system object), out of scope."
+  bigint n_rejected_cut "Alerts failing a quality cut (stream configuration)."
+  bigint n_rejected_unconvertible "Alerts that could not be converted into an observation (bad flux, coordinates, band...)."
+  bigint n_rejected_duplicate "Alerts with a diaSourceId already accepted during the night."
+  bigint n_late "Alerts of a night already closed, received while this one was open."
+  bigint n_visits "Visits advanced by the engine during the night."
+  bigint n_lineages_updated "Lineages that existed before the night and were extended by one of its observations (night_lineage_updates rows with is_new false)."
+  bigint n_new_lineages "Lineages seeded by the night's discovery (night_lineage_updates rows with is_new true)."
+  bigint n_trashed "Protected lineages moved to the trash when the night closed (lineage_status)."
+  bigint n_reactivated "Trashed lineages reactivated by an admin command when the night opened (lineage_admin_commands)."
+  timestamp_with_time_zone synced_at "When the row was written."
+}
+"public.night_lineage_updates" {
+  bigint night_id FK ""
+  bigint lineage_id "Engine id of the lineage (branches.lineage_id); unique within a tracking run only."
+  text lineage_designation "Lineage (branches.lineage_designation, by value: the lineage may since have been archived)."
+  boolean is_new "true: seeded by the night's discovery. false: existed before and extended by an observation of the night."
+}
+"public.lineage_overview" {
+  text lineage_designation "Lineage (branches.lineage_designation)."
+  bigint lineage_id "Engine id of the lineage (lineage_status.lineage_id); unique within a tracking run only."
+  bigint best_branch_id "The lineage's best branch (branches.branch_id): the first by fink_fat_ranked_llr(cumulative_llr) DESC, branch_id ASC."
+  double_precision cumulative_llr "The best branch's fink_fat_ranked_llr(cumulative_llr): its score, 0 when not finite."
+  bigint n_real_updates "The best branch's branches.n_real_updates."
+  double_precision arc_length_days "The best branch's branches.arc_length_days."
+  bigint n_nights "The best branch's branches.n_nights."
+  double_precision median_inter_night_dt_days "The best branch's branches.median_inter_night_dt_days; NULL with fewer than two nights."
+  bigint n_observations "The best branch's branches.n_observations."
+  bigint well_sampled_nights "The best branch's branches.well_sampled_nights."
+  text class "lineage_status.class."
+  text status "lineage_status.status."
 }
 ```
 

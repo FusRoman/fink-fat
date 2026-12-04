@@ -48,6 +48,7 @@ One row per alert (detection) fed to the tracker: its astrometry, photometry and
 | -------------------------- | -------------------------------------------------------------------------------------- |
 | observations_pkey          | CREATE UNIQUE INDEX observations_pkey ON public.observations USING btree (id)          |
 | idx_observations_object_id | CREATE INDEX idx_observations_object_id ON public.observations USING btree (object_id) |
+| idx_observations_night_id  | CREATE INDEX idx_observations_night_id ON public.observations USING btree (night_id)   |
 
 ## Relations
 
