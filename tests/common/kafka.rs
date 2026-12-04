@@ -8,7 +8,10 @@
 //! tests return at once, unless `FINK_FAT_REQUIRE_KAFKA=1` (set by the CI)
 //! turns the missing broker into a failure (see [`bootstrap`]).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    ops::Deref,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use apache_avro::{Schema, types::Value, writer::datum::GenericDatumWriter};
 use fink_fat_stream::{
@@ -20,6 +23,7 @@ use rdkafka::{
     ClientConfig,
     admin::{AdminClient, AdminOptions, NewTopic, TopicReplication},
     client::DefaultClientContext,
+    error::RDKafkaErrorCode,
     producer::{BaseProducer, BaseRecord, Producer},
 };
 
@@ -97,6 +101,7 @@ pub const FINK_SHAPED_SCHEMA: &str = r#"{
       "type": "record", "name": "diaSource", "namespace": "topLevelRecord",
       "fields": [
         {"name": "diaSourceId", "type": ["long", "null"]},
+        {"name": "diaObjectId", "type": ["long", "null"]},
         {"name": "visit", "type": ["long", "null"]},
         {"name": "midpointMjdTai", "type": ["double", "null"]},
         {"name": "ra", "type": ["double", "null"]},
@@ -135,6 +140,11 @@ fn some<T: Into<Value>>(value: T) -> Value {
 pub fn encode(record: &AlertRecord, schema: &Schema) -> Vec<u8> {
     let source = Value::Record(vec![
         ("diaSourceId".into(), some(record.dia_source_id)),
+        // Rubin writes 0, not null, for a source without a `DiaObject`.
+        (
+            "diaObjectId".into(),
+            some(record.dia_object_id.unwrap_or(0)),
+        ),
         ("visit".into(), some(record.visit)),
         ("midpointMjdTai".into(), some(record.midpoint_mjd_tai)),
         ("ra".into(), some(record.ra_deg)),
@@ -157,21 +167,86 @@ pub fn encode(record: &AlertRecord, schema: &Schema) -> Vec<u8> {
         .expect("encode alert")
 }
 
+/// An admin client of the test broker.
+fn admin_client(bootstrap: &str) -> AdminClient<DefaultClientContext> {
+    ClientConfig::new()
+        .set("bootstrap.servers", bootstrap)
+        .create()
+        .expect("create admin client")
+}
+
+/// The admin requests' options: a broker slow to apply one is waited for.
+fn admin_options() -> AdminOptions {
+    AdminOptions::new().operation_timeout(Some(Duration::from_secs(30)))
+}
+
 /// Create `topic` with `partitions` partitions (Redpanda's auto-creation
 /// only makes single-partition topics).
 pub fn create_topic(bootstrap: &str, topic: &str, partitions: i32) {
-    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
-        .set("bootstrap.servers", bootstrap)
-        .create()
-        .expect("create admin client");
     let new_topic = NewTopic::new(topic, partitions, TopicReplication::Fixed(1));
-    let results = futures_executor::block_on(admin.create_topics(
-        [&new_topic],
-        &AdminOptions::new().operation_timeout(Some(Duration::from_secs(30))),
-    ))
+    let results = futures_executor::block_on(
+        admin_client(bootstrap).create_topics([&new_topic], &admin_options()),
+    )
     .expect("create topic request");
     for result in results {
         result.expect("topic created");
+    }
+}
+
+/// A topic of the test broker, with a fresh name ([`unique_name`]),
+/// deleted when dropped — also when the test panics.
+///
+/// Every test run creates new topics: kept, they would pile up until the
+/// broker refuses new partitions (a local Redpanda caps them by its file
+/// descriptors). Declare it before the sources and drivers reading it, so
+/// that they are dropped first.
+///
+/// Dereferences to the topic's name.
+pub struct TestTopic {
+    /// The broker holding the topic.
+    bootstrap: String,
+    /// The topic's name.
+    name: String,
+}
+
+impl TestTopic {
+    /// A fresh name starting with `prefix`, on `bootstrap`. The topic
+    /// itself is created by [`create_topic`], or by the broker on the first
+    /// [`produce`].
+    pub fn new(bootstrap: &str, prefix: &str) -> Self {
+        Self {
+            bootstrap: bootstrap.to_owned(),
+            name: unique_name(prefix),
+        }
+    }
+}
+
+impl Deref for TestTopic {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for TestTopic {
+    /// Delete the topic, best effort: a failure is reported on stderr, never
+    /// raised (this may run while a failed test unwinds). A topic that was
+    /// never created is not an error.
+    fn drop(&mut self) {
+        let results = futures_executor::block_on(
+            admin_client(&self.bootstrap).delete_topics(&[self.name.as_str()], &admin_options()),
+        );
+        let failure = match results {
+            Ok(results) => results.into_iter().find_map(|result| match result {
+                Err((_, RDKafkaErrorCode::UnknownTopicOrPartition)) | Ok(_) => None,
+                Err((_, code)) => Some(code.to_string()),
+            }),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(failure) = failure {
+            eprintln!("test topic {} not deleted: {failure}", self.name);
+        }
     }
 }
 

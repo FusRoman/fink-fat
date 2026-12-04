@@ -17,44 +17,44 @@ holds the ER diagram (Mermaid, rendered by GitHub) and one page per table with
 every column, index and constraint. See
 [Schema documentation](#schema-documentation) below.
 
-The "Schema" column says how a table's structure evolves: by a versioned
-**migration**, or by **regeneration** from its current DDL at every load (see
-[Schema migrations](#schema-migrations)).
+Every table is created and evolved by the versioned migrations of
+`sql/migrations/` (see [Schema migrations](#schema-migrations)).
 
-| Table | Owner | Schema | Persistence | Content |
-| --- | --- | --- | --- | --- |
-| `observations` | engine | migration | LOGGED | One row per alert: `id`, `night_id`, `object_id`, `ra`/`dec` and their errors, `magnitude`/`mag_err`, `filter`, `mjd_tt`, `mpc_code_obs`. |
-| `branches` | engine | regenerated | UNLOGGED | One row per live branch (candidate track of a lineage), with its score and precomputed arc / night statistics. |
-| `kf_bank` | engine | regenerated | UNLOGGED | Per-branch Kalman bank summary (steps, absolute magnitude). |
-| `branch_observations` | engine | regenerated | UNLOGGED | Branch ↔ observation join, in track order. |
-| `hypotheses` | engine | regenerated | UNLOGGED | The (ρ, ρ̇) hypotheses of each branch's Gaussian mixture. |
-| `kf_state` | engine | regenerated | UNLOGGED | Kalman state of each hypothesis, with its dynamical family. |
-| `branch_best_state` | engine | regenerated | UNLOGGED | Denormalized best-hypothesis state per branch, for the explorer homepage. |
-| `archived_trajectories` | engine | migration | UNLOGGED | Closed trajectories and their final state. |
-| `fink_fat_sync_state` | engine (streaming) | migration | UNLOGGED | Last night swapped in by the streaming pipeline. |
-| `orbit_fits`, `orbit_fit_failures` | explorer | migration | LOGGED | Orbit fits and failed fit attempts. |
-| `cnd_queries` | explorer | migration | LOGGED | MPC near-duplicate checks. |
-| `skybot_bulk_jobs`, `skybot_obs_status` | explorer | migration | LOGGED | Skybot cross-match jobs and per-observation results. |
-| `mpc_submissions` | `fink-fat submit` | migration | LOGGED | MPC submission attempts and their verdicts. |
+| Table | Owner | Persistence | Content |
+| --- | --- | --- | --- |
+| `observations` | engine | LOGGED | One row per alert: `id` (the source: ZTF `candid` / LSST `diaSourceId`, the processing key), `night_id`, `object_id` (the object Fink indexes it by: ZTF `objectId` / LSST `diaObjectId`), `survey` (`ZTF` / `LSST`), `ra`/`dec` and their errors, `magnitude`/`mag_err`, `filter`, `mjd_tt`, `mpc_code_obs`. |
+| `branches` | engine | LOGGED | One row per live or trashed branch (candidate track of a lineage), with its score and precomputed arc / night statistics. |
+| `kf_bank` | engine | LOGGED | Per-branch Kalman bank summary (steps, absolute magnitude). |
+| `branch_observations` | engine | LOGGED | Branch ↔ observation join, in track order. |
+| `hypotheses` | engine | LOGGED | The (ρ, ρ̇) hypotheses of each branch's Gaussian mixture. |
+| `kf_state` | engine | LOGGED | Kalman state of each hypothesis, with its dynamical family. |
+| `branch_best_state` | engine | LOGGED | Denormalized best-hypothesis state per branch, for the explorer homepage. |
+| `archived_trajectories` | engine | LOGGED | Closed trajectories and their final state. |
+| `fink_fat_sync_state` | engine | LOGGED | Record of the last write of the trajectory tables (nightly sync or `convert`): night, generation, tracking run and its id counters, pending requests, counts. |
+| `lineage_status` | engine | LOGGED | One row per lineage of the trajectory tables: its class (`seed`, `young`, `protected`) and whether it is tracked or in the trash (see [Lineage lifecycle](#lineage-lifecycle)). |
+| `lineage_admin_commands` | admin, engine | LOGGED | Queue of admin commands (`delete`, `reactivate`) on trashed lineages, completed with their outcome by the engine's sync. |
+| `lineage_overview` | engine | LOGGED | One row per lineage of the trajectory tables: its best branch (`fink_fat_ranked_llr(cumulative_llr) DESC, branch_id ASC`) and that branch's figures, with its class and status. Recomputed from `branches` and `lineage_status` by every write of the trajectory tables (see [Per-night tables and lineage overview](#per-night-tables-and-lineage-overview)). |
+| `night_summary`, `night_lineage_updates` | engine | LOGGED | What happened during each night the stream published: alerts by fate, visits, lineages extended or seeded, trashed or reactivated. History: written once per night, never rewritten. |
+| `orbit_fits`, `orbit_fit_failures` | explorer | LOGGED | Orbit fits and failed fit attempts. |
+| `cnd_queries` | explorer | LOGGED | MPC near-duplicate checks. |
+| `skybot_bulk_jobs`, `skybot_obs_status` | explorer | LOGGED | Skybot cross-match jobs and per-observation results. |
+| `mpc_submissions` | `fink-fat submit` | LOGGED | MPC submission attempts and their verdicts. |
 
 The engine tables are joined by foreign keys (`branch_id`, `hypothesis_id`,
 `obs_id → observations.id`). The explorer and submit tables refer to them by
 value only (`branch_id`, `lineage_designation`, `obs_id`), with no foreign key.
 A foreign key there would wipe or block their history whenever the engine
-tables are reloaded or swapped.
+tables are reloaded, rewritten, or lose a branch to the nightly delta.
 
 ## SQL scripts
 
 ```text
 sql/
-├── migrations/      refinery migrations V{n}__{name}.sql of the persistent tables
-├── tables/engine/   trajectory_tables.sql: the 6 regenerated trajectory tables
-├── bulk_load/       drop / restore of secondary indexes, FKs and trajectory tables
-│                    around the COPYs
-└── night_sync/      staging, swap and cleanup of the streaming pipeline's nightly sync
+├── migrations/      refinery migrations V{n}__{name}.sql: every table
+└── bulk_load/       drop / restore of secondary indexes and FKs around the COPYs
 ```
 
-The migrations and `trajectory_tables.sql` document every table with
+The migrations document every table with
 `COMMENT ON TABLE` and `COMMENT ON COLUMN`. These comments are the single
 source of truth for the meaning and unit of every column. `psql \d+`, pgAdmin
 and the generated docs all read them. A column added by a later migration is
@@ -65,13 +65,19 @@ documented by a `COMMENT ON COLUMN` in that same migration.
 | Path | Role |
 | --- | --- |
 | `src/rows.rs` | Row structs, one per table, and their conversion from the engine's snapshot types. |
-| `src/build.rs` | Pure functions turning a `BranchCollection` into rows (unit-tested). |
+| `src/build.rs` | Pure functions turning branches into rows, with `hypothesis_id`s derived from their branch (unit-tested). |
+| `src/delta.rs` | Pure computation of a night's delta (branches created, removed, re-anchored) against the tables (unit-tested). |
 | `src/family.rs` | Dynamical-family classification stored in the `dynamic_family` columns. |
-| `src/schema.rs` | Migrations (`migrate`, `prepare_schema`), trajectory-table regeneration, DDL wrappers and the `*_SQL` constants embedding the scripts. |
+| `src/schema.rs` | Migrations (`migrate`, `schema_status`), the drop / restore of indexes and constraints around bulk loads, and the `*_SQL` constants embedding the scripts. |
 | `src/copy.rs` | `COPY ... FROM STDIN BINARY` loaders, one per table. |
-| `src/load.rs` | `write_bulk_tables`, the full reload in one transaction, and `load_trajectory_tables`, which it shares with the nightly sync. |
+| `src/load.rs` | `write_bulk_tables`, the full reload in one transaction, its `load_trajectory_tables`, and `copy_trajectory_rows`, which it shares with the nightly sync. |
 | `src/incremental.rs` | Idempotent inserts into `observations` and `archived_trajectories` (streaming pipeline). |
-| `src/night_sync.rs` | Nightly staging and atomic swap of the trajectory tables (streaming pipeline). |
+| `src/lifecycle.rs` | `lineage_status` rows built from the engine's state (pure, unit-tested) and written by difference or replaced; reading the pending admin commands and recording their outcomes. |
+| `src/nights.rs` | `night_summary` / `night_lineage_updates` rows built from the engine's night reports (pure, unit-tested), written once per night. |
+| `src/overview.rs` | `lineage_overview`, recomputed in SQL from `branches` and `lineage_status`. |
+| `src/lineage_tables.rs` | `write_lineage_tables`: the three above, in the transaction of every write of the trajectory tables. |
+| `src/night_sync.rs` | Nightly sync of the trajectory tables, by delta or by full rewrite, each in one transaction (streaming pipeline). |
+| `src/sync_state.rs` | `fink_fat_sync_state`: the record of each write (with its tracking run), and the choice between delta, full rewrite, reset and refusal. |
 | `src/error.rs` | `SqlError`. |
 | `sql/**/*.sql` | The DDL itself, kept as plain SQL so it can be read, diffed, linted and run with `psql` (see [SQL scripts](#sql-scripts)). |
 | `examples/create_schema.rs` | Recreates a database and creates every table in it, without data (used to generate the schema docs, and to try the migrations on a throwaway database). |
@@ -88,60 +94,198 @@ itself, and the streaming pipeline builds rows from the alert stream.
 
 Then a single transaction:
 
-1. Drop the 6 trajectory tables and create them again from
-   `trajectory_tables.sql` (`schema::recreate_trajectory_tables`), so they
-   always have the current shape.
-2. Drop the secondary index of `observations`, then
-   `TRUNCATE archived_trajectories, observations CASCADE` (the cascade also
-   empties `branch_observations`, which references `observations`).
+1. `TRUNCATE` the 8 loaded tables, in one statement (`lineage_status` and
+   `lineage_overview` are rewritten at step 8; `lineage_admin_commands` and
+   the per-night tables are kept).
+2. Drop the secondary indexes of `observations`.
 3. `COPY` `observations`.
 4. Load the 6 trajectory tables (`load_trajectory_tables`): drop their
    secondary indexes and foreign keys, `COPY` them, rebuild the indexes and
    foreign keys, `ANALYZE`.
 5. `COPY` `archived_trajectories`.
-6. Rebuild the index of `observations`, `ANALYZE`, then commit.
+6. Rebuild the indexes of `observations`, `ANALYZE`.
+7. If the snapshot does not continue the run the tables held, unlink the
+   explorer's history (see [Another tracking run](#another-tracking-run)).
+8. Write the lineage tables (`lineage_tables::write_lineage_tables`):
+   replace every row of `lineage_status`, record the outcomes of the admin
+   commands the snapshot applied (see [Lineage lifecycle](#lineage-lifecycle)),
+   write the night reports it still holds (a night already in
+   `night_summary` is kept), recompute `lineage_overview`.
+9. Record the load in `fink_fat_sync_state` (no synced night, a new
+   `sync_generation`), then commit.
 
-A failure at steps 1 – 6 leaves the previous contents, and the previous
-trajectory tables, untouched; a migration applied at step 0 stays applied. The
-trajectory tables and `archived_trajectories` are `UNLOGGED`: every load
-rebuilds them from the engine's snapshot and archive log, so skipping the WAL
-loses nothing. `observations`
-is WAL-logged: the streaming pipeline appends to it night after night, and it is
-the only store of past alerts.
+A failure at steps 1 – 9 leaves the previous contents untouched; a migration applied at step 0 stays applied.
+Every table is WAL-logged: the streaming pipeline updates them night after
+night, so a Postgres crash must not lose them. A full reload therefore writes
+its whole volume to the WAL too.
 
 The load scripts set `lock_timeout = '1min'`, so `convert` fails instead of
 queueing indefinitely behind a long explorer query. They set no statement
 timeout, because the bulk `COPY`s and index rebuilds legitimately run for
-minutes. The nightly swap (below) is the exception: `lock_timeout = '5s'` and
-`statement_timeout = '1min'`.
+minutes.
 
 ## Streaming writes
 
 The streaming pipeline (`fink-fat stream`, crate `fink-fat-stream`) does not
-reload anything. Each new connection runs `schema::prepare_schema` once:
-migrations, then the trajectory tables if absent. It then writes in two ways:
+reload anything. Each new connection runs `schema::migrate` once, which
+creates every table on a fresh database. It then writes in two ways:
 
 - **`observations` and `archived_trajectories`**: idempotent inserts
   (`incremental`). The rows are `COPY`'d into a temporary table, then moved with
   `INSERT … ON CONFLICT DO NOTHING`. A row delivered twice is skipped.
-- **The 6 trajectory tables**: replaced every night by an atomic swap
-  (`night_sync`). The explorer keeps reading the previous generation while the
-  next one is built; only the swap itself takes a brief exclusive lock:
-  1. The next generation is built in the `fink_fat_staging` schema. The same
-     scripts and loaders as `convert` are run with
-     `search_path = fink_fat_staging, public`: the staging tables get the
-     current `trajectory_tables.sql` shape. Table, index and constraint
-     names stay the same, and `branch_observations` still references
-     `public.observations`.
-  2. A short transaction (`lock_timeout = 5s`, retried) moves the `public`
-     tables to `fink_fat_retired` and the staging tables to `public`. It also
-     records the night in `fink_fat_sync_state`.
-  3. The retired tables are dropped.
+- **The 6 trajectory tables**: synced at every night close, by a **delta**
+  in the common case, by a **full rewrite** on request (both in
+  `night_sync`). `sync_state::plan_sync` chooses from `fink_fat_sync_state`.
 
-  The explorer resolves `branches` by name, so its homepage change check sees a
-  new table and rebuilds its snapshot. `fink_fat_sync_state` is `UNLOGGED` like
-  the trajectory tables: a Postgres crash empties both, which tells the pipeline
-  to sync again.
+### Nightly delta
+
+The engine never reuses a `branch_id`, and the only columns of a kept branch
+it ever changes are `ancestor_at_scan_horizon` and `ancestor_creation_step`
+(N-scan re-anchoring). Extending a lineage replaces its branches by children
+with new ids. So the night's change is: branches created, branches removed,
+anchors moved. It is proportional to the lineages the night touched, not to the
+size of the tables.
+
+1. Read every `branch_id` of `branches` with its two anchors
+   (`night_sync::read_branch_index`), and compare with the engine's branches
+   (`delta::night_delta`). The delta is computed against what the tables
+   hold, so it also repairs tables that diverged (a failed sync, a crash, a
+   `convert` of another snapshot). On a fresh database, the first delta
+   inserts every branch.
+2. Build the rows of the created branches only
+   (`TrajectoryRows::build_for`). A `hypothesis_id` is
+   `branch_id × 2¹⁶ + position in the bank`, so a branch's rows are the
+   same whether they are built in a delta or in a full load.
+3. One transaction (`night_sync::apply_night_delta`): delete the removed
+   branches from the 6 tables, `COPY` the created ones into the live tables
+   (indexes and foreign keys in place), update the moved anchors, write the
+   lineage tables (`lineage_status` by difference, the outcomes of the
+   applied admin commands, the pending night reports, `lineage_overview`),
+   record the sync in `fink_fat_sync_state`.
+
+Postgres' MVCC makes it atomic for readers: the explorer sees the tables
+before or after the night, never in between. Deletes, `COPY` and updates only
+take row locks, so the explorer is never blocked and the sync never waits for
+it. The tables are created with low autovacuum thresholds
+(`V3__incremental_sync.sql`), because every night deletes as many rows as
+it inserts.
+
+### Full rewrite
+
+A delta only writes the branches the engine replaced: the rows of the
+branches it keeps stay as an older fink-fat built them. When those rows must
+be rebuilt (a change in how a column is computed, a suspected divergence the
+delta does not repair), `fink-fat db resync` sets
+`fink_fat_sync_state.resync_requested`, and the next sync rewrites every row
+(`night_sync::rewrite_trajectory_tables`), in one transaction: `DELETE` every row
+of the 6 tables (children first), `COPY` the rows of every branch, write the
+lineage tables (`lineage_status` replaced), record the sync (which clears
+the request).
+
+Like the delta, it is atomic for readers and takes only row locks, so the
+explorer keeps reading the previous rows until the commit. The deleted rows
+are left to autovacuum.
+
+### Another tracking run
+
+A delta trusts that a `branch_id` names the same branch in the tables and in
+the engine. The engine guarantees it within one **tracking run** only: a
+`RunId` drawn when it starts from an empty storage and kept in its snapshot.
+A run started again from scratch hands out the same ids again, and a run
+resumed from an older snapshot hands out again those issued after it. The
+explorer's tables (`orbit_fits`, `cnd_queries`, `mpc_submissions`,
+`skybot_obs_status`, `orbit_fit_failures`) also refer to branches by
+`branch_id`, so such a sync would silently attach their history to unrelated
+branches.
+
+So every write records the run and its id counters in `fink_fat_sync_state`
+(`run_id`, `next_branch_id`, `next_lineage_id`), and `sync_state::plan_sync`
+compares them with the engine's (`sync_state::divergence`):
+
+| Engine vs record | Plan |
+| --- | --- |
+| no run recorded (fresh tables) | delta, which records the engine's run |
+| same run, counters and night at or above the record | the usual delta / full rewrite / up to date |
+| another run | refused (`Diverged`), nothing written |
+| same run, a counter or the night below the record (older snapshot) | refused (`Diverged`), nothing written |
+| either of the two above, after `fink-fat db adopt-run` | reset (`night_sync::reset_to_run`) |
+
+The refusal is checked before anything else, a resync request included: no
+write may mix two runs. The stream logs it as an ERROR at every close and
+start-up, naming the command. A reset, in one transaction, rewrites the 6
+trajectory tables and `archived_trajectories` with the engine's run (its live
+branches, and its whole archive read back from the archive log), sets
+`branch_id` to NULL in `orbit_fits`, `cnd_queries`, `mpc_submissions` and
+`skybot_obs_status` (their rows stay, found by `lineage_designation`, derived
+from the observations), and empties `orbit_fit_failures`
+(`night_sync::detach_explorer_history`). `observations` is kept. `adopt-run`
+changes nothing while the engine continues the recorded run: the next write
+drops the request.
+
+`convert` records the run of the snapshot it loads, and unlinks the
+explorer's history the same way when that snapshot does not continue the
+recorded run.
+
+### Lineage lifecycle
+
+The engine classifies every lineage: `seed` (never extended since its
+founding pair), `protected` (at least `protected_min_real_updates` real
+updates over at least `protected_min_nights` nights, from the `lifecycle`
+section of the engine configuration), `young` otherwise. A stale seed or
+young lineage is archived or discarded by the engine on its own. A stale
+**protected** lineage goes to a trash kept in the engine's snapshot: it is
+no longer tracked, but its branches stay in the 6 trajectory tables (the
+delta, the rewrite and the reset all write the live branches and the
+trashed ones), so its explorer page, fits and exports keep working.
+
+- `lineage_status` mirrors this, one row per lineage. It is written in the
+  transaction of every write of the trajectory tables: by difference with
+  what it holds in a delta (which also repairs it), replaced by a full
+  rewrite, a reset or `convert`.
+- `lineage_admin_commands` is the only way to act on a trashed lineage.
+  The snapshot is the reference state and the delta repairs the tables to
+  match it, so a lineage deleted directly in SQL would come back at the next
+  sync. An admin inserts a command (`delete` archives the lineage,
+  `reactivate` tracks it again, its staleness age counted from then); the
+  stream reads the pending ones (`outcome IS NULL`) when it opens a night
+  (`lifecycle::fetch_pending_commands`), the engine applies them before the
+  night's first visit, and the sync that publishes the night records each
+  outcome (`deleted`, `reactivated`, `not_in_trash`) and the night.
+- **Exactly once**: the engine keeps the commands it applied in its
+  snapshot until a sync recorded them, and never applies a command twice. A
+  crash or a failed sync between the two only delays the record; recording
+  updates only a command still pending, so recording twice changes nothing.
+
+### Per-night tables and lineage overview
+
+- **`night_summary` / `night_lineage_updates`.** When a night closes, the
+  engine reports what it did (visits, lineages extended — a branch with a
+  real update that night — or seeded by its discovery, lineages trashed or
+  reactivated); the stream adds the night's alert counts, rebuilt from its
+  journal after a crash, and keeps the report in the snapshot
+  (`BranchCollection::pending_night_reports`) until a sync writes it, in
+  the sync's transaction (`nights::write_night_rows`). A night already
+  written is kept (`ON CONFLICT DO NOTHING`), so writing a report again is
+  harmless. These tables are history: no rewrite, reset or `convert`
+  deletes from them. Nights tracked in batch (`fink-fat track`) have no
+  row.
+- **`lineage_overview`.** One row per lineage of the trajectory tables,
+  recomputed in SQL from `branches` and `lineage_status` at the end of every
+  write (`overview::refresh_lineage_overview`): the best branch by
+  `fink_fat_ranked_llr(cumulative_llr) DESC, branch_id ASC` (the engine's
+  `best_branch` rule; the SQL function maps a non-finite score to 0), its
+  score, updates, arc, nights, inter-night gap, observation counts, and the
+  lineage's class and status. Only the rows that change are written. Every
+  live lineage gets new branches each night, so the whole table is
+  recomputed rather than the lineages the night touched. It has one index
+  per sortable column of the lineage lists, with the designation as
+  tie-breaker for keyset pagination.
+
+### Readers
+
+Every write of the trajectory tables (delta, full rewrite, reset, `convert`) increments
+`fink_fat_sync_state.sync_generation` in its own transaction. The explorer's
+homepage compares it to decide when to rebuild its snapshot.
 
 ## Schema migrations
 
@@ -150,30 +294,29 @@ The schema of the persistent tables is versioned with
 [`refinery`](https://docs.rs/refinery/latest/refinery/),
 [`Runner`](https://docs.rs/refinery-core/latest/refinery_core/struct.Runner.html)).
 
-### What is migrated, what is regenerated
+### What is migrated
 
-- **Migrated**: every table that is not rebuilt from scratch by each load:
-  `observations`, `archived_trajectories`, `fink_fat_sync_state`, and the
-  explorer and `submit` tables. Today the only migration is
-  `V1__baseline.sql`. Their schema is the sequence of
-  `sql/migrations/V{n}__{name}.sql` files. Each file applied to a database is
-  recorded in its `refinery_schema_history` table.
-- **Regenerated**: the 6 trajectory tables. `convert` drops and recreates
-  them, and the nightly sync builds a fresh generation in a staging schema,
-  both from `sql/tables/engine/trajectory_tables.sql`. Their schema is
-  whatever that file says, with no migration. A migration of the `public`
-  copy would be overwritten by the next load anyway.
+Every table: `V1__baseline.sql`, then `V2__observations_survey.sql` (the
+`observations.survey` column; it needs an empty `observations` table, see its
+header), then `V3__incremental_sync.sql` (the 6 trajectory tables join the
+migrations, every table is LOGGED, `fink_fat_sync_state` gains its
+generation, resync request and counts), then `V4__lineage_lifecycle.sql`
+(`lineage_status` and `lineage_admin_commands`), then `V5__night_tables.sql`
+(`night_summary`, `night_lineage_updates`, `lineage_overview`, the
+`fink_fat_ranked_llr` function, an index on `observations.night_id`). The
+schema is the sequence of
+`sql/migrations/V{n}__{name}.sql` files. Each file applied to a database is
+recorded in its `refinery_schema_history` table.
 
 ### How migrations run
 
 `schema::migrate` applies every pending migration. It is called by:
 
 - `fink-fat convert --format sql`, before its load transaction;
-- the streaming sink, through `schema::prepare_schema`, at each new
-  connection;
+- the streaming sink, at each new connection;
 - `fink-fat submit`, at start-up;
 - `fink-fat db migrate`, explicitly;
-- `examples/create_schema.rs`, through `prepare_schema`.
+- `examples/create_schema.rs`.
 
 You never run a migration by hand: starting any of these is enough. With
 nothing pending, it costs two short queries. Behaviour:
@@ -237,7 +380,7 @@ too. It is not needed: the binaries migrate on their own.
 
 ### Writing a migration
 
-1. **Persistent table**: add `sql/migrations/V{n+1}__{description}.sql`.
+1. **Any table**: add `sql/migrations/V{n+1}__{description}.sql`.
    - Use the next version number, with no gap and no `U` prefix. The
      `migrations_are_contiguous_versioned_from_one` unit test checks it.
    - Use a snake_case description, for example `V2__add_orbit_fit_rms.sql`.
@@ -251,8 +394,9 @@ too. It is not needed: the binaries migrate on their own.
    database), not even a comment: its checksum is stored in every database
    it reached. Undoing it is also a new migration: refinery has no "down"
    migrations.
-3. **Trajectory table**: edit `sql/tables/engine/trajectory_tables.sql`,
-   not a migration. The next `convert` or nightly sync applies it.
+3. **A column of a trajectory table** is filled by the nightly sync only
+   for the branches it creates. If existing rows need the new value, run
+   `fink-fat db resync` after the upgrade: the next sync rewrites every row.
 4. A new migration file is only picked up when `fink-fat-sql` is rebuilt
    (`embed_migrations!` reads the directory at compile time). If a build
    seems to ignore it, run `touch crates/fink-fat-sql/src/schema.rs`.
@@ -263,8 +407,7 @@ too. It is not needed: the binaries migrate on their own.
 ## Schema documentation
 
 The [schema docs](docs/schema/README.md) (`docs/schema/`) are generated, never edited by hand.
-After adding a migration, or changing a table or a comment in
-`sql/tables/engine/trajectory_tables.sql`, regenerate it and commit the result:
+After adding a migration, regenerate them and commit the result:
 
 ```bash
 docker compose up -d db                               # or set DATABASE_URL
@@ -311,14 +454,25 @@ database over an untrusted network.
 
 ## Tests
 
-Unit tests cover the pure row building and the numbering of the embedded
-migrations (`cargo test -p fink-fat-sql`). The
-root crate tests both writers end to end against a real Postgres:
-`tests/sql_convert.rs` covers the full reload, and `tests/stream_sql.rs` covers
-the streaming writes (same content as `convert`, outage catch-up,
-idempotence). Both apply the migrations to the test database:
+Unit tests cover the pure row building, the delta computation (with a
+property test: whatever the tables hold, writing the delta to them gives the
+engine's branches), the sync plan and the numbering of the embedded
+migrations (`cargo test -p fink-fat-sql`). The root crate tests the writers
+end to end against a real Postgres:
+
+- `tests/sql_convert.rs` covers the full reload;
+- `tests/stream_sql.rs` covers the streaming writes: same content as
+  `convert`, deltas equal to full rewrites, self-repair, failures rolled back
+  whole with their requests kept, refusal of another run and reset, the
+  upgrade of a V2 database by V3, outage catch-up, idempotence;
+- `tests/sync_readers.rs` covers what readers see during a sync (only
+  committed states, no lock wait);
+- `tests/sync_bench.rs` (ignored by default) measures delta, full rewrite and
+  `convert`.
+
+They apply the migrations to the test database:
 
 ```bash
 docker compose up -d db
-cargo test -p fink-fat --test sql_convert --test stream_sql
+cargo test -p fink-fat --test sql_convert --test stream_sql --test sync_readers
 ```

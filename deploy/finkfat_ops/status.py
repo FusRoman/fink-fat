@@ -180,7 +180,7 @@ class ServiceState:
 
 @dataclass(frozen=True)
 class SyncState:
-    """Last nightly swap of the trajectory tables.
+    """Last nightly sync of the trajectory tables.
 
     Attributes
     ----------

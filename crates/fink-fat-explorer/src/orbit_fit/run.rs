@@ -119,10 +119,11 @@ async fn run_fit_job(
     }
 }
 
-/// Resolves a lineage's best branch — highest `cumulative_llr`, `NaN`/
-/// `Infinity` treated as neutral (0) rather than as the largest possible
-/// value (same rationale as `homepage::snapshot::sanitize_llr` for the same
-/// column). The single point of resolution for "which branch does this
+/// Resolves a lineage's best branch — highest
+/// `fink_fat_ranked_llr(cumulative_llr)` (`NaN`/`Infinity` treated as
+/// neutral, 0, rather than as the largest possible value), lowest
+/// `branch_id` on a tie: the engine's best-branch rule
+/// (`fink_fat_engine::topocentric_kf::branching::best_branch`). The single point of resolution for "which branch does this
 /// lineage currently point at": shared by `fetch_kalman_orbit`'s "current
 /// Kalman orbit" comparison in `latest::get_latest_orbit_fit_result` and by
 /// `lineage_page::observations_table::get_lineage_observations`, which the
@@ -137,24 +138,11 @@ pub(crate) async fn resolve_best_branch_id(
     lineage_designation: &str,
 ) -> Result<Option<i64>, String> {
     let pool = crate::get_pool().await;
-    let row: Option<(i64,)> = sqlx::query_as(
-        "SELECT branch_id
-         FROM branches
-         WHERE lineage_designation = $1
-         ORDER BY (
-             CASE
-                 WHEN cumulative_llr = 'NaN'::double precision THEN 0
-                 WHEN cumulative_llr = 'Infinity'::double precision THEN 0
-                 WHEN cumulative_llr = '-Infinity'::double precision THEN 0
-                 ELSE cumulative_llr
-             END
-         ) DESC
-         LIMIT 1",
-    )
-    .bind(lineage_designation)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| e.to_string())?;
+    let row: Option<(i64,)> = sqlx::query_as(fink_fat_ades::model::RESOLVE_BEST_BRANCH_QUERY)
+        .bind(lineage_designation)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| e.to_string())?;
 
     Ok(row.map(|(branch_id,)| branch_id))
 }

@@ -2,6 +2,7 @@
 //!
 //! ```yaml
 //! engine_config: config/engine_config.yaml   # the tracker's own configuration
+//! survey: LSST                                # provenance written to observations.survey
 //! ingest:
 //!   error_model: FCCT14                          # astrometric error model of the night datasets
 //!   quality_cuts: { min_snr: 5.0, max_ra_err_arcsec: 1.0, max_dec_err_arcsec: 1.0 }
@@ -30,11 +31,12 @@
 //!   connect_timeout: "10 sec"
 //!   flush_backoff_min: "30 sec"
 //!   flush_backoff_max: "15 min"
-//!   swap_retries: 12
-//!   swap_retry_delay: "10 sec"
 //! ```
 //!
-//! Every section but `engine_config` and `source` is optional. Paths are
+//! Every section but `engine_config`, `survey` and `source` is optional.
+//! `survey` has no default on purpose: the provenance of what the stream
+//! writes to `observations` is always stated, never assumed; only `LSST` is
+//! accepted (see [`check_survey`]). Paths are
 //! taken as given (relative to the working directory). Durations and angles
 //! accept units, through the engine's
 //! [`units`](fink_fat_engine::engine_config::units) helpers.
@@ -43,6 +45,7 @@ use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use fink_fat_engine::engine_config::units::de_time_days;
+use fink_fat_sql::Survey;
 use photom::{
     io::lsst_alert::{LsstConversionParams, LsstQualityCuts},
     observer::error_model::ObsErrorModel,
@@ -125,12 +128,6 @@ pub struct DatabaseConfig {
     /// …up to this, days (default 15 min).
     #[serde(deserialize_with = "de_time_days")]
     pub flush_backoff_max: f64,
-    /// Retries of the nightly swap when it times out on the explorer's locks
-    /// (default 12).
-    pub swap_retries: u32,
-    /// Pause between two swap attempts, days (default 10 s).
-    #[serde(deserialize_with = "de_time_days")]
-    pub swap_retry_delay: f64,
 }
 
 impl Default for DatabaseConfig {
@@ -140,8 +137,6 @@ impl Default for DatabaseConfig {
             connect_timeout: 10.0 / 86_400.0,
             flush_backoff_min: 30.0 / 86_400.0,
             flush_backoff_max: 15.0 / 1_440.0,
-            swap_retries: 12,
-            swap_retry_delay: 10.0 / 86_400.0,
         }
     }
 }
@@ -155,8 +150,6 @@ impl std::fmt::Debug for DatabaseConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("flush_backoff_min", &self.flush_backoff_min)
             .field("flush_backoff_max", &self.flush_backoff_max)
-            .field("swap_retries", &self.swap_retries)
-            .field("swap_retry_delay", &self.swap_retry_delay)
             .finish()
     }
 }
@@ -189,14 +182,6 @@ impl DatabaseConfig {
             days_to_duration(self.flush_backoff_max),
         )
     }
-
-    /// The swap retry policy of [`fink_fat_sql::night_sync`].
-    pub fn swap_retry_policy(&self) -> fink_fat_sql::night_sync::SwapRetryPolicy {
-        fink_fat_sql::night_sync::SwapRetryPolicy {
-            retries: self.swap_retries,
-            delay: days_to_duration(self.swap_retry_delay),
-        }
-    }
 }
 
 /// Whole configuration of `fink-fat-stream` (see the [module doc](self)).
@@ -206,6 +191,9 @@ pub struct StreamConfig {
     /// Path of the engine configuration (YAML), which also sets the
     /// `storage_path` holding the snapshot, archive, journal and logs.
     pub engine_config: Utf8PathBuf,
+    /// Survey of the alerts, stored in `observations.survey`. Required
+    /// (see the [module doc](self)).
+    pub survey: Survey,
     /// Ingestion.
     #[serde(default)]
     pub ingest: IngestConfig,
@@ -224,8 +212,10 @@ pub struct StreamConfig {
 
 /// The part of the configuration the [`Driver`](crate::Driver) needs —
 /// everything but the source.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DriverConfig {
+    /// Survey of the alerts, stored in `observations.survey`.
+    pub survey: Survey,
     /// Ingestion.
     pub ingest: IngestConfig,
     /// Visit assembly.
@@ -236,10 +226,47 @@ pub struct DriverConfig {
     pub database: Option<DatabaseConfig>,
 }
 
+impl Default for DriverConfig {
+    /// Every section's default, and [`Survey::Lsst`] — the only survey the
+    /// stream decodes (see [`check_survey`]). A YAML configuration has no
+    /// such default: `survey` must be written.
+    fn default() -> Self {
+        Self {
+            survey: Survey::Lsst,
+            ingest: IngestConfig::default(),
+            assembler: AssemblerConfig::default(),
+            clock: ClockParams::default(),
+            database: None,
+        }
+    }
+}
+
+/// Check that the stream can ingest alerts of `survey`.
+///
+/// The decoder reads Rubin `DiaSource` records only, so `LSST` is the only
+/// accepted value; any other would label LSST alerts with a wrong
+/// provenance.
+///
+/// # Errors
+/// [`StreamError::Config`] (path `survey`) for any survey but
+/// [`Survey::Lsst`].
+pub fn check_survey(survey: Survey) -> Result<()> {
+    match survey {
+        Survey::Lsst => Ok(()),
+        other => Err(StreamError::Config {
+            path: Utf8PathBuf::from("survey"),
+            message: format!(
+                "the stream decodes Rubin `DiaSource` alerts only: `survey` must be LSST, not {other}"
+            ),
+        }),
+    }
+}
+
 impl StreamConfig {
     /// The driver's part of the configuration.
     pub fn driver_config(&self) -> DriverConfig {
         DriverConfig {
+            survey: self.survey,
             ingest: self.ingest,
             assembler: self.assembler,
             clock: self.clock,
@@ -259,15 +286,18 @@ impl StreamConfig {
         })
     }
 
-    /// Check what parsing alone does not: the Kafka section's consumer
-    /// properties, exactly as the consumer would build them. Contacts
-    /// nothing, and needs neither the password nor the database URL.
+    /// Check what parsing alone does not: the survey ([`check_survey`]),
+    /// and the Kafka section's consumer properties, exactly as the consumer
+    /// would build them. Contacts nothing, and needs neither the password
+    /// nor the database URL.
     ///
     /// # Errors
-    /// [`StreamError::Config`], see [`KafkaConfig::client_properties`].
+    /// [`StreamError::Config`], see [`check_survey`] and
+    /// [`KafkaConfig::client_properties`].
     ///
     /// [`KafkaConfig::client_properties`]: crate::source::KafkaConfig::client_properties
     pub fn validate(&self) -> Result<()> {
+        check_survey(self.survey)?;
         match &self.source {
             SourceConfig::Kafka(kafka) => kafka.client_properties(None).map(|_| ()),
             SourceConfig::Replay(_) => Ok(()),
@@ -294,7 +324,7 @@ mod tests {
     #[test]
     fn a_minimal_configuration_takes_every_default() {
         let config = StreamConfig::from_yaml(
-            "engine_config: engine.yaml\nsource:\n  kind: replay\n  path: dump.parquet\n",
+            "engine_config: engine.yaml\nsurvey: LSST\nsource:\n  kind: replay\n  path: dump.parquet\n",
             Utf8Path::new("stream.yaml"),
         )
         .unwrap();
@@ -312,7 +342,7 @@ mod tests {
     #[test]
     fn sections_override_defaults() {
         let config = StreamConfig::from_yaml(
-            "engine_config: e.yaml\n\
+            "engine_config: e.yaml\nsurvey: LSST\n\
              ingest:\n  error_model: VFCC17\n  quality_cuts:\n    min_snr: 5.0\n\
              assembler:\n  visit_idle_timeout: \"2 min\"\n\
              source:\n  kind: replay\n  path: d.parquet\n",
@@ -326,17 +356,18 @@ mod tests {
 
     #[test]
     fn the_database_section_is_optional_and_defaults() {
-        let base = "engine_config: e.yaml\nsource:\n  kind: replay\n  path: d.parquet\n";
+        let base =
+            "engine_config: e.yaml\nsurvey: LSST\nsource:\n  kind: replay\n  path: d.parquet\n";
         let config = StreamConfig::from_yaml(base, Utf8Path::new("s.yaml")).unwrap();
         assert_eq!(config.database, None);
 
         let config = StreamConfig::from_yaml(
-            &format!("{base}database:\n  swap_retries: 3\n  connect_timeout: \"5 sec\"\n"),
+            &format!("{base}database:\n  connect_timeout: \"5 sec\"\n"),
             Utf8Path::new("s.yaml"),
         )
         .unwrap();
         let database = config.database.unwrap();
-        assert_eq!(database.swap_retries, 3);
+        assert_eq!(database.url, None);
         let close = |d: Duration, secs: f64| (d.as_secs_f64() - secs).abs() < 1e-6;
         assert!(close(database.connect_timeout(), 5.0));
         let (min, max) = database.flush_backoff();
@@ -357,7 +388,7 @@ mod tests {
     #[test]
     fn a_kafka_source_parses_with_its_defaults() {
         let config = StreamConfig::from_yaml(
-            "engine_config: e.yaml\n\
+            "engine_config: e.yaml\nsurvey: LSST\n\
              source:\n  kind: kafka\n  bootstrap_servers: localhost:19092\n  \
              topics: [alerts]\n  group_id: g\n  batch_timeout: \"2 sec\"\n",
             Utf8Path::new("s.yaml"),
@@ -375,7 +406,7 @@ mod tests {
     fn validation_refuses_what_the_kafka_consumer_would() {
         let validate = |topics: &str, extra: &str| {
             let yaml = format!(
-                "engine_config: e.yaml\nsource:\n  kind: kafka\n  bootstrap_servers: b\n  \
+                "engine_config: e.yaml\nsurvey: LSST\nsource:\n  kind: kafka\n  bootstrap_servers: b\n  \
                  topics: {topics}\n  group_id: g\n{extra}"
             );
             StreamConfig::from_yaml(&yaml, Utf8Path::new("s.yaml"))
@@ -394,7 +425,7 @@ mod tests {
             "source:\n  kind: replay\n  path: d.parquet\n  typo: 1\n",
             "source:\n  kind: kafka\n  bootstrap_servers: b\n  topics: [t]\n  group_id: g\n  typo: 1\n",
         ] {
-            let yaml = format!("engine_config: e.yaml\n{source}");
+            let yaml = format!("engine_config: e.yaml\nsurvey: LSST\n{source}");
             assert!(
                 StreamConfig::from_yaml(&yaml, Utf8Path::new("s.yaml")).is_err(),
                 "{source}"
@@ -405,10 +436,33 @@ mod tests {
     #[test]
     fn unknown_fields_are_refused() {
         let err = StreamConfig::from_yaml(
-            "engine_config: e.yaml\nsource:\n  kind: replay\n  path: d.parquet\ntypo: 1\n",
+            "engine_config: e.yaml\nsurvey: LSST\nsource:\n  kind: replay\n  path: d.parquet\ntypo: 1\n",
             Utf8Path::new("stream.yaml"),
         )
         .unwrap_err();
         assert!(matches!(err, StreamError::Config { .. }));
+    }
+
+    #[test]
+    fn the_survey_is_required_and_must_be_lsst() {
+        let source = "source:\n  kind: replay\n  path: d.parquet\n";
+        let parse = |survey: &str| {
+            StreamConfig::from_yaml(
+                &format!("engine_config: e.yaml\n{survey}{source}"),
+                Utf8Path::new("s.yaml"),
+            )
+        };
+        assert!(parse("").is_err(), "no default survey");
+        assert!(parse("survey: lsst\n").is_err(), "upper-case name only");
+
+        let lsst = parse("survey: LSST\n").unwrap();
+        assert!(lsst.validate().is_ok());
+        assert_eq!(lsst.driver_config().survey, Survey::Lsst);
+
+        let ztf = parse("survey: ZTF\n").unwrap();
+        assert!(matches!(
+            ztf.validate(),
+            Err(StreamError::Config { path, .. }) if path == "survey"
+        ));
     }
 }

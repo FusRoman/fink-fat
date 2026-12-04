@@ -87,6 +87,7 @@ test_exp/
 
 crates/fink-fat-engine/.github/agents/
 docs/
+!crates/fink-fat-sql/docs/
 edge_plots/
 model_eval_plots/
 engine_config.*.yaml

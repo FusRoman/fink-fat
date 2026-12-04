@@ -1,6 +1,6 @@
-//! Schema of every table this crate writes: versioned migrations of the
-//! persistent tables (refinery), regeneration of the trajectory tables, and
-//! the drop/rebuild of secondary indexes and foreign keys around bulk loads.
+//! Schema of every table this crate writes: versioned migrations
+//! (refinery), and the drop/rebuild of secondary indexes and foreign keys
+//! around the bulk loads of `convert`.
 //!
 //! The DDL lives in plain `.sql` files under the crate's `sql/` directory,
 //! embedded at compile time ([`include_str!`], or refinery's
@@ -13,46 +13,35 @@
 //!
 //! ```text
 //! sql/
-//! ├── migrations/        refinery migrations (V{n}__{name}.sql) of the persistent tables
-//! ├── tables/engine/     trajectory_tables.sql: the 6 regenerated trajectory tables
-//! ├── bulk_load/         drop / restore of secondary indexes, FKs and trajectory tables
-//! │                      around the COPYs
-//! └── night_sync/        staging, swap and cleanup of the streaming pipeline's nightly sync
+//! ├── migrations/        refinery migrations (V{n}__{name}.sql): every table
+//! └── bulk_load/         drop / restore of secondary indexes and FKs around
+//!                        the COPYs of `convert`
 //! ```
 //!
 //! # Table groups
 //!
-//! | Group | Schema managed by | Persistence | Written by |
-//! |-------|-------------------|-------------|-----------|
-//! | `observations` | migrations | LOGGED | `convert` (full reload), stream (live inserts) |
-//! | `archived_trajectories` | migrations | UNLOGGED | `convert` (full reload), stream (inserts) |
-//! | `fink_fat_sync_state` | migrations | UNLOGGED | stream (nightly swap) |
-//! | explorer / submit tables | migrations | LOGGED | explorer, `submit` |
-//! | trajectory tables (6) | `tables/engine/trajectory_tables.sql` | UNLOGGED | `convert` (DROP + CREATE + COPY), stream (nightly swap) |
+//! Every table is created and evolved by the migrations, and WAL-logged.
 //!
-//! # Migrated vs regenerated tables
+//! | Group | Written by |
+//! |-------|-----------|
+//! | `observations` | `convert` (full reload), stream (live inserts) |
+//! | `archived_trajectories` | `convert` (full reload), stream (inserts) |
+//! | trajectory tables (6) | `convert` (full reload), stream (nightly delta, or full rewrite on request) |
+//! | `fink_fat_sync_state` | `convert`, stream (each nightly sync) |
+//! | explorer / submit tables | explorer, `submit` |
 //!
-//! Tables whose rows outlive a load are **migrated**: [`migrate`] applies the
-//! pending `sql/migrations/V{n}__{name}.sql` files, in version order, and
-//! records each one in `refinery_schema_history`. A schema change of one of
-//! them is a new `V{n+1}__{name}.sql`; an applied migration is frozen (its
-//! checksum is checked at every run, see the crate README).
+//! # Migrations
 //!
-//! The 6 trajectory tables are **regenerated** instead: every `convert`
-//! drops and recreates them ([`recreate_trajectory_tables`]) and every
-//! nightly sync builds a fresh generation in a staging schema
-//! ([`crate::night_sync`]), both from `tables/engine/trajectory_tables.sql`.
-//! A schema change of one of them is an edit of that script, never a
-//! migration: a migration of the `public` copy would be overwritten by the
-//! next load.
+//! [`migrate`] applies the pending `sql/migrations/V{n}__{name}.sql` files,
+//! in version order, and records each one in `refinery_schema_history`. A
+//! schema change is a new `V{n+1}__{name}.sql`; an applied migration is
+//! frozen (its checksum is checked at every run, see the crate README).
 //!
-//! # Schema-independent scripts
-//!
-//! The trajectory scripts never qualify table names: run with the default
-//! `search_path` they target `public` (`convert`), run with
-//! `search_path = fink_fat_staging, public` they build the staging copy the
-//! nightly sync swaps in (see [`crate::night_sync`]). Index and constraint
-//! names are therefore the same in both schemas.
+//! The trajectory tables are migrated like the others since V3: the nightly
+//! sync updates them in place ([`crate::night_sync`]), so their rows outlive
+//! every write. A new column whose values only the engine can compute takes
+//! two steps: the migration adds it, then `fink-fat db resync` makes the next
+//! sync rewrite every row with it ([`crate::sync_state::request_full_resync`]).
 
 use std::fmt;
 
@@ -82,20 +71,8 @@ mod embedded {
 /// `"finkfat"` followed by a 1 (lock #1 of this crate).
 pub const MIGRATION_LOCK_KEY: i64 = 0x66_69_6E_6B_66_61_74_01;
 
-/// The 6 trajectory tables (`branches`, `kf_bank`, `branch_observations`,
-/// `hypotheses`, `kf_state`, `branch_best_state`), their foreign keys and
-/// indexes; schema-independent (see the [module doc](self)).
-pub const CREATE_TRAJECTORY_TABLES_SQL: &str =
-    include_str!("../sql/tables/engine/trajectory_tables.sql");
-
-/// Drop of the 6 trajectory tables of the current `search_path`, before
-/// [`CREATE_TRAJECTORY_TABLES_SQL`] recreates them (see
-/// [`recreate_trajectory_tables`]).
-pub const DROP_TRAJECTORY_TABLES_SQL: &str =
-    include_str!("../sql/bulk_load/drop_trajectory_tables.sql");
-
 /// Drop of the trajectory tables' secondary indexes and foreign keys before
-/// their bulk `COPY`s; schema-independent.
+/// the bulk `COPY`s of `convert`.
 pub const DROP_TRAJECTORY_CONSTRAINTS_SQL: &str =
     include_str!("../sql/bulk_load/drop_trajectory_constraints.sql");
 
@@ -110,17 +87,6 @@ pub const DROP_OBSERVATIONS_INDEXES_SQL: &str =
 /// Rebuild of what [`DROP_OBSERVATIONS_INDEXES_SQL`] dropped.
 pub const RESTORE_OBSERVATIONS_INDEXES_SQL: &str =
     include_str!("../sql/bulk_load/restore_observations_indexes.sql");
-
-/// Creation (and cleanup) of the nightly sync's staging schema.
-pub const PREPARE_STAGING_SCHEMA_SQL: &str = include_str!("../sql/night_sync/prepare_staging.sql");
-
-/// The nightly sync's atomic swap of the trajectory tables.
-pub const SWAP_TRAJECTORY_TABLES_SQL: &str =
-    include_str!("../sql/night_sync/swap_trajectory_tables.sql");
-
-/// Drop of the trajectory tables swapped out by [`SWAP_TRAJECTORY_TABLES_SQL`].
-pub const DROP_RETIRED_TRAJECTORY_TABLES_SQL: &str =
-    include_str!("../sql/night_sync/drop_retired_tables.sql");
 
 /// The refinery runner of the embedded migrations, configured for this
 /// crate:
@@ -143,10 +109,11 @@ fn migration_runner() -> Runner {
         .set_abort_missing(true)
 }
 
-/// Brings the persistent tables to the latest schema version: applies every
-/// pending `sql/migrations/V{n}__{name}.sql` (see the
-/// [module doc](self#migrated-vs-regenerated-tables)), under the
-/// [`MIGRATION_LOCK_KEY`] advisory lock.
+/// Brings every table to the latest schema version: applies every pending
+/// `sql/migrations/V{n}__{name}.sql` (see the [module doc](self#migrations)),
+/// under the [`MIGRATION_LOCK_KEY`] advisory lock. The entry point of every
+/// process that writes or reads the database (`convert`, the streaming
+/// sink, `submit`, the schema-docs example, tests).
 ///
 /// A database created before refinery was introduced (tables present, no
 /// `refinery_schema_history`) needs no manual step: `V1__baseline.sql` is
@@ -334,76 +301,6 @@ pub fn schema_status(client: &mut Client) -> Result<SchemaStatus, SqlError> {
     Ok(SchemaStatus::compare(runner.get_migrations(), &applied))
 }
 
-/// Makes a database ready for any fink-fat process: [`migrate`]s the
-/// persistent tables, then creates the trajectory tables if absent
-/// ([`create_trajectory_tables`]), in one transaction of its own.
-///
-/// The entry point of every caller that only needs the tables to exist (the
-/// streaming sink, the schema-docs example, tests). `convert`, which reloads
-/// the trajectory tables anyway, calls [`migrate`] and
-/// [`recreate_trajectory_tables`] instead.
-///
-/// Existing trajectory tables are left as they are, even if an older
-/// fink-fat created them: the streaming pipeline's next nightly sync, or the
-/// next `convert`, replaces them with the current shape.
-///
-/// # Arguments
-///
-/// * `client` — a connection outside any transaction.
-///
-/// # Errors
-///
-/// See [`migrate`]; [`SqlError::Postgres`] if the trajectory tables cannot
-/// be created.
-pub fn prepare_schema(client: &mut Client) -> Result<(), SqlError> {
-    migrate(client)?;
-    let mut transaction = client.transaction()?;
-    create_trajectory_tables(&mut transaction)?;
-    transaction.commit()?;
-    Ok(())
-}
-
-/// Creates the 6 trajectory tables of the current `search_path` if absent,
-/// with their foreign keys, indexes and comments
-/// ([`CREATE_TRAJECTORY_TABLES_SQL`]). Idempotent.
-///
-/// `branch_observations` references `observations`: run [`migrate`] first.
-///
-/// # Arguments
-///
-/// * `transaction` — the transaction to run the script in.
-///
-/// # Errors
-///
-/// Any statement failing, as a [`postgres::Error`].
-pub fn create_trajectory_tables(transaction: &mut Transaction<'_>) -> Result<(), postgres::Error> {
-    transaction.batch_execute(CREATE_TRAJECTORY_TABLES_SQL)
-}
-
-/// Drops the 6 trajectory tables of the current `search_path` and creates
-/// them again from [`CREATE_TRAJECTORY_TABLES_SQL`]: `convert`'s first step
-/// of a full reload, which leaves them empty and in their current shape —
-/// whatever version of fink-fat created the previous ones, so their schema
-/// changes never need a migration (see the
-/// [module doc](self#migrated-vs-regenerated-tables)).
-///
-/// Takes `ACCESS EXCLUSIVE` on the tables until the transaction ends, like
-/// the `TRUNCATE` it replaces.
-///
-/// # Arguments
-///
-/// * `transaction` — the bulk-load transaction.
-///
-/// # Errors
-///
-/// Any statement failing, as a [`postgres::Error`].
-pub fn recreate_trajectory_tables(
-    transaction: &mut Transaction<'_>,
-) -> Result<(), postgres::Error> {
-    transaction.batch_execute(DROP_TRAJECTORY_TABLES_SQL)?;
-    transaction.batch_execute(CREATE_TRAJECTORY_TABLES_SQL)
-}
-
 /// Drops the trajectory tables' secondary indexes and foreign keys, so their
 /// `COPY`s insert into bare (primary-key-only) tables instead of paying for
 /// b-tree maintenance and FK lookups on every row. Always run right before
@@ -412,9 +309,7 @@ pub fn recreate_trajectory_tables(
 /// is invisible until the transaction commits), so being unconstrained for
 /// that window costs nothing.
 ///
-/// Acts on the tables of the current `search_path` (see the
-/// [module doc](self#schema-independent-scripts)). `IF EXISTS` throughout,
-/// so it is idempotent.
+/// `IF EXISTS` throughout, so it is idempotent.
 ///
 /// # Arguments
 ///
@@ -477,8 +372,7 @@ pub fn restore_observations_indexes(
     transaction.batch_execute(RESTORE_OBSERVATIONS_INDEXES_SQL)
 }
 
-/// Refreshes the planner statistics of the trajectory tables of the current
-/// `search_path`.
+/// Refreshes the planner statistics of the trajectory tables.
 ///
 /// A fresh or `TRUNCATE`d table has no statistics, and autovacuum may take a
 /// long time to get back to the largest ones (`kf_state` stayed at

@@ -6,9 +6,14 @@
 //! [`crate::engine_config::single_kalman_config::KalmanConfig`], producing a
 //! ready-to-use [`KalmanContext`] via [`KalmanContextConfig::build`].
 //!
-//! Loading the ephemeris (`EphemState::new`) is comparatively expensive, so
-//! this configuration is built once at engine startup and shared (via
-//! `Arc`) across all banks/hypotheses rather than per-hypothesis.
+//! The engine does not load the ephemeris itself: the JPL kernels and the
+//! UT1 data are downloaded and cached by `fink_fat_io::ephem`, whose
+//! `build_kalman_context` reads [`KalmanContextConfig::ephem_file_name`] and
+//! [`KalmanContextConfig::ut1_file_version`], loads the
+//! [`EphemState`] and hands it to [`KalmanContextConfig::build`]. Loading is
+//! comparatively expensive, so the context is built once at startup and
+//! shared (via `Arc`) across all banks/hypotheses rather than
+//! per-hypothesis.
 
 use std::sync::Arc;
 
@@ -28,7 +33,7 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct KalmanContextConfig {
-    /// Ephemeris source identifier passed to `EphemState::new`.
+    /// Ephemeris source identifier, loaded by `fink_fat_io::ephem`.
     ///
     /// Format
     /// ------
@@ -41,8 +46,9 @@ pub struct KalmanContextConfig {
     /// Optional UT1 (Earth-orientation) file version to load alongside the
     /// ephemeris.
     ///
-    /// `None` lets `EphemState::new` fall back to its own default UT1
-    /// source; `Some(version)` pins a specific version string.
+    /// `None` selects
+    /// [`ut1::DEFAULT_VERSION`](crate::topocentric_kf::ut1::DEFAULT_VERSION);
+    /// `Some(version)` pins a specific EOP2 file of the JPL.
     pub ut1_file_version: Option<String>,
 
     /// Per-hypothesis Kalman filter tuning shared by every hypothesis built
@@ -51,14 +57,22 @@ pub struct KalmanContextConfig {
 }
 
 impl KalmanContextConfig {
-    pub fn build(&self) -> KalmanContext {
-        KalmanContext {
-            ephem_state: Arc::new(EphemState::new(
-                &self.ephem_file_name,
-                self.ut1_file_version.as_deref(),
-            )),
-            config: self.config.clone(),
-        }
+    /// Build the shared [`KalmanContext`] from the loaded ephemeris.
+    ///
+    /// # Arguments
+    /// * `ephem_state` – Ephemeris and UT1 data loaded from
+    ///   [`Self::ephem_file_name`] and [`Self::ut1_version`].
+    pub fn build(&self, ephem_state: EphemState) -> KalmanContext {
+        KalmanContext::new(self.config.clone(), ephem_state)
+    }
+
+    /// EOP2 file of the JPL the UT1 data comes from:
+    /// [`Self::ut1_file_version`], or
+    /// [`ut1::DEFAULT_VERSION`](crate::topocentric_kf::ut1::DEFAULT_VERSION).
+    pub fn ut1_version(&self) -> &str {
+        self.ut1_file_version
+            .as_deref()
+            .unwrap_or(crate::topocentric_kf::ut1::DEFAULT_VERSION)
     }
 }
 
@@ -98,20 +112,21 @@ impl Validate for KalmanContextConfig {
     }
 }
 
+/// Runtime context shared by every Kalman hypothesis: the ephemeris and UT1
+/// data (behind an `Arc`, cheap to clone) and the filter tuning.
 #[derive(Debug, Clone)]
 pub struct KalmanContext {
+    /// Planetary ephemeris and UT1 data, loaded once.
     pub ephem_state: Arc<EphemState>,
+    /// Per-hypothesis Kalman filter tuning.
     pub config: KalmanConfig,
 }
 
 impl KalmanContext {
-    pub fn new(
-        config: KalmanConfig,
-        ephem_file_name: &str,
-        ut1_file_version: Option<&str>,
-    ) -> Self {
+    /// Context of `config` over an already loaded ephemeris.
+    pub fn new(config: KalmanConfig, ephem_state: EphemState) -> Self {
         Self {
-            ephem_state: Arc::new(EphemState::new(ephem_file_name, ut1_file_version)),
+            ephem_state: Arc::new(ephem_state),
             config,
         }
     }

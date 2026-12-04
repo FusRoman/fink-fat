@@ -13,6 +13,7 @@ description = "Streaming driver of the Fink-FAT engine: advances the tracker vis
 
 [dependencies]
 fink-fat-engine = { workspace = true }
+fink-fat-io = { workspace = true }
 fink-fat-sql = { workspace = true }
 # Synchronous client, like `fink-fat-sql`: the whole driver is synchronous
 # (the Kafka source polls with a timeout, no async runtime).

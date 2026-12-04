@@ -143,8 +143,7 @@ impl CalibrationParams {
     /// Cheap: `KalmanContext`'s ephemeris is `Arc`-shared, so this never
     /// reloads it — see the module-level warning in
     /// [`crate::kf_calibration`] about never calling
-    /// `EngineConfig::build_context`/`KalmanContextConfig::build` per
-    /// candidate.
+    /// `fink_fat_io::ephem::build_kalman_context` per candidate.
     pub fn build_context(&self, base_ctx: &KalmanContext) -> KalmanContext {
         let mut ctx = base_ctx.clone();
         ctx.config = self.apply_kalman_config(&ctx.config);
@@ -325,9 +324,9 @@ mod tests {
         }
     }
 
-    // `KalmanContext::build`/`EngineConfig::build_context` load a real
-    // ephemeris (network I/O, can panic offline — see this crate's
-    // `kalman_traj` module doc). Round-trip tests below therefore go through
+    // `fink_fat_io::ephem::build_kalman_context` loads a real ephemeris
+    // (network I/O, fails offline — see this crate's `kalman_traj` module
+    // doc). Round-trip tests below therefore go through
     // `apply`/`apply_kalman_config`/`from_parts`, which only ever touch
     // plain, ephemeris-free config values.
 

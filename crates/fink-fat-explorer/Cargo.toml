@@ -27,6 +27,8 @@ base64 = { version = "0.22", optional = true }
 camino = { workspace = true, optional = true }
 chrono = { workspace = true, optional = true }
 fink-fat-engine = { workspace = true, optional = true }
+# Loads the engine configuration and the ephemeris of the lineage replays.
+fink-fat-io = { workspace = true, optional = true }
 nalgebra = { workspace = true, optional = true }
 outfit = { workspace = true, optional = true }
 photom = { workspace = true, optional = true, features = ["polars"] }
@@ -102,6 +104,7 @@ server = [
     "dep:camino",
     "dep:chrono",
     "dep:fink-fat-engine",
+    "dep:fink-fat-io",
     "dep:nalgebra",
     "dep:outfit",
     "dep:photom",
@@ -131,6 +134,12 @@ tempfile = { workspace = true }
 # own obs80 parser (see `cnd_search/obs80.rs`'s tests) — same pattern as
 # `fink-fat-engine/Cargo.toml`'s dev-dependency override for the same feature.
 photom = { workspace = true, features = ["mpc_80_col"] }
+# Test-only: the database tests (`test_database.rs`) create their database
+# with the writers' own schema (`schema::migrate`), through the synchronous
+# `postgres` client it takes, and write it with the writers themselves
+# (`homepage/snapshot_db_tests.rs`).
+fink-fat-sql = { workspace = true }
+postgres = { workspace = true }
 
 [build-dependencies]
 built = { version = "0.8.1", default-features = false, features = ["cargo-lock"] }

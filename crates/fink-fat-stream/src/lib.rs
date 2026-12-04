@@ -22,6 +22,8 @@
 //! | [`clock`] | [`NightClock`]: when a night closes; analytic twilight | yes |
 //! | [`night`] | [`LiveNight`]: the engine's `NightSession` + the night's dataset | — |
 //! | [`journal`] | [`NightJournal`]: crash recovery of the open night | I/O |
+//! | [`night_counters`] | The night's alert counts, as the journal records them | yes |
+//! | [`log_format`] | Format versions of the journal and the outbox (in their filenames) | I/O |
 //! | [`source`] | [`AlertSource`] trait; Fink's Kafka livestream (`kafka` feature), [`ReplaySource`] (parquet dump) | I/O |
 //! | [`sink`] | [`SqlSink`](sink::SqlSink): Postgres writes through a durable outbox, never blocking | I/O |
 //! | [`driver`] | [`Driver`]: the loop tying everything together | I/O |
@@ -44,7 +46,9 @@ pub mod error;
 pub mod events;
 pub mod ingest;
 pub mod journal;
+pub mod log_format;
 pub mod night;
+pub mod night_counters;
 pub mod record;
 pub mod sink;
 pub mod source;

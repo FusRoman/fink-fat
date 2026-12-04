@@ -88,5 +88,6 @@ pub struct Cli {
 }
 
 pub fn load_config(config_path: impl AsRef<Utf8Path>) -> Result<EngineConfig> {
-    EngineConfig::load_engine_config_validated(config_path).context("failed to load engine config")
+    fink_fat_io::config::load_engine_config(config_path.as_ref())
+        .context("failed to load engine config")
 }

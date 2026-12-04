@@ -1,0 +1,34 @@
+# `fink-fat-engine` is a pure library: files, network, process environment,
+# wall clock and sleeping belong to `fink-fat-io` (see the README's
+# "Purity" section). These lists flag a call that would bring one of them
+# back. Both lints are warnings (clippy's default level for them).
+
+disallowed-methods = [
+    { path = "std::fs::read", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::read_to_string", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::read_dir", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::write", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::create_dir", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::create_dir_all", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::remove_file", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::remove_dir_all", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::rename", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::copy", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::metadata", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::env::var", reason = "take the value as an argument; fink-fat-io reads the environment" },
+    { path = "std::env::var_os", reason = "take the value as an argument; fink-fat-io reads the environment" },
+    { path = "std::env::vars", reason = "take the value as an argument; fink-fat-io reads the environment" },
+    { path = "std::env::vars_os", reason = "take the value as an argument; fink-fat-io reads the environment" },
+    { path = "std::env::set_var", reason = "the engine never changes the process environment" },
+    { path = "std::env::remove_var", reason = "the engine never changes the process environment" },
+    { path = "std::time::SystemTime::now", reason = "take the current time as an argument" },
+    { path = "std::thread::sleep", reason = "waiting belongs to the caller" },
+]
+
+disallowed-types = [
+    { path = "std::fs::File", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::fs::OpenOptions", reason = "file I/O belongs to fink-fat-io" },
+    { path = "std::net::TcpStream", reason = "network I/O belongs to fink-fat-io" },
+    { path = "std::net::TcpListener", reason = "network I/O belongs to fink-fat-io" },
+    { path = "std::net::UdpSocket", reason = "network I/O belongs to fink-fat-io" },
+]

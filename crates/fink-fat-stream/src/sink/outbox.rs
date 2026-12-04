@@ -11,7 +11,8 @@
 //! # Format and lifecycle
 //!
 //! A [`framed_log`](fink_fat_engine::framed_log) of [`OutboxEntry`]
-//! batches, mirrored in memory (so a flush never re-reads the file):
+//! batches, written through a [`framed_file::Appender`] and mirrored in
+//! memory (so a flush never re-reads the file):
 //!
 //! ```text
 //! append(entry) ×N ─► sync() ─► … ─► [flush succeeded] ─► clear()
@@ -23,22 +24,21 @@
 //! committed but before [`SqlOutbox::clear`], the next flush inserts the
 //! same rows again and they are skipped. No cursor to keep consistent.
 
-use std::{
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
-};
-
 use camino::Utf8Path;
-use fink_fat_engine::{
-    framed_log::{read_frames, write_frame},
-    topocentric_kf::branching::ArchivedTrajectory,
-};
+use fink_fat_engine::topocentric_kf::branching::ArchivedTrajectory;
+use fink_fat_io::framed_file;
 use fink_fat_sql::rows::ObservationRow;
 
-use crate::error::Result;
+use crate::{error::Result, log_format::check_legacy_logs};
 
-/// Filename of the outbox under the engine's `storage_path`.
-pub const SQL_OUTBOX_FILENAME: &str = "sql_outbox.rkyvlog";
+/// Filename of the outbox under the engine's `storage_path`. The `v2` is
+/// the format version (see [`crate::log_format`]): v2 added
+/// [`ObservationRow::survey`].
+pub const SQL_OUTBOX_FILENAME: &str = "sql_outbox.v2.rkyvlog";
+
+/// Filenames of the outbox in older formats, checked by
+/// [`SqlOutbox::open`].
+pub const LEGACY_SQL_OUTBOX_FILENAMES: &[&str] = &["sql_outbox.rkyvlog"];
 
 /// One batch of rows bound for Postgres.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -53,8 +53,8 @@ pub enum OutboxEntry {
 /// The durable queue (see the [module doc](self)).
 #[derive(Debug)]
 pub struct SqlOutbox {
-    /// The outbox file, in append mode.
-    writer: BufWriter<File>,
+    /// The outbox file, one frame per entry.
+    log: framed_file::Appender<OutboxEntry>,
     /// Every entry in the file, in append order.
     pending: Vec<OutboxEntry>,
 }
@@ -67,20 +67,16 @@ impl SqlOutbox {
     /// journal: those rows were never acknowledged to the source, which
     /// redelivers them.
     ///
+    /// A non-empty outbox of an older format next to `path` is refused (an
+    /// empty one is removed), see [`check_legacy_logs`].
+    ///
     /// # Errors
-    /// I/O errors, or a corrupt complete frame.
+    /// [`StreamError::LegacyLog`](crate::StreamError::LegacyLog), I/O
+    /// errors, or a corrupt complete frame.
     pub fn open(path: &Utf8Path) -> Result<Self> {
-        let read = read_frames::<OutboxEntry>(path)?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        if read.torn_tail {
-            tracing::warn!(%path, "SQL outbox ends with a torn frame, truncated");
-            file.set_len(read.valid_len)?;
-            file.sync_all()?;
-        }
-        Ok(Self {
-            writer: BufWriter::new(file),
-            pending: read.frames,
-        })
+        check_legacy_logs(path, LEGACY_SQL_OUTBOX_FILENAMES)?;
+        let (log, pending) = framed_file::Appender::open(path)?;
+        Ok(Self { log, pending })
     }
 
     /// Queue `entry` (buffered: durable after [`Self::sync`]). An empty
@@ -94,7 +90,7 @@ impl SqlOutbox {
             OutboxEntry::Archived(trajectories) => trajectories.is_empty(),
         };
         if !is_empty {
-            write_frame(&mut self.writer, &entry)?;
+            self.log.append(&entry)?;
             self.pending.push(entry);
         }
         Ok(())
@@ -105,9 +101,7 @@ impl SqlOutbox {
     /// # Errors
     /// I/O error.
     pub fn sync(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_data()?;
-        Ok(())
+        Ok(self.log.sync()?)
     }
 
     /// Every pending entry, in append order.
@@ -125,10 +119,7 @@ impl SqlOutbox {
     /// # Errors
     /// I/O error.
     pub fn clear(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        let file = self.writer.get_ref();
-        file.set_len(0)?;
-        file.sync_all()?;
+        self.log.truncate()?;
         self.pending.clear();
         Ok(())
     }
@@ -148,12 +139,13 @@ mod tests {
             magnitude: 20.0,
             mag_err: 0.1,
             filter: 2,
-            mpc_code_obs: "X05".into(),
+            mpc_code_obs: fink_fat_sql::Survey::Lsst.mpc_code().into(),
             ra: 1.0,
             ra_err: 1e-6,
             dec: -0.5,
             dec_err: 1e-6,
             mjd_tt: 61_345.1,
+            survey: fink_fat_sql::Survey::Lsst,
         }
     }
 
@@ -216,7 +208,7 @@ mod tests {
         drop(outbox);
 
         let len = std::fs::metadata(&path).unwrap().len();
-        OpenOptions::new()
+        std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .unwrap()
@@ -225,5 +217,48 @@ mod tests {
 
         let outbox = SqlOutbox::open(&path).unwrap();
         assert_eq!(pending_ids(&outbox), vec![1]);
+    }
+
+    /// Rows come back whole — `object_id` (the `diaObjectId`, distinct from
+    /// `id`) and `survey` included — so a flush after a restart publishes
+    /// exactly what the live path queued.
+    #[test]
+    fn rows_survive_a_restart_with_both_identifiers_and_the_survey() {
+        let dir = TempDir::new().unwrap();
+        let path = outbox_path(&dir);
+        let queued = ObservationRow {
+            object_id: "987654321".into(),
+            ..row(42)
+        };
+        let mut outbox = SqlOutbox::open(&path).unwrap();
+        outbox
+            .append(OutboxEntry::Observations(vec![queued.clone()]))
+            .unwrap();
+        outbox.sync().unwrap();
+        drop(outbox);
+
+        let outbox = SqlOutbox::open(&path).unwrap();
+        let [OutboxEntry::Observations(rows)] = outbox.pending() else {
+            panic!("one observation batch expected");
+        };
+        assert_eq!(rows, &vec![queued]);
+    }
+
+    #[test]
+    fn an_outbox_of_the_previous_format_blocks_the_opening_unless_empty() {
+        let dir = TempDir::new().unwrap();
+        let path = outbox_path(&dir);
+        let legacy = dir.path().join(LEGACY_SQL_OUTBOX_FILENAMES[0]);
+
+        std::fs::write(&legacy, b"").unwrap();
+        assert!(SqlOutbox::open(&path).is_ok());
+        assert!(!legacy.exists(), "an empty legacy outbox is removed");
+
+        std::fs::write(&legacy, b"rows not yet in Postgres").unwrap();
+        assert!(matches!(
+            SqlOutbox::open(&path),
+            Err(crate::StreamError::LegacyLog { .. })
+        ));
+        assert!(legacy.exists(), "a legacy outbox with content is kept");
     }
 }

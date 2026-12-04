@@ -19,4 +19,21 @@ pub enum SqlError {
     /// (missing). See the crate README, "Schema migrations".
     #[error("schema migration error: {0}")]
     Migration(#[from] refinery::Error),
+
+    /// A branch cannot get a [`hypothesis_id`](crate::build::hypothesis_id)
+    /// per hypothesis: its bank holds
+    /// [`HYPOTHESIS_ID_STRIDE`](crate::build::HYPOTHESIS_ID_STRIDE)
+    /// hypotheses or more, or its `branch_id` is too large. Nothing is
+    /// written.
+    #[error(
+        "branch {branch_id}: cannot number its {n_hypotheses} hypotheses \
+         (at most {} per branch, branch_id at most 2^47)",
+        crate::build::HYPOTHESIS_ID_STRIDE
+    )]
+    HypothesisIdOverflow {
+        /// The branch.
+        branch_id: i64,
+        /// Its number of hypotheses.
+        n_hypotheses: usize,
+    },
 }

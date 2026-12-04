@@ -53,7 +53,8 @@ use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     spacetime_bucket::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
-        BranchCollection, NightRefused, NightSession, VisitOutcome, visit::Visit,
+        AdminCommand, AppliedCommand, BranchCollection, NightRefused, NightSession, VisitOutcome,
+        visit::Visit,
     },
 };
 use photom::{
@@ -137,6 +138,16 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// The open night (MJD of its `dayObs`).
     pub fn night_id(&self) -> NightId {
         self.night_id
+    }
+
+    /// Apply admin commands on trashed lineages (see
+    /// [`NightSession::apply_admin_commands`]). Call right after
+    /// [`Self::begin`], before the first visit.
+    ///
+    /// # Returns
+    /// The commands applied now, with their outcomes.
+    pub fn apply_admin_commands(&mut self, commands: &[AdminCommand]) -> Vec<AppliedCommand> {
+        self.session.apply_admin_commands(commands)
     }
 
     /// Observations in tonight's dataset: every visit's plus the leftovers.

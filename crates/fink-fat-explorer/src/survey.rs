@@ -1,53 +1,54 @@
+//! Fink endpoints of each alert survey.
+//!
+//! The survey itself is [`fink_fat_ades::survey::Survey`], shared with every
+//! writer of `observations` (re-exported here). This module only adds what
+//! the explorer needs from Fink, as the [`FinkEndpoints`] extension trait.
+
 use serde_json::{json, Value};
 
-/// Which real-time alert survey an observation comes from, keyed off its
-/// `mpc_code_obs` (ZTF's Palomar code `I41`, LSST's Rubin code `X05`).
-#[derive(Clone, Copy, PartialEq)]
-pub enum Survey {
-    ZTF,
-    LSST,
-}
+pub use fink_fat_ades::survey::Survey;
 
-impl Survey {
-    pub fn get_link(&self) -> &'static str {
-        match self {
-            Survey::ZTF => "https://ztf.fink-portal.org/",
-            Survey::LSST => "https://lsst.fink-portal.org/",
-        }
-    }
+/// Fink portal and API endpoints of a [`Survey`].
+pub trait FinkEndpoints {
+    /// Root of the survey's Fink portal; an object's page is this root
+    /// followed by its `object_id`.
+    fn portal_url(&self) -> &'static str;
 
-    pub fn from_code_obs(code_obs: &str) -> Option<Self> {
-        match code_obs {
-            "X05" => Some(Survey::LSST),
-            "I41" => Some(Survey::ZTF),
-            _ => None,
-        }
-    }
-
-    pub fn cutout_api_url(&self) -> &'static str {
-        match self {
-            Survey::ZTF => "https://api.ztf.fink-portal.org/api/v1/cutouts",
-            Survey::LSST => "https://api.lsst.fink-portal.org/api/v1/cutouts",
-        }
-    }
+    /// Fink `/api/v1/cutouts` endpoint of the survey.
+    fn cutout_api_url(&self) -> &'static str;
 
     /// Body for a single-kind `/api/v1/cutouts` request. `object_id` and
-    /// `alert_id` are `ObservationRow::object_id`/`::id` — for ZTF, `id` is
-    /// the alert's `candid` (its own `object_id` is only the persistent,
-    /// object-wide `objectId`, not enough to pick one specific alert); for
-    /// LSST, `id` is the alert's own `diaSourceId`, which the cutout API
-    /// wants directly (`object_id` happens to carry the same value there,
-    /// but `id` is the authoritative one). `kind_label` is
-    /// `CutoutKind::label()`, passed as a plain string so this module has no
-    /// dependency on the cutout-feature module.
-    pub fn cutout_request_body(&self, object_id: &str, alert_id: i64, kind_label: &str) -> Value {
+    /// `alert_id` are `ObservationRow::object_id`/`::id`: ZTF identifies an
+    /// alert by its object (`objectId`) plus its `candid`, LSST by its own
+    /// `diaSourceId` alone. `kind_label` is `CutoutKind::label()`, passed as
+    /// a plain string so this module has no dependency on the cutout
+    /// feature module.
+    fn cutout_request_body(&self, object_id: &str, alert_id: i64, kind_label: &str) -> Value;
+}
+
+impl FinkEndpoints for Survey {
+    fn portal_url(&self) -> &'static str {
         match self {
-            Survey::ZTF => json!({
+            Survey::Ztf => "https://ztf.fink-portal.org/",
+            Survey::Lsst => "https://lsst.fink-portal.org/",
+        }
+    }
+
+    fn cutout_api_url(&self) -> &'static str {
+        match self {
+            Survey::Ztf => "https://api.ztf.fink-portal.org/api/v1/cutouts",
+            Survey::Lsst => "https://api.lsst.fink-portal.org/api/v1/cutouts",
+        }
+    }
+
+    fn cutout_request_body(&self, object_id: &str, alert_id: i64, kind_label: &str) -> Value {
+        match self {
+            Survey::Ztf => json!({
                 "objectId": object_id,
                 "candid": alert_id,
                 "kind": kind_label,
             }),
-            Survey::LSST => json!({
+            Survey::Lsst => json!({
                 "diaSourceId": alert_id.to_string(),
                 "kind": kind_label,
             }),
@@ -55,16 +56,29 @@ impl Survey {
     }
 }
 
-pub enum ObsLink {
-    Valid(String),
-    Unknown(String),
+/// Fink portal page of the object an observation belongs to.
+///
+/// # Arguments
+/// * `object_id` – `observations.object_id`: ZTF `objectId` / LSST
+///   `diaObjectId`, the key Fink indexes its objects by.
+/// * `survey` – The observation's survey.
+pub fn observation_link(object_id: &str, survey: Survey) -> String {
+    format!("{}{object_id}", survey.portal_url())
 }
 
-/// Fink-portal link for an observation, or `Unknown` (carrying the raw code)
-/// if `mpc_code_obs` isn't a recognised survey.
-pub fn observation_link(object_id: &str, mpc_code_obs: &str) -> ObsLink {
-    match Survey::from_code_obs(mpc_code_obs) {
-        Some(s) => ObsLink::Valid(format!("{}{}", s.get_link(), object_id)),
-        None => ObsLink::Unknown(mpc_code_obs.to_string()),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_point_to_the_survey_portal_with_the_object_id() {
+        assert_eq!(
+            observation_link("171264337157554278", Survey::Lsst),
+            "https://lsst.fink-portal.org/171264337157554278"
+        );
+        assert_eq!(
+            observation_link("ZTF21aaaaaaa", Survey::Ztf),
+            "https://ztf.fink-portal.org/ZTF21aaaaaaa"
+        );
     }
 }

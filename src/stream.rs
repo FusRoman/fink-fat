@@ -34,7 +34,7 @@ pub fn load_configs(
 ) -> Result<(StreamConfig, EngineConfig), Box<dyn std::error::Error>> {
     let config = StreamConfig::load(path)?;
     config.validate()?;
-    let engine_config = EngineConfig::load_engine_config_validated(&config.engine_config)?;
+    let engine_config = fink_fat_io::config::load_engine_config(&config.engine_config)?;
     Ok((config, engine_config))
 }
 
@@ -70,7 +70,8 @@ pub fn stream(args: StreamCliArgs) -> Result<(), Box<dyn std::error::Error>> {
         signal_hook::flag::register(signal, Arc::clone(&stop))?;
     }
 
-    let kalman_context = engine_config.build_context();
+    let kalman_context =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
     let driver_config = config.driver_config();
     match config.source {
         SourceConfig::Replay(replay) => {

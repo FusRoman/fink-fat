@@ -15,6 +15,7 @@ description = "Evaluation and diagnostic tooling for the Fink-FAT asteroid detec
 indicatif = { workspace = true }
 clap = { workspace = true }
 fink-fat-engine = { workspace = true }
+fink-fat-io = { workspace = true }
 camino = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -80,9 +80,11 @@ pub fn ApiDocsPage() -> Element {
                     ul { class: "list-disc pl-6 flex flex-col gap-1",
                         li {
                             b { "Alert" }
-                            " — a single detection. Its identifier is the "
+                            " — a single detection. Alerts are looked up by their "
                             code { "object_id" }
-                            " of the observation — for LSST, the DIA source id (e.g. 313699504971841537)."
+                            ": the object identifier Fink indexes them by — ZTF's objectId, \
+                             LSST's diaObjectId. One object_id can cover several alerts (for \
+                             LSST, usually the alerts of one night)."
                         }
                         li {
                             b { "Lineage" }

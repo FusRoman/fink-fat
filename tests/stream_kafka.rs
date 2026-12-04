@@ -21,12 +21,19 @@
 //!   not redelivered forever;
 //! * **real alerts**: the twelve real Fink LSST alerts of
 //!   `fink-fat-stream`'s fixture, with Fink's own schema as key and spread
-//!   over three partitions, come out decoded and in arrival order.
+//!   over three partitions, come out decoded and in arrival order;
+//! * **Kafka to the database**: a run fed by Kafka with a `database:` leaves
+//!   the tables `convert` would load; stopped mid-night and resumed — with
+//!   the database up, or unreachable until the restart — it publishes every
+//!   row exactly once, and ends with the observations, the table sizes and
+//!   the state of an uninterrupted replay.
 //!
 //! Needs a broker: `docker compose --profile kafka up -d kafka`, then
 //! `KAFKA_BOOTSTRAP=localhost:19092 cargo test -p fink-fat --test stream_kafka`.
 //! Without `KAFKA_BOOTSTRAP` every test returns at once — unless
 //! `FINK_FAT_REQUIRE_KAFKA=1` (set by the CI), which makes them fail instead.
+//! The database tests also need the Postgres of `stream_sql.rs`, whose
+//! tables they drop (`docker compose up -d db`, see `common::sql`).
 
 mod common;
 
@@ -38,20 +45,24 @@ use std::{
 
 use apache_avro::{Reader, Schema, writer::datum::GenericDatumWriter};
 use common::{
-    archived_hash, combine_unordered,
+    archived_hash, combine_unordered, database_url,
     kafka::{
-        FINK_SHAPED_SCHEMA, alert_messages, bootstrap, create_topic, kafka_config, produce,
-        produce_alerts, resolve_bootstrap, unique_name, with_millisecond_arrivals,
+        FINK_SHAPED_SCHEMA, TestTopic, alert_messages, bootstrap, create_topic, kafka_config,
+        produce, produce_alerts, resolve_bootstrap, unique_name, with_millisecond_arrivals,
     },
     load_fixture, night_fingerprint,
+    sql::{
+        UNREACHABLE_DATABASE_URL, assert_tables_match_convert, connect, database, digest, file_len,
+        final_collection, kalman_context, last_synced_night, lock_database, recorded_run, replay,
+        reset_database, run_position, table_digests,
+    },
     stream::{engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
-};
+use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_io::{archive, snapshot};
 use fink_fat_stream::{
-    AlertRecord, AlertSource, Driver, DriverConfig, DriverStats, ReplaySource, StreamPaths,
+    AlertRecord, AlertSource, DatabaseConfig, Driver, DriverConfig, DriverStats, ReplaySource,
+    StreamPaths,
     record::UNIX_EPOCH_MJD,
     source::{
         KafkaConfig, KafkaSource,
@@ -70,12 +81,11 @@ const PARTITIONS: i32 = 4;
 /// `stream_resume.rs`).
 fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = BranchCollection::load_snapshot_from_disk(&paths.snapshot, ctx, config)
-        .expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
-    let archived = read_archived_log(&paths.archive).expect("read archive");
+    let archived = archive::read_log(&paths.archive).expect("read archive");
     (
         night_fingerprint(last_closed, &collection),
         format!("{:?}", collection.ids),
@@ -83,13 +93,20 @@ fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u
     )
 }
 
+/// A driver reading the Kafka source of `config`, with the SQL sink of
+/// `database` if any.
 fn kafka_driver<'a>(
     config: KafkaConfig,
+    database: Option<DatabaseConfig>,
     ctx: &'a KalmanContext,
     engine_config: &'a EngineConfig,
 ) -> Driver<'a, 'a, KafkaSource> {
     let source = KafkaSource::new(config).expect("create Kafka source");
-    Driver::new(source, DriverConfig::default(), ctx, engine_config).expect("start driver")
+    let driver_config = DriverConfig {
+        database,
+        ..DriverConfig::default()
+    };
+    Driver::new(source, driver_config, ctx, engine_config).expect("start driver")
 }
 
 /// Step `driver` until `done`, failing after [`BROKER_TIMEOUT`].
@@ -125,17 +142,21 @@ fn assert_kafka_run_matches_the_replay(partitions: i32) {
     let Some(bootstrap) = bootstrap() else { return };
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("equivalence");
+    let topic = TestTopic::new(&bootstrap, "equivalence");
     produce_alerts(&bootstrap, &topic, &alerts, partitions);
 
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = reference_config.build_context();
+    let reference_ctx =
+        fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
+            .expect("load the ephemeris");
     let reference = replay_reference(&alerts, &reference_ctx, &reference_config);
 
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
     let mut driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
+        None,
         &ctx,
         &config,
     );
@@ -185,18 +206,26 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
     let Some(bootstrap) = bootstrap() else { return };
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("resume");
+    let topic = TestTopic::new(&bootstrap, "resume");
     produce_alerts(&bootstrap, &topic, &alerts, partitions);
     let group = unique_name("group");
 
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = reference_config.build_context();
+    let reference_ctx =
+        fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
+            .expect("load the ephemeris");
     replay_reference(&alerts, &reference_ctx, &reference_config);
 
     // First run: stop gracefully mid-night.
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
-    let mut first = kafka_driver(kafka_config(&bootstrap, &topic, &group), &ctx, &config);
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
+    let mut first = kafka_driver(
+        kafka_config(&bootstrap, &topic, &group),
+        None,
+        &ctx,
+        &config,
+    );
     step_until(&mut first, "a mid-night stop point", |driver| {
         driver.stats().n_nights_closed >= STOP_AFTER_NIGHTS && driver.open_night_id().is_some()
     });
@@ -214,7 +243,12 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
     );
 
     // Second run, same group: resumes after the committed offsets.
-    let mut second = kafka_driver(kafka_config(&bootstrap, &topic, &group), &ctx, &config);
+    let mut second = kafka_driver(
+        kafka_config(&bootstrap, &topic, &group),
+        None,
+        &ctx,
+        &config,
+    );
     assert_eq!(
         second.open_night_id(),
         stopped_at,
@@ -254,6 +288,163 @@ fn a_stopped_multi_partition_run_resumes_without_losing_buffered_alerts() {
     assert_a_stopped_run_resumes(PARTITIONS);
 }
 
+/// A Kafka-fed run with a database, from a multi-partition topic: every
+/// night synced, and the tables those `convert` loads from its final state.
+#[test]
+fn a_kafka_run_publishes_what_convert_would_load() {
+    let Some(bootstrap) = bootstrap() else { return };
+    let _database = lock_database();
+    let (tmp, obs_dataset, _) = load_fixture();
+    let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
+    let topic = TestTopic::new(&bootstrap, "database");
+    produce_alerts(&bootstrap, &topic, &alerts, PARTITIONS);
+    let mut client = connect();
+    reset_database(&mut client);
+
+    let config = engine_config(&storage_dir(&tmp, "kafka"));
+    let ctx = kalman_context(&config);
+    let mut driver = kafka_driver(
+        kafka_config(&bootstrap, &topic, &unique_name("group")),
+        Some(database(&database_url())),
+        &ctx,
+        &config,
+    );
+    step_until(&mut driver, "every alert", |driver| {
+        driver.source().stats().n_delivered == alerts.len() as u64
+    });
+    let stats = driver.finish().expect("finish");
+    assert_eq!(stats.n_accepted, alerts.len());
+    assert!(stats.n_nights_closed > 1, "a delta ran on non-empty tables");
+    assert_eq!(stats.n_nights_synced, stats.n_nights_closed);
+    assert_eq!(stats.n_sync_failures, 0);
+    assert_eq!(stats.n_flush_failures, 0);
+    assert_eq!(stats.n_observations_inserted, alerts.len() as u64);
+    assert_eq!(file_len(&StreamPaths::under(&config).sql_outbox), 0);
+
+    let collection = final_collection(&ctx, &config);
+    assert_eq!(
+        last_synced_night(&mut client),
+        collection.last_closed_night_id.map(|n| i64::from(n.0))
+    );
+    assert_eq!(recorded_run(&mut client), Some(run_position(&collection)));
+    assert_tables_match_convert(&mut client, &collection, "Kafka run");
+}
+
+/// Stop a Kafka-fed run with a database gracefully mid-night, restart it
+/// with the same group and the database up, and check every row is
+/// published exactly once: the tables are those `convert` loads from the
+/// run's final state, which is an uninterrupted replay's.
+///
+/// Two runs do not hand out the same `branch_id` values (they come from a
+/// counter shared by rayon workers, see `night_session_regression.rs`), so
+/// the tables of the replay are only compared where no id appears: the
+/// `observations` rows, and the row count of each table.
+///
+/// # Arguments
+/// * `partitions` – Partitions of the topic.
+/// * `first_run_reaches_the_database` – Whether the stopped run had the
+///   database too, or an unreachable server (an outage the restart ends:
+///   everything waits in the outbox until then).
+fn assert_a_stopped_run_publishes_every_row_once(
+    partitions: i32,
+    first_run_reaches_the_database: bool,
+) {
+    let Some(bootstrap) = bootstrap() else { return };
+    let _database = lock_database();
+    let (tmp, obs_dataset, _) = load_fixture();
+    let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
+    let topic = TestTopic::new(&bootstrap, "resume_database");
+    produce_alerts(&bootstrap, &topic, &alerts, partitions);
+    let group = unique_name("group");
+    let mut client = connect();
+
+    // Reference: an uninterrupted replay, its observations and table sizes.
+    reset_database(&mut client);
+    let reference_config = engine_config(&storage_dir(&tmp, "reference"));
+    let reference_ctx = kalman_context(&reference_config);
+    replay(alerts.clone(), database(&database_url()), &reference_config);
+    let reference_observations = digest(&mut client, "observations");
+    let reference_sizes = table_sizes(&mut client);
+    reset_database(&mut client);
+
+    // First run: stop gracefully mid-night.
+    let config = engine_config(&storage_dir(&tmp, "kafka"));
+    let ctx = kalman_context(&config);
+    let first_url = if first_run_reaches_the_database {
+        database_url()
+    } else {
+        UNREACHABLE_DATABASE_URL.to_owned()
+    };
+    let mut first = kafka_driver(
+        kafka_config(&bootstrap, &topic, &group),
+        Some(database(&first_url)),
+        &ctx,
+        &config,
+    );
+    step_until(&mut first, "a mid-night stop point", |driver| {
+        driver.stats().n_nights_closed >= STOP_AFTER_NIGHTS && driver.open_night_id().is_some()
+    });
+    let delivered_first = first.source().stats().n_delivered;
+    let stopped = first.shutdown().expect("graceful stop");
+    let outbox = StreamPaths::under(&config).sql_outbox;
+    if first_run_reaches_the_database {
+        assert_eq!(stopped.n_nights_synced, stopped.n_nights_closed);
+    } else {
+        assert_eq!(stopped.n_nights_synced, 0);
+        assert!(stopped.n_flush_failures > 0);
+        assert!(file_len(&outbox) > 0, "everything waits in the outbox");
+    }
+
+    // Second run, same group, the database up.
+    let mut second = kafka_driver(
+        kafka_config(&bootstrap, &topic, &group),
+        Some(database(&database_url())),
+        &ctx,
+        &config,
+    );
+    step_until(&mut second, "the remaining alerts", |driver| {
+        delivered_first + driver.source().stats().n_delivered >= alerts.len() as u64
+    });
+    let resumed = second.finish().expect("finish");
+    assert_eq!(resumed.n_duplicates, 0);
+    assert_eq!(resumed.n_sync_failures, 0);
+    assert_eq!(resumed.n_flush_failures, 0);
+    assert_eq!(file_len(&outbox), 0, "the outbox is drained");
+    assert_eq!(
+        stopped.n_observations_inserted + resumed.n_observations_inserted,
+        alerts.len() as u64,
+        "every observation inserted once over the two runs"
+    );
+    assert_eq!(
+        final_state(&ctx, &config),
+        final_state(&reference_ctx, &reference_config),
+        "the state of an uninterrupted replay"
+    );
+    assert_eq!(digest(&mut client, "observations"), reference_observations);
+    assert_eq!(table_sizes(&mut client), reference_sizes);
+    let collection = final_collection(&ctx, &config);
+    assert_eq!(recorded_run(&mut client), Some(run_position(&collection)));
+    assert_tables_match_convert(&mut client, &collection, "resumed Kafka run");
+}
+
+/// Row count of each of the 10 loaded tables, in `common::sql::TABLES` order.
+fn table_sizes(client: &mut postgres::Client) -> Vec<i64> {
+    table_digests(client)
+        .into_iter()
+        .map(|(rows, _)| rows)
+        .collect()
+}
+
+#[test]
+fn a_stopped_kafka_run_publishes_every_row_once() {
+    assert_a_stopped_run_publishes_every_row_once(PARTITIONS, true);
+}
+
+#[test]
+fn a_database_outage_during_a_kafka_run_is_caught_up_at_restart() {
+    assert_a_stopped_run_publishes_every_row_once(1, false);
+}
+
 /// Poll `source` until it has delivered `n` alerts and caught up, failing
 /// after [`BROKER_TIMEOUT`]; acknowledges every batch.
 fn drain(source: &mut KafkaSource, n: usize) -> Vec<AlertRecord> {
@@ -277,7 +468,7 @@ fn an_idle_partition_does_not_hold_the_others_back() {
     let Some(bootstrap) = bootstrap() else { return };
     let (_tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("idle");
+    let topic = TestTopic::new(&bootstrap, "idle");
     // Three partitions, everything in partition 0: 1 and 2 stay empty.
     create_topic(&bootstrap, &topic, 3);
     produce(&bootstrap, &topic, &alert_messages(&alerts), 1);
@@ -287,6 +478,53 @@ fn an_idle_partition_does_not_hold_the_others_back() {
     let records = drain(&mut source, alerts.len());
     assert_eq!(records.len(), alerts.len());
     assert_eq!(source.stats().n_buffered, 0);
+}
+
+/// Through a real broker, both identifiers arrive as produced: a source of
+/// a known asteroid (published by Rubin with `diaObjectId` 0, see
+/// `common::kafka::encode`) is decoded with no `DiaObject` — left to
+/// ingestion to reject, not skipped as damaged — and every other keeps its
+/// `diaObjectId`, distinct from its `diaSourceId`.
+#[test]
+fn both_identifiers_cross_the_broker_unchanged() {
+    let Some(bootstrap) = bootstrap() else { return };
+    let (_tmp, obs_dataset, _) = load_fixture();
+    let alerts: Vec<AlertRecord> = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset))
+        .into_iter()
+        .take(40)
+        .enumerate()
+        .map(|(i, alert)| AlertRecord {
+            dia_object_id: if i % 3 == 0 {
+                None
+            } else {
+                alert.dia_object_id
+            },
+            ..alert
+        })
+        .collect();
+    let topic = TestTopic::new(&bootstrap, "identifiers");
+    produce_alerts(&bootstrap, &topic, &alerts, 1);
+
+    let mut source =
+        KafkaSource::new(kafka_config(&bootstrap, &topic, &unique_name("group"))).unwrap();
+    let records = drain(&mut source, alerts.len());
+    assert_eq!(source.stats().n_skipped, 0, "a known object is not damaged");
+
+    let produced: std::collections::HashMap<i64, Option<i64>> = alerts
+        .iter()
+        .map(|a| (a.dia_source_id, a.dia_object_id))
+        .collect();
+    assert_eq!(records.len(), alerts.len());
+    for record in &records {
+        assert_eq!(
+            Some(&record.dia_object_id),
+            produced.get(&record.dia_source_id),
+            "alert {}",
+            record.dia_source_id
+        );
+        assert_ne!(record.dia_object_id, Some(record.dia_source_id));
+    }
+    assert!(records.iter().any(|r| r.dia_object_id.is_none()));
 }
 
 #[test]
@@ -302,7 +540,7 @@ fn an_undecodable_message_is_skipped_and_committed() {
         messages[0].2,
     );
     messages.insert(1, poison);
-    let topic = unique_name("poison");
+    let topic = TestTopic::new(&bootstrap, "poison");
     produce(&bootstrap, &topic, &messages, 1);
     let group = unique_name("group");
 
@@ -323,10 +561,12 @@ fn a_raised_stop_flag_stops_without_closing_the_night() {
     let Some(bootstrap) = bootstrap() else { return };
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let config = engine_config(&storage_dir(&tmp, "kafka"));
-    let ctx = config.build_context();
-    let topic = unique_name("stop");
+    let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
+        .expect("load the ephemeris");
+    let topic = TestTopic::new(&bootstrap, "stop");
     let driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
+        None,
         &ctx,
         &config,
     );
@@ -375,7 +615,7 @@ fn real_fink_alerts_are_consumed_in_arrival_order() {
     order.sort_by_key(|&i| (expected[i].0, expected[i].1));
     let messages: Vec<_> = order.iter().map(|&i| messages[i].clone()).collect();
     expected.sort();
-    let topic = unique_name("real");
+    let topic = TestTopic::new(&bootstrap, "real");
     create_topic(&bootstrap, &topic, 3);
     produce(&bootstrap, &topic, &messages, 3);
 

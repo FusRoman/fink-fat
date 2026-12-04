@@ -6,16 +6,16 @@
 //! about 35 MB at 214k branches — and every homepage server function becomes
 //! an in-memory scan.
 //!
-//! The build itself reads two narrow tables `fink-fat convert` prepares for
-//! it: `branches` (with its precomputed observation statistics) and
+//! The build itself reads two narrow tables the writers (the streaming
+//! pipeline's nightly sync, `fink-fat convert`) prepare for it: `branches` (with its precomputed observation statistics) and
 //! `branch_best_state` (each branch's best hypothesis state), so the build
 //! never does a per-branch lookup into the large `kf_state` table. The
 //! remaining queries (fits, failures,
 //! cross-matches, counts) are small and run concurrently.
 //!
-//! The data changes when `fink-fat convert` rewrites the bulk-loaded tables
-//! (`TRUNCATE ... CASCADE` then `COPY`), and when the explorer records orbit
-//! fits, fit failures or cross-matches. When to rebuild is decided by
+//! The data changes when a writer updates the trajectory tables (every
+//! nightly sync of the streaming pipeline, every `fink-fat convert`), and
+//! when the explorer records orbit fits, fit failures or cross-matches. When to rebuild is decided by
 //! [`crate::homepage::snapshot_refresh`], from the [`DataMarker`] each
 //! snapshot is built from.
 //!
@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use dioxus::server::axum::body::Bytes;
+use fink_fat_engine::topocentric_kf::branching::best_branch::{best_first, ranked_llr};
 use sqlx::PgPool;
 
 use crate::fit_pipeline::params;
@@ -109,8 +110,8 @@ const HYPOTHESIS_COUNT_QUERY: &str =
 /// Cheap fingerprint of everything the snapshot is built from, see
 /// [`DataMarker`].
 const DATA_MARKER_QUERY: &str = "
-    SELECT pg_relation_filenode('branches')::bigint AS branches_filenode,
-           pg_relation_filenode('branch_best_state')::bigint AS best_state_filenode,
+    SELECT COALESCE((SELECT sync_generation FROM fink_fat_sync_state), 0)::bigint
+               AS sync_generation,
            COALESCE((
                SELECT sum(n_tup_ins + n_tup_upd + n_tup_del)
                FROM pg_stat_user_tables
@@ -120,16 +121,16 @@ const DATA_MARKER_QUERY: &str = "
 ";
 
 /// Cheap fingerprint of the database content a [`Snapshot`] is built from:
-/// two catalog lookups and one statistics view, no table scan. A snapshot
+/// one single-row table and one statistics view, no table scan. A snapshot
 /// stores the marker read just before its build; a different marker means
 /// the data changed since.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct DataMarker {
-    /// Physical file of `branches`. `fink-fat convert` `TRUNCATE`s it, which
-    /// always allocates a new file, so this changes on every convert.
-    pub branches_filenode: i64,
-    /// Same for `branch_best_state`, truncated in the same transaction.
-    pub best_state_filenode: i64,
+    /// `fink_fat_sync_state.sync_generation`: incremented by every write of
+    /// the trajectory tables (nightly delta or rebuild, `convert`) in the
+    /// transaction of the write, so it changes exactly when they do. `0`
+    /// before the first write.
+    pub sync_generation: i64,
     /// Cumulative inserted + updated + deleted rows in the tables the
     /// explorer writes to while running (orbit fits, fit failures, CND and
     /// Skybot cross-matches), from Postgres' activity statistics. Only
@@ -148,9 +149,9 @@ pub struct DataMarker {
 /// The marker.
 ///
 /// # Errors
-/// The query failing, including when `branch_best_state` does not exist
-/// yet, i.e. the database was loaded by a `fink-fat convert` that predates
-/// it.
+/// The query failing, including when `fink_fat_sync_state` lacks
+/// `sync_generation`, i.e. the database was never migrated by a fink-fat
+/// that has it (`fink-fat db migrate`).
 pub async fn read_data_marker(pool: &PgPool) -> Result<DataMarker, sqlx::Error> {
     sqlx::query_as(DATA_MARKER_QUERY).fetch_one(pool).await
 }
@@ -342,19 +343,6 @@ async fn fetch_latest_failures(
         .collect())
 }
 
-/// Postgres sorts NaN as *larger* than any other float, Infinity included, so
-/// an unsanitized `cumulative_llr` silently corrupted both "best branch per
-/// lineage" selection and column sorting. The SQL `CASE` that used to do this
-/// was duplicated across four queries; this is now the single copy, applied
-/// once at snapshot build time.
-fn sanitize_llr(llr: f64) -> f64 {
-    if llr.is_finite() {
-        llr
-    } else {
-        0.0
-    }
-}
-
 /// One branch, carrying exactly the columns the table and the plot render.
 /// `family` is the parsed enum (one byte) rather than the `TEXT` label, and
 /// the orbital elements are `f32` because the plot only ever feeds them to
@@ -364,7 +352,9 @@ pub struct BranchRow {
     pub lineage_id: i64,
     pub designation: Box<str>,
     pub lineage_designation: Box<str>,
-    /// Already passed through [`sanitize_llr`].
+    /// Already passed through [`ranked_llr`] (non-finite values count as 0:
+    /// Postgres sorts NaN above every number, which would corrupt both the
+    /// best-branch choice and the column sorts).
     pub cumulative_llr: f64,
     pub n_real_updates: i64,
     pub arc_length_days: f64,
@@ -621,7 +611,7 @@ fn assemble(
                 lineage_id: row.lineage_id,
                 designation: row.designation.into_boxed_str(),
                 lineage_designation: row.lineage_designation.into_boxed_str(),
-                cumulative_llr: sanitize_llr(row.cumulative_llr),
+                cumulative_llr: ranked_llr(row.cumulative_llr),
                 n_real_updates: row.n_real_updates,
                 arc_length_days: row.arc_length_days,
                 n_nights: row.n_nights,
@@ -647,16 +637,15 @@ fn assemble(
         })
         .collect();
 
-    // Exactly what `DISTINCT ON (lineage_id) ... ORDER BY lineage_id,
-    // cumulative_llr DESC` did: after this, each lineage's branches are
-    // contiguous and its best one comes first.
+    // After this, each lineage's branches are contiguous and its best one
+    // (the engine's best-branch rule, as `lineage_overview.best_branch_id`)
+    // comes first.
     branches.sort_by(|a, b| {
         a.lineage_id.cmp(&b.lineage_id).then_with(|| {
-            b.cumulative_llr
-                .partial_cmp(&a.cumulative_llr)
-                // Both sides are finite after `sanitize_llr`, so this arm is
-                // unreachable; it keeps the comparator total regardless.
-                .unwrap_or(std::cmp::Ordering::Equal)
+            best_first(
+                (a.cumulative_llr, a.branch_id as u64),
+                (b.cumulative_llr, b.branch_id as u64),
+            )
         })
     });
 
@@ -758,7 +747,7 @@ fn build_orders(
     })
 }
 
-/// `f64::total_cmp` is the right comparator here even though `sanitize_llr`
+/// `f64::total_cmp` is the right comparator here even though `ranked_llr`
 /// already removed the non-finite LLRs: `arc_length_days` and the median gap
 /// come straight from the database and are only trusted to be numbers.
 fn total_cmp_f64(a: f64, b: f64) -> std::cmp::Ordering {
@@ -890,6 +879,11 @@ impl Snapshot {
     }
 }
 
+/// [`DataMarker`] against a real Postgres (see the module doc).
+#[cfg(test)]
+#[path = "snapshot_db_tests.rs"]
+mod db_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,8 +990,7 @@ mod tests {
 
     fn test_marker() -> DataMarker {
         DataMarker {
-            branches_filenode: 1,
-            best_state_filenode: 2,
+            sync_generation: 1,
             overlay_changes: 0,
         }
     }

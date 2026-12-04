@@ -37,10 +37,16 @@
 //!
 //! | Step | Done by | Outcome when it stops there |
 //! |------|---------|-----------------------------|
-//! | 1. cuts + conversion | [`Ingestor::convert`] | counted as cut / unconvertible |
+//! | 0. already journaled before a restart | driver | dropped as *redelivered*, not counted again |
+//! | 1. cuts + conversion | [`Ingestor::convert`] | counted as no-object / cut / unconvertible |
 //! | 2. find its night; close the open one if the alert is newer; open its night if needed | `make_night_current` (private) | counted as *late* if its night is closed |
 //! | 3. deduplication within the night | [`Ingestor::accept`] | counted as duplicate |
 //! | 4. queued as [`JournalEntry::Alert`] | driver | — |
+//!
+//! An alert that stops at steps 1 – 3 is queued as a
+//! [`JournalEntry::Rejected`] entry: every received alert leaves one entry,
+//! from which the night's alert counts are rebuilt after a crash (see
+//! [`crate::night_counters`]).
 //! | 5. buffered in its visit, or added as a leftover if that visit was already advanced | [`VisitAssembler::push`], [`LiveNight::add_leftovers`] | — |
 //! | 6. advanced with its whole visit once the visit is idle | [`VisitAssembler::poll`], [`LiveNight::advance_visit`] | — |
 //! | 7. part of the night's discovery pool at close | [`LiveNight::close`] | — |
@@ -95,7 +101,7 @@
 //! database through a [`SqlSink`] (see [`crate::sink`]): accepted alerts
 //! are queued for `observations` at every batch and flushed when Postgres
 //! is reachable; at every night close the archived trajectories are queued
-//! and the trajectory tables are swapped for the new collection. The
+//! and the trajectory tables are synced to the new collection. The
 //! database is a *view* of the driver's local state: its failures are
 //! logged and counted ([`DriverStats`]), never fatal, and caught up later.
 //!
@@ -104,21 +110,23 @@
 //! [`Driver::new`] loads the snapshot, reads the journal and, if it
 //! describes a night not closed yet, reopens that night and replays it (see
 //! [`crate::journal`]). The source then resumes from wherever it restarts:
-//! redelivered alerts of the open night are duplicates, alerts of closed
-//! nights are late, and nothing is counted twice.
+//! alerts journaled before the crash are dropped as redelivered, other
+//! alerts of closed nights are late, and nothing is counted twice.
 
 use std::{
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
+    collections::HashSet,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
 use camino::Utf8PathBuf;
 use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{BranchCollection, write_archived_batch},
+    engine_config::{
+        EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
+    },
+    topocentric_kf::branching::{AdminCommand, BranchCollection},
 };
+use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::rows::ObservationRow;
 use photom::{NightId, observation_dataset::observation::ObservationInput};
 
@@ -128,9 +136,10 @@ use crate::{
     config::DriverConfig,
     error::Result,
     events::StreamEvent,
-    ingest::{Ingestor, Rejection},
-    journal::{JOURNAL_FILENAME, JournalEntry, NightJournal},
+    ingest::{ConvertedAlert, Ingestor, Rejection},
+    journal::{JOURNAL_FILENAME, JournalEntry, NightJournal, RejectReason},
     night::LiveNight,
+    night_counters::{NightCounters, journaled_alert_ids},
     record::AlertRecord,
     sink::{FlushOutcome, SQL_OUTBOX_FILENAME, SqlSink, SyncOutcome, observation_row},
     source::AlertSource,
@@ -172,16 +181,23 @@ impl StreamPaths {
 
 /// Running counters of a driver (see [`Driver::stats`]).
 ///
-/// Every received alert ends in exactly one of `n_accepted`, `n_cut`,
-/// `n_unconvertible`, `n_duplicates` or `n_late`, so after a run without
-/// restart `n_received` is their sum. After a restart, `n_accepted` also
-/// counts the alerts replayed from the journal, which `n_received` does not.
+/// Every received alert ends in exactly one of `n_accepted`,
+/// `n_no_dia_object`, `n_cut`, `n_unconvertible`, `n_duplicates`, `n_late`
+/// or `n_redelivered`, so after a run without restart `n_received` is their
+/// sum. After a restart, `n_accepted` also counts the alerts replayed from
+/// the journal, which `n_received` does not.
+///
+/// Process-wide and never persisted: the per-night counts published to the
+/// database are the journal's (see [`crate::night_counters`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriverStats {
     /// Alerts received from the source (redeliveries included).
     pub n_received: usize,
     /// Alerts handed to the tracker (journal replays included).
     pub n_accepted: usize,
+    /// Alerts of a known solar-system object (no `diaObjectId`), out of
+    /// scope.
+    pub n_no_dia_object: usize,
     /// Alerts failing a quality cut.
     pub n_cut: usize,
     /// Alerts that could not be converted.
@@ -190,6 +206,9 @@ pub struct DriverStats {
     pub n_duplicates: usize,
     /// Alerts of a night already closed, dropped.
     pub n_late: usize,
+    /// Alerts already journaled before the last restart, redelivered by the
+    /// source: dropped without being counted in the night's counts.
+    pub n_redelivered: usize,
     /// Accepted alerts of a visit already advanced: they skipped
     /// association and only feed the night's discovery. Included in
     /// `n_accepted`.
@@ -209,7 +228,8 @@ pub struct DriverStats {
     pub n_archived_inserted: u64,
     /// Failed flushes of the SQL outbox (each retried later).
     pub n_flush_failures: usize,
-    /// Successful swaps of the trajectory tables.
+    /// Successful syncs of the trajectory tables (delta, full rewrite or
+    /// reset).
     pub n_nights_synced: usize,
     /// Failed syncs of the trajectory tables (each retried at the next
     /// close or start-up).
@@ -220,6 +240,7 @@ impl DriverStats {
     /// Increment the counter matching `rejection`.
     fn record_rejection(&mut self, rejection: &Rejection) {
         match rejection {
+            Rejection::NoDiaObject => self.n_no_dia_object += 1,
             Rejection::Cut(_) => self.n_cut += 1,
             Rejection::Unconvertible(_) => self.n_unconvertible += 1,
             Rejection::Duplicate => self.n_duplicates += 1,
@@ -243,8 +264,9 @@ struct OpenNight<'ctx, 'cfg> {
 /// of state): into the [`LiveNight`] when a night opens, and back out of it
 /// when the night closes.
 enum Phase<'ctx, 'cfg> {
-    /// No open night; the collection the next night will start from.
-    Idle(BranchCollection<'ctx, 'cfg>),
+    /// No open night; the collection the next night will start from
+    /// (boxed, like the open night: both are much larger than `Poisoned`).
+    Idle(Box<BranchCollection<'ctx, 'cfg>>),
     /// A night is open (boxed: much larger than the other variants).
     Open(Box<OpenNight<'ctx, 'cfg>>),
     /// Placeholder left by `std::mem::replace` while a transition moves the
@@ -273,7 +295,7 @@ pub struct Driver<'ctx, 'cfg, S> {
     /// Journal of the open night.
     journal: NightJournal,
     /// Archive log, open in append mode for the driver's whole life.
-    archive: BufWriter<File>,
+    archive: archive::Appender,
     /// Cuts, conversion, and the set of `diaSourceId`s accepted tonight.
     ingestor: Ingestor,
     /// Journal entries of the current batch, in the order the driver
@@ -281,6 +303,12 @@ pub struct Driver<'ctx, 'cfg, S> {
     /// is acknowledged, or dropped if the night closes first (the snapshot
     /// then supersedes them).
     pending: Vec<JournalEntry>,
+    /// Alert counts since the last close, kept in step with the journal
+    /// (see [`crate::night_counters`]).
+    night_counters: NightCounters,
+    /// `diaSourceId`s journaled before the last restart: a redelivery of
+    /// one of them is dropped, already counted. Emptied at each close.
+    redelivered: HashSet<i64>,
     /// Postgres writer, `None` without a `database:` configuration.
     sink: Option<SqlSink>,
     /// `observations` rows of the current batch's accepted alerts, queued
@@ -302,8 +330,10 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// # Steps
     /// 1. Create `storage_path` if missing.
     /// 2. Load the snapshot if there is one, else start from an empty
-    ///    collection (a first run).
-    /// 3. Open the archive log in append mode.
+    ///    collection (a first run); either way the collection belongs to a
+    ///    run, persisted before anything is published
+    ///    ([`snapshot::load_or_start`]).
+    /// 3. Open the archive log in append mode (cutting a torn last batch).
     /// 4. Open the journal (cutting a torn last frame) and read its entries.
     /// 5. With a `database:` configuration: open the SQL sink (and its
     ///    outbox), then publish the loaded collection if the database is
@@ -335,27 +365,14 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ) -> Result<Self> {
         std::fs::create_dir_all(engine_config.storage_path())?;
         let paths = StreamPaths::under(engine_config);
-        let collection = if paths.snapshot.exists() {
-            BranchCollection::load_snapshot_from_disk(
-                &paths.snapshot,
-                kalman_context,
-                engine_config,
-            )?
-        } else {
-            BranchCollection::empty()
-        };
-        let archive = BufWriter::new(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&paths.archive)?,
-        );
+        let collection = snapshot::load_or_start(&paths.snapshot, kalman_context, engine_config)?;
+        let archive = archive::Appender::open(&paths.archive)?;
         let (journal, entries) = NightJournal::open(&paths.journal)?;
         let ingestor = Ingestor::new(config.ingest.quality_cuts, config.ingest.conversion);
         let sink = config
             .database
             .as_ref()
-            .map(|database| SqlSink::open(database, &paths.sql_outbox))
+            .map(|database| SqlSink::open(database, &paths.sql_outbox, &paths.archive))
             .transpose()?;
 
         let mut driver = Self {
@@ -368,9 +385,11 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             archive,
             ingestor,
             pending: Vec::new(),
+            night_counters: NightCounters::default(),
+            redelivered: HashSet::new(),
             sink,
             pending_rows: Vec::new(),
-            phase: Phase::Idle(collection),
+            phase: Phase::Idle(Box::new(collection)),
             event_time: f64::NEG_INFINITY,
             stats: DriverStats::default(),
         };
@@ -581,6 +600,13 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// [`SqlSink::sync_night`]) and record the outcome. A no-op without a
     /// sink.
     ///
+    /// Once the database holds the collection (synced now, or already up to
+    /// date), the outcomes of the admin commands it applied and its night
+    /// reports are written there: they are dropped from
+    /// [`BranchCollection::pending_command_outcomes`] and
+    /// [`BranchCollection::pending_night_reports`]. The snapshot on disk may
+    /// still list them; writing them again after a restart is a no-op.
+    ///
     /// The caller must first force a flush ([`Self::flush_sink`]`(true)`),
     /// which records its own outcome: the sync refuses to run while rows
     /// are pending.
@@ -589,22 +615,26 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// pass a collection it owns while the driver is borrowed.
     fn sync_collection(
         sink: Option<&mut SqlSink>,
-        collection: &BranchCollection<'ctx, 'cfg>,
+        collection: &mut BranchCollection<'ctx, 'cfg>,
+        lifecycle_config: &LifecycleConfig,
         stats: &mut DriverStats,
     ) {
         let Some(sink) = sink else {
             return;
         };
         let night_id = collection.last_closed_night_id;
-        match sink.sync_night(collection) {
-            SyncOutcome::UpToDate => {}
+        match sink.sync_night(collection, lifecycle_config) {
+            SyncOutcome::UpToDate => clear_published_pending(collection),
             SyncOutcome::Synced {
+                kind,
                 n_branches,
                 duration,
             } => {
+                clear_published_pending(collection);
                 stats.n_nights_synced += 1;
                 StreamEvent::NightSynced {
                     night_id,
+                    kind,
                     n_branches,
                     duration,
                 }
@@ -631,8 +661,13 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             return Ok(());
         }
         self.flush_sink(true)?;
-        if let Phase::Idle(collection) = &self.phase {
-            Self::sync_collection(self.sink.as_mut(), collection, &mut self.stats);
+        if let Phase::Idle(collection) = &mut self.phase {
+            Self::sync_collection(
+                self.sink.as_mut(),
+                collection,
+                &self.engine_config.lifecycle,
+                &mut self.stats,
+            );
         }
         Ok(())
     }
@@ -675,10 +710,20 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         self.stats.n_received += 1;
         self.event_time = self.event_time.max(record.arrival_mjd);
 
-        // 1. Cuts + conversion.
-        let observation = match self.ingestor.convert(&record) {
-            Ok(observation) => observation,
+        // 0. Already journaled before the restart: counted then.
+        if self.redelivered.contains(&record.dia_source_id) {
+            self.stats.n_redelivered += 1;
+            return Ok(());
+        }
+
+        // 1. Scope, cuts and conversion.
+        let ConvertedAlert {
+            observation,
+            dia_object_id,
+        } = match self.ingestor.convert(&record) {
+            Ok(converted) => converted,
             Err(rejection) => {
+                self.journal_rejection(&record, (&rejection).into());
                 self.reject(&record, rejection);
                 return Ok(());
             }
@@ -686,6 +731,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         // 2. Its night must be the open one (possibly closing the previous).
         if !self.make_night_current(observation.night_id)? {
             self.stats.n_late += 1;
+            self.journal_rejection(&record, RejectReason::Late);
             StreamEvent::LateAlert {
                 dia_source_id: record.dia_source_id,
                 night_id: observation.night_id,
@@ -695,6 +741,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         }
         // 3. Deduplication within that night.
         if let Err(rejection) = self.ingestor.accept(record.dia_source_id) {
+            self.journal_rejection(&record, (&rejection).into());
             self.reject(&record, rejection);
             return Ok(());
         }
@@ -702,11 +749,31 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         // 4. Journal (and SQL outbox), then 5. assembler.
         self.stats.n_accepted += 1;
         if self.sink.is_some() {
-            self.pending_rows.push(observation_row(&observation));
+            self.pending_rows.push(observation_row(
+                &observation,
+                dia_object_id,
+                self.config.survey,
+            ));
         }
         let arrival = record.arrival_mjd;
-        self.pending.push(JournalEntry::Alert(record));
+        self.queue_entry(JournalEntry::Alert(record));
         self.place(observation.visit, arrival, observation.input)
+    }
+
+    /// Queue `entry` for the batch's journal frame and count it in the
+    /// night's counts, so both always agree.
+    fn queue_entry(&mut self, entry: JournalEntry) {
+        self.night_counters.apply(&entry);
+        self.pending.push(entry);
+    }
+
+    /// Queue the [`JournalEntry::Rejected`] entry of `record`, not accepted
+    /// for `reason` (see [`Self::queue_entry`]).
+    fn journal_rejection(&mut self, record: &AlertRecord, reason: RejectReason) {
+        self.queue_entry(JournalEntry::Rejected {
+            dia_source_id: record.dia_source_id,
+            reason,
+        });
     }
 
     /// Ensure `night_id` is the open night, if it still can be.
@@ -838,6 +905,12 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// Transition Idle → Open: move the idle collection into a new
     /// [`LiveNight`] for `night_id`, with a fresh clock and assembler.
     ///
+    /// With a SQL sink, the pending admin commands on trashed lineages are
+    /// read first and applied to the new night before its first visit
+    /// ([`LiveNight::apply_admin_commands`]). Best effort: if they cannot
+    /// be read, the night opens without them and they are read again at
+    /// the next opening.
+    ///
     /// # Errors
     /// The engine refused the night (it is not after the collection's last
     /// closed night). The collection is put back and the driver stays
@@ -847,11 +920,12 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// # Panics
     /// When a night is already open.
     fn open_night(&mut self, night_id: NightId) -> Result<()> {
+        let commands = self.fetch_admin_commands(night_id);
         let Phase::Idle(collection) = std::mem::replace(&mut self.phase, Phase::Poisoned) else {
             unreachable!("a night is only opened from the idle phase");
         };
-        let live = match LiveNight::begin(
-            collection,
+        let mut live = match LiveNight::begin(
+            *collection,
             night_id,
             self.config.ingest.error_model,
             self.kalman_context,
@@ -859,17 +933,42 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         ) {
             Ok(live) => live,
             Err(refused) => {
-                self.phase = Phase::Idle(*refused.collection);
+                self.phase = Phase::Idle(refused.collection);
                 return Err(refused.error.into());
             }
         };
+        let applied = live.apply_admin_commands(&commands);
         self.phase = Phase::Open(Box::new(OpenNight {
             live,
             clock: NightClock::open(night_id, &self.config.clock),
             assembler: VisitAssembler::new(self.config.assembler.visit_idle_timeout),
         }));
         StreamEvent::NightOpened { night_id }.emit();
+        if !applied.is_empty() {
+            StreamEvent::AdminCommandsApplied {
+                night_id,
+                applied: &applied,
+            }
+            .emit();
+        }
         Ok(())
+    }
+
+    /// The pending admin commands, read through the SQL sink when opening
+    /// `night_id` (see [`SqlSink::fetch_admin_commands`]). Empty without a
+    /// sink, or when they cannot be read (logged).
+    fn fetch_admin_commands(&mut self, night_id: NightId) -> Vec<AdminCommand> {
+        let Some(sink) = &mut self.sink else {
+            return Vec::new();
+        };
+        sink.fetch_admin_commands().unwrap_or_else(|failure| {
+            StreamEvent::AdminCommandsUnavailable {
+                night_id,
+                failure: &failure,
+            }
+            .emit();
+            Vec::new()
+        })
     }
 
     /// Transition Open → Idle: finish, close and persist the open night.
@@ -879,7 +978,10 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ///    `visit` order (they are complete: the night is over).
     /// 2. Close the night in the engine ([`LiveNight::close`]): N-scan
     ///    pruning, stale purge, discovery over all the night's observations.
-    ///    The night's dataset is dropped.
+    ///    The night's dataset is dropped. With a SQL sink, the night's report
+    ///    gets the night's alert counts and joins
+    ///    [`BranchCollection::pending_night_reports`], saved with the
+    ///    snapshot.
     /// 3. Persist, in the order of the
     ///    [module doc](self#closing-a-night-durably): archive (fsynced),
     ///    SQL outbox (the batch's pending `observations` rows and the
@@ -887,8 +989,9 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ///    crash replays the close and queues them again, idempotently),
     ///    snapshot, journal truncation. Queued journal entries of this night
     ///    are dropped — the snapshot supersedes them.
-    /// 4. Reset the per-night dedup set and go Idle with the new collection.
-    /// 5. Publish the new collection to the database (flush, then swap; see
+    /// 4. Reset the per-night dedup set, the night's alert counts and the
+    ///    redelivered ids, and go Idle with the new collection.
+    /// 5. Publish the new collection to the database (flush, then sync; see
     ///    [`SqlSink::sync_night`]). Best effort: a failure is logged and the
     ///    next close or start-up catches up.
     ///
@@ -927,15 +1030,22 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             live.n_leftovers(),
         );
 
-        // 2. Engine close.
+        // 2. Engine close. With a database, the night's report (with its
+        // alert counts) waits in the snapshot until a sync writes it;
+        // without one, nothing would ever take it out.
         let mut collection = live.close()?;
+        if let Some(mut report) = collection.last_night_report.take()
+            && self.sink.is_some()
+        {
+            report.alerts = self.night_counters.counts();
+            collection.pending_night_reports.push(report);
+        }
 
         // 3. Persistence: archive, SQL outbox, snapshot, journal — in this
         // order.
         let n_archived = collection.archived.len();
-        write_archived_batch(&mut self.archive, &collection.archived)?;
-        self.archive.flush()?;
-        self.archive.get_ref().sync_data()?;
+        self.archive.append(&collection.archived)?;
+        self.archive.sync()?;
         // `archived` is this night's batch only; once on disk (and queued
         // for Postgres), no need to carry it in RAM, nor in the snapshot.
         let archived = std::mem::take(&mut collection.archived);
@@ -944,11 +1054,13 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             sink.queue_archived(archived)?;
             sink.sync_outbox()?;
         }
-        collection.save_snapshot_to_disk(&self.paths.snapshot)?;
+        snapshot::save(&self.paths.snapshot, &collection)?;
         self.pending.clear();
         self.journal.truncate()?;
 
         // 4. Back to Idle.
+        self.night_counters = NightCounters::default();
+        self.redelivered.clear();
         self.ingestor.reset();
         self.stats.n_nights_closed += 1;
         self.stats.n_archived += n_archived;
@@ -966,19 +1078,25 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
 
         // 5. Database (best effort): forced flush (counted), then sync.
         self.flush_sink(true)?;
-        Self::sync_collection(self.sink.as_mut(), &collection, &mut self.stats);
-        self.phase = Phase::Idle(collection);
+        Self::sync_collection(
+            self.sink.as_mut(),
+            &mut collection,
+            &self.engine_config.lifecycle,
+            &mut self.stats,
+        );
+        self.phase = Phase::Idle(Box::new(collection));
         Ok(())
     }
 
     /// Rebuild the open night from the journal's `entries`, at start-up.
     ///
     /// # Cases
-    /// * **No alert entry** (empty journal, or only markers — impossible in
-    ///   practice): nothing to resume; a non-empty journal is truncated.
+    /// * **No alert entry** (empty journal, or only alerts rejected while no
+    ///   night was open): nothing to resume; those rejections are counted
+    ///   for the next night and the journal is kept.
     /// * **The journal's night is already closed** in the snapshot (crash
     ///   between the snapshot and the journal truncation): the journal is
-    ///   stale and truncated.
+    ///   stale and truncated; its counts are in the snapshot's night report.
     /// * **Otherwise**: the night is opened and the entries are replayed in
     ///   order — each [`JournalEntry::Alert`] re-ingested and placed as it
     ///   was live (see `replay_alert`), each
@@ -992,20 +1110,27 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// assembler, with their alerts' original arrival times.
     ///
     /// Replayed entries are not journaled again (they are already there).
+    /// The night's alert counts are rebuilt from the entries
+    /// ([`NightCounters::of`]), and every journaled `diaSourceId` is
+    /// remembered as already counted, so its redelivery by the source is
+    /// dropped (see [`DriverStats::n_redelivered`]).
     ///
     /// # Errors
     /// An alert entry with an invalid `visit` (a corrupt journal), opening
     /// the night, or re-advancing a visit failed.
     fn recover(&mut self, entries: Vec<JournalEntry>) -> Result<()> {
+        // Whatever happens below, these alerts were received and counted
+        // before the restart: their redelivery must not count them again.
+        self.redelivered = journaled_alert_ids(&entries);
         // A journal holds one night: the night of its first alert.
         let night_id = entries.iter().find_map(|entry| match entry {
             JournalEntry::Alert(record) => Some(record.night_id()),
-            JournalEntry::VisitEmitted { .. } => None,
+            JournalEntry::Rejected { .. } | JournalEntry::VisitEmitted { .. } => None,
         });
         let Some(night_id) = night_id.transpose()? else {
-            if !entries.is_empty() {
-                self.journal.truncate()?;
-            }
+            // Only alerts rejected while no night was open: they count for
+            // the next night, so the journal is kept.
+            self.night_counters = NightCounters::of(&entries);
             return Ok(());
         };
         if let Phase::Idle(collection) = &self.phase
@@ -1014,12 +1139,14 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             StreamEvent::JournalDiscarded { night_id }.emit();
             return self.journal.truncate();
         }
+        self.night_counters = NightCounters::of(&entries);
 
         self.open_night(night_id)?;
         let n_entries = entries.len();
         for entry in entries {
             match entry {
                 JournalEntry::Alert(record) => self.replay_alert(&record, night_id)?,
+                JournalEntry::Rejected { .. } => {}
                 JournalEntry::VisitEmitted { visit } => {
                     let Phase::Open(night) = &mut self.phase else {
                         unreachable!("opened above");
@@ -1052,7 +1179,9 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     fn replay_alert(&mut self, record: &AlertRecord, night_id: NightId) -> Result<()> {
         self.event_time = self.event_time.max(record.arrival_mjd);
         let observation = match self.ingestor.ingest(record) {
-            Ok(observation) if observation.night_id == night_id => observation,
+            Ok(ConvertedAlert { observation, .. }) if observation.night_id == night_id => {
+                observation
+            }
             // Cannot happen with a journal this driver wrote (it is
             // truncated at every close), but never let it reach the night.
             Ok(_) => {
@@ -1070,6 +1199,13 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         self.stats.n_accepted += 1;
         self.place(observation.visit, record.arrival_mjd, observation.input)
     }
+}
+
+/// Drop what a sync wrote from the collection's pending lists: the admin
+/// command outcomes and the night reports.
+fn clear_published_pending(collection: &mut BranchCollection<'_, '_>) {
+    collection.pending_command_outcomes.clear();
+    collection.pending_night_reports.clear();
 }
 
 /// Fold one emitted visit into `live` (step 6 of the

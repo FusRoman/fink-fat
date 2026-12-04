@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AdesError;
 use crate::format_epoch::iso_utc;
+use crate::survey::Survey;
 
 /// Maximum length of an ADES `trkSub` value (`submit.xsd`'s `BaseTrkSubType`).
 const TRK_SUB_MAX_LEN: usize = 8;
@@ -175,7 +176,10 @@ pub struct AdesHeaderInput {
 /// module, `schema_validation`, `xml`) is written once and shared.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObservationRow {
+    /// The source (ZTF `candid` / LSST `diaSourceId`): the processing key.
     pub id: i64,
+    /// The object Fink indexes the alert by (ZTF `objectId` / LSST
+    /// `diaObjectId`); see [`crate::survey`].
     pub object_id: String,
     pub position: i32,
     pub mjd_tt: f64,
@@ -187,6 +191,8 @@ pub struct ObservationRow {
     pub mag_err: f64,
     pub filter: i16,
     pub mpc_code_obs: String,
+    /// The alert's survey (`observations.survey`).
+    pub survey: Survey,
     /// Observatory-longitude-aware observation night bucket, pre-computed at
     /// ingestion (`observations.night_id`) — used by the ADES export to
     /// detect nights with a single observation ("singleton" nights, which
@@ -194,8 +200,10 @@ pub struct ObservationRow {
     pub night_id: i64,
 }
 
-/// Resolves a lineage's best branch (highest `cumulative_llr`, NaN/Infinity
-/// treated as the lowest possible value so a corrupted value can never win).
+/// Resolves a lineage's best branch: the highest
+/// `fink_fat_ranked_llr(cumulative_llr)` (non-finite values count as 0, see
+/// that SQL function), the lowest `branch_id` on a tie — the rule of the
+/// engine's `best_branch` module, also behind `lineage_overview`.
 /// Bind `$1 = lineage_designation`; returns at most one row, `branch_id`.
 /// Shared verbatim by `fink-fat-explorer::orbit_fit::run::resolve_best_branch_id`
 /// (async `sqlx`) and the `fink-fat submit` CLI (synchronous `postgres`), so
@@ -204,14 +212,7 @@ pub const RESOLVE_BEST_BRANCH_QUERY: &str = "
     SELECT branch_id
     FROM branches
     WHERE lineage_designation = $1
-    ORDER BY (
-        CASE
-            WHEN cumulative_llr = 'NaN'::double precision THEN 0
-            WHEN cumulative_llr = 'Infinity'::double precision THEN 0
-            WHEN cumulative_llr = '-Infinity'::double precision THEN 0
-            ELSE cumulative_llr
-        END
-    ) DESC
+    ORDER BY fink_fat_ranked_llr(cumulative_llr) DESC, branch_id
     LIMIT 1
 ";
 
@@ -221,7 +222,7 @@ pub const RESOLVE_BEST_BRANCH_QUERY: &str = "
 /// (async `sqlx`) and the `fink-fat submit` CLI (synchronous `postgres`).
 pub const FETCH_BRANCH_OBSERVATIONS_QUERY: &str = "
     SELECT o.id, o.object_id, bo.position, o.mjd_tt, o.ra, o.ra_err, o.dec, o.dec_err,
-           o.magnitude, o.mag_err, o.filter, o.mpc_code_obs, o.night_id
+           o.magnitude, o.mag_err, o.filter, o.mpc_code_obs, o.survey, o.night_id
     FROM branch_observations bo
     JOIN observations o ON o.id = bo.obs_id
     WHERE bo.branch_id = $1
@@ -361,7 +362,8 @@ mod tests {
             magnitude: 19.0,
             mag_err: 0.1,
             filter: 2,
-            mpc_code_obs: "I41".to_string(),
+            mpc_code_obs: Survey::Ztf.mpc_code().to_string(),
+            survey: Survey::Ztf,
             night_id: 0,
         }
     }

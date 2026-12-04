@@ -6,15 +6,15 @@ MPC Check Near-Duplicates (CND) checks of a lineage's observations, on demand or
 
 ## Columns
 
-| Name                    | Type                     | Default | Nullable | Children | Parents                               | Comment                                                                                      |
-| ----------------------- | ------------------------ | ------- | -------- | -------- | ------------------------------------- | -------------------------------------------------------------------------------------------- |
-| id                      | bigint                   |         | false    |          |                                       | Identifier of the check.                                                                     |
-| lineage_designation     | text                     |         | false    |          |                                       | Lineage checked (branches.lineage_designation, by value).                                    |
-| branch_id               | bigint                   |         | true     |          | [public.branches](public.branches.md) | Branch checked (branches.branch_id, by value); NULL for older rows.                          |
-| queried_at              | timestamp with time zone | now()   | false    |          |                                       | When the check ran.                                                                          |
-| time_separation_s       | double precision         |         | false    |          |                                       | Time tolerance of the near-duplicate search, seconds.                                        |
-| angle_separation_arcsec | double precision         |         | false    |          |                                       | Angular tolerance of the near-duplicate search, arcsec.                                      |
-| hits                    | jsonb                    |         | false    |          |                                       | Observations with at least one MPC near-duplicate, as a JSON array of CndHit ([] when none). |
+| Name                    | Type                     | Default | Nullable | Children | Parents                               | Comment                                                                                                                                            |
+| ----------------------- | ------------------------ | ------- | -------- | -------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id                      | bigint                   |         | false    |          |                                       | Identifier of the check.                                                                                                                           |
+| lineage_designation     | text                     |         | false    |          |                                       | Lineage checked (branches.lineage_designation, by value).                                                                                          |
+| branch_id               | bigint                   |         | true     |          | [public.branches](public.branches.md) | Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`). |
+| queried_at              | timestamp with time zone | now()   | false    |          |                                       | When the check ran.                                                                                                                                |
+| time_separation_s       | double precision         |         | false    |          |                                       | Time tolerance of the near-duplicate search, seconds.                                                                                              |
+| angle_separation_arcsec | double precision         |         | false    |          |                                       | Angular tolerance of the near-duplicate search, arcsec.                                                                                            |
+| hits                    | jsonb                    |         | false    |          |                                       | Observations with at least one MPC near-duplicate, as a JSON array of CndHit ([] when none).                                                       |
 
 ## Constraints
 
@@ -45,7 +45,7 @@ erDiagram
 "public.cnd_queries" {
   bigint id "Identifier of the check."
   text lineage_designation "Lineage checked (branches.lineage_designation, by value)."
-  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows."
+  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone queried_at "When the check ran."
   double_precision time_separation_s "Time tolerance of the near-duplicate search, seconds."
   double_precision angle_separation_arcsec "Angular tolerance of the near-duplicate search, arcsec."

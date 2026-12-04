@@ -9,6 +9,8 @@
 # $FINK_FAT_DATABASE_URL and the Kafka password, if the account ever gets one, from
 # $FINK_FAT_KAFKA_PASSWORD; ff-ops writes both into the VM's .env.
 engine_config: /config/engine_config.yaml
+# Survey written to observations.survey; required, and LSST is the only value the stream accepts.
+survey: LSST
 ingest:
   error_model: LSST
 source:

@@ -434,6 +434,7 @@ mod tests {
             arrival,
             record: Some(AlertRecord {
                 dia_source_id: id,
+                dia_object_id: Some(id),
                 visit: 1,
                 midpoint_mjd_tai: 0.0,
                 ra_deg: 0.0,

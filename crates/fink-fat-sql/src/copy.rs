@@ -1,9 +1,9 @@
 //! `COPY ... FROM STDIN BINARY` into every table this crate loads, one
 //! function per table, plus the shared progress bar.
 //!
-//! Table names are unqualified, so the trajectory loaders write into the
-//! first schema of the `search_path` (`public` for `convert`, the staging
-//! schema for the nightly sync, see [`crate::night_sync`]). The two loaders
+//! The trajectory loaders write into the tables of their fixed names,
+//! shared by `convert` and the nightly sync (see [`crate::night_sync`]).
+//! The two loaders
 //! the streaming pipeline also uses for incremental inserts
 //! ([`copy_observations`], [`copy_archived_trajectories`]) take the target
 //! table as an argument, so they can fill a temporary table first (see
@@ -109,7 +109,7 @@ pub fn copy_observations(
     pb.println(format!("Copying {} rows into {table}...", rows.len()));
     let sink = transaction.copy_in(&format!(
         "COPY {table} (id, night_id, object_id, magnitude, mag_err, filter, \
-         mpc_code_obs, ra, ra_err, dec, dec_err, mjd_tt) FROM STDIN BINARY"
+         mpc_code_obs, ra, ra_err, dec, dec_err, mjd_tt, survey) FROM STDIN BINARY"
     ))?;
     let mut writer = BinaryCopyInWriter::new(
         sink,
@@ -126,6 +126,7 @@ pub fn copy_observations(
             Type::FLOAT8,
             Type::FLOAT8,
             Type::FLOAT8,
+            Type::TEXT,
         ],
     );
     for row in rows {
@@ -142,6 +143,7 @@ pub fn copy_observations(
             &row.dec,
             &row.dec_err,
             &row.mjd_tt,
+            &row.survey.as_str(),
         ])?;
         pb.inc(1);
     }

@@ -43,7 +43,8 @@ const KNOWN_OBJECTS_QUERY: &str =
 /// each with the best branch of its lineage. The best branch uses the same
 /// ordering as
 /// [`resolve_best_branch_id`](crate::orbit_fit::run::resolve_best_branch_id):
-/// `NaN`/`±Infinity` LLRs count as 0, ties broken by lowest `branch_id`.
+/// `fink_fat_ranked_llr` (`NaN`/`±Infinity` LLRs count as 0), ties broken by
+/// lowest `branch_id`.
 #[cfg(feature = "server")]
 const MATCHING_BRANCHES_QUERY: &str = "
     SELECT m.object_id, b.lineage_id, b.lineage_designation, b.branch_id,
@@ -59,14 +60,7 @@ const MATCHING_BRANCHES_QUERY: &str = "
         SELECT b2.branch_id
         FROM branches b2
         WHERE b2.lineage_designation = b.lineage_designation
-        ORDER BY (
-            CASE
-                WHEN b2.cumulative_llr = 'NaN'::double precision THEN 0
-                WHEN b2.cumulative_llr = 'Infinity'::double precision THEN 0
-                WHEN b2.cumulative_llr = '-Infinity'::double precision THEN 0
-                ELSE b2.cumulative_llr
-            END
-        ) DESC, b2.branch_id
+        ORDER BY fink_fat_ranked_llr(b2.cumulative_llr) DESC, b2.branch_id
         LIMIT 1
     ) best";
 
@@ -281,6 +275,11 @@ pub async fn reverse_search_alerts(
     let response = fetch_lineages_for_objects(pool, object_ids).await?;
     Ok(Json(response))
 }
+
+/// Reverse search against a real Postgres (see the module doc).
+#[cfg(all(test, feature = "server"))]
+#[path = "reverse_search_db_tests.rs"]
+mod db_tests;
 
 #[cfg(test)]
 mod path_tests {

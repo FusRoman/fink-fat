@@ -1,10 +1,12 @@
-//! Row shapes for every table [`crate::write_bulk_tables`] bulk-loads.
+//! Row shapes for every table [`crate::write_bulk_tables`] bulk-loads, and
+//! for `lineage_status` ([`crate::lifecycle`]).
 //!
 //! Plain data only — no I/O, no Postgres types. One struct per table, built
 //! by [`crate::build`] from a [`fink_fat_engine::topocentric_kf::branching::BranchCollection`]
 //! (or, for [`ObservationRow`], by the caller from its alerts) and consumed
 //! by [`crate::copy`]'s `COPY ... FROM STDIN BINARY` writers.
 
+use fink_fat_ades::survey::Survey;
 use fink_fat_engine::topocentric_kf::single_kalman::KFStateSnapshot;
 
 /// Columns shared by the `kf_state` and `archived_trajectories` tables,
@@ -208,11 +210,14 @@ pub struct ArchivedRow {
 /// inserted yet (its SQL outbox).
 #[derive(Debug, Clone, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ObservationRow {
-    /// Primary key: the alert id (ZTF candid / LSST `diaSourceId`).
+    /// Primary key: the source id (ZTF `candid` / LSST `diaSourceId`), the
+    /// processing key every other table refers to.
     pub id: i64,
     /// Night the observation belongs to.
     pub night_id: i64,
-    /// Survey object identifier (ZTF `objectId`; synthesized from `id` for LSST).
+    /// The object Fink indexes the alert by (ZTF `objectId` / LSST
+    /// `diaObjectId`, as text): the bridge to Fink only, never a processing
+    /// key.
     pub object_id: String,
     /// Apparent magnitude.
     pub magnitude: f64,
@@ -232,4 +237,78 @@ pub struct ObservationRow {
     pub dec_err: f64,
     /// Epoch, MJD (TT).
     pub mjd_tt: f64,
+    /// The alert's survey, stored as its [`Survey::as_str`] name.
+    pub survey: Survey,
+}
+
+/// One row of `lineage_status`: the lifecycle of one lineage present in the
+/// trajectory tables (see [`crate::lifecycle`]). Compared field by field to
+/// what the table holds, hence `PartialEq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageStatusRow {
+    /// Primary key: the lineage's designation.
+    pub lineage_designation: String,
+    /// Engine id of the lineage.
+    pub lineage_id: i64,
+    /// `active` or `trashed`.
+    pub status: String,
+    /// `seed`, `young` or `protected`
+    /// ([`LineageClass::as_str`](fink_fat_engine::topocentric_kf::branching::LineageClass::as_str)).
+    pub class: String,
+    /// Night the lineage went to the trash; `None` when active or unnamed.
+    pub trashed_at_night: Option<i64>,
+    /// Why it went to the trash
+    /// ([`StaleReason::as_str`](fink_fat_engine::topocentric_kf::branching::StaleReason::as_str));
+    /// `None` when active.
+    pub trash_reason: Option<String>,
+    /// Whether an admin ever reactivated it.
+    pub reactivated: bool,
+    /// Night of the last reactivation; `None` when never, or unnamed.
+    pub reactivated_at_night: Option<i64>,
+}
+
+/// One row of `night_summary`: what happened during one published night
+/// (see [`crate::nights`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NightSummaryRow {
+    /// Primary key: the night (MJD of its dayObs).
+    pub night_id: i64,
+    /// Alerts received; the sum of the six fates below.
+    pub n_received: i64,
+    /// Alerts accepted into the night.
+    pub n_accepted: i64,
+    /// Alerts without a source object, out of scope.
+    pub n_rejected_no_object: i64,
+    /// Alerts failing a quality cut.
+    pub n_rejected_cut: i64,
+    /// Alerts that could not be converted.
+    pub n_rejected_unconvertible: i64,
+    /// Alerts already accepted during the night.
+    pub n_rejected_duplicate: i64,
+    /// Alerts of a night already closed.
+    pub n_late: i64,
+    /// Visits advanced.
+    pub n_visits: i64,
+    /// Existing lineages extended during the night.
+    pub n_lineages_updated: i64,
+    /// Lineages seeded during the night.
+    pub n_new_lineages: i64,
+    /// Protected lineages trashed at the close.
+    pub n_trashed: i64,
+    /// Trashed lineages reactivated at the opening.
+    pub n_reactivated: i64,
+}
+
+/// One row of `night_lineage_updates`: a lineage a night extended or
+/// seeded (see [`crate::nights`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NightLineageUpdateRow {
+    /// The night (MJD of its dayObs).
+    pub night_id: i64,
+    /// Engine id of the lineage.
+    pub lineage_id: i64,
+    /// The lineage's designation.
+    pub lineage_designation: String,
+    /// Seeded during the night (`true`) or extended (`false`).
+    pub is_new: bool,
 }

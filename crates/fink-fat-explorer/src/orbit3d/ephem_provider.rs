@@ -41,7 +41,7 @@ use crate::orbit3d::types::{Body3D, BodyKind};
 /// planets and Pluto come from the primary `DE440` kernel, Ceres/Pallas/
 /// Vesta from the supplementary `codes_300ast_20100725.bsp` kernel
 /// [`crate::get_kalman_context`] already loads
-/// (`EphemState::new`/`with_main_belt_asteroids`). Other large Kuiper-belt
+/// (`fink_fat_io::ephem::load_jpl`). Other large Kuiper-belt
 /// objects (Eris, Haumea, Makemake, ...) are **not** covered by either
 /// kernel and are intentionally left out rather than approximated — adding
 /// them would need a separate dwarf-planet SPK kernel, left as a follow-up.

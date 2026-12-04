@@ -4,10 +4,13 @@
 //! at [`EngineConfig`]. Loading and validating a configuration file is a
 //! three-stage pipeline:
 //!
-//! 1. **Load / merge** — [`EngineConfig::load_engine_config_validated`] builds a
-//!    `config::Config` from the YAML file at the given path, overlaid by
-//!    `FINK_FAT__`-prefixed environment variables (nested separator `__`),
-//!    and deserializes the result into [`EngineConfig`]. There is
+//! 1. **Parse / merge** — [`EngineConfig::from_yaml_and_env`] builds a
+//!    `config::Config` from YAML text, overlaid by `FINK_FAT__`-prefixed
+//!    environment variables (nested separator `__`) given as `(name, value)`
+//!    pairs, and deserializes the result into [`EngineConfig`]. Nothing is
+//!    read from the file system or the process environment here:
+//!    `fink_fat_io::config::load_engine_config` reads the file and the
+//!    environment and calls it. There is
 //!    deliberately no separate "Rust defaults" source merged in ahead of the
 //!    YAML file — see that function's doc for why (short version: `config`
 //!    merges nested tables key-by-key, which breaks overriding
@@ -34,6 +37,8 @@
 //! - [`grid_population`]: the `(ρ, ρ̇)` admissible-region seeding grid and
 //!   its dynamical population priors.
 //! - [`night_advance_params`]: tuning for advancing all banks by one night.
+//! - [`lifecycle_config`]: which lineages are protected (moved to the trash
+//!   instead of being dropped when stale).
 //! - [`log_level`]: the engine's tracing verbosity setting.
 //! - [`error`]: the error types returned by the load/validate pipeline.
 //! - [`units`]: human-friendly YAML unit parsing shared by the fields above
@@ -45,6 +50,7 @@ pub mod grid_population;
 pub mod hypothesis_cap;
 pub mod kalman_context;
 pub mod kf_bank_config;
+pub mod lifecycle_config;
 pub mod log_level;
 pub mod main_config;
 pub mod night_advance_params;
