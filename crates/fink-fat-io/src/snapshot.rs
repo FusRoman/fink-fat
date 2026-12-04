@@ -229,6 +229,8 @@ mod tests {
             },
             last_closed_night_id: Some(60_312),
             run_id: Some(RunId(0xfeed)),
+            trashed: Vec::new(),
+            pending_command_outcomes: Vec::new(),
         }
     }
 

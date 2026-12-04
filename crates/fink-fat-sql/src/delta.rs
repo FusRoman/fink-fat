@@ -92,14 +92,16 @@ impl<T> NightDelta<'_, T> {
 /// # Arguments
 ///
 /// * `db` — see [`DbBranchIndex`].
-/// * `branches` — the engine's live branches (`BranchCollection::branches`).
+/// * `branches` — every branch the tables must hold: the engine's live
+///   branches and its trashed lineages'
+///   (`BranchCollection::published_branches`).
 ///
 /// # Returns
 ///
 /// The [`NightDelta`], see [`diff_branches`].
-pub fn night_delta<'c, 's, 'b>(
+pub fn night_delta<'c, 's: 'c, 'b: 'c>(
     db: &DbBranchIndex,
-    branches: &'c [Branch<'s, 'b>],
+    branches: impl IntoIterator<Item = &'c Branch<'s, 'b>>,
 ) -> NightDelta<'c, Branch<'s, 'b>> {
     diff_branches(db, branches, |branch| {
         (branch.branch_id as i64, AncestorFields::of(branch))
@@ -119,14 +121,14 @@ pub fn night_delta<'c, 's, 'b>(
 /// The [`NightDelta`]. A `branch_id` present twice in `branches` (a corrupt
 /// snapshot) is listed twice in `created` when absent from `db`; inserting
 /// it then fails on the primary key, as a full load would.
-pub fn diff_branches<'c, T>(
+pub fn diff_branches<'c, T: 'c>(
     db: &DbBranchIndex,
-    branches: &'c [T],
+    branches: impl IntoIterator<Item = &'c T>,
     key: impl Fn(&T) -> (i64, AncestorFields),
 ) -> NightDelta<'c, T> {
     let mut created = Vec::new();
     let mut mutated = Vec::new();
-    let mut live = HashSet::with_capacity(branches.len());
+    let mut live = HashSet::with_capacity(db.len());
     for branch in branches {
         let (branch_id, fields) = key(branch);
         live.insert(branch_id);
@@ -152,9 +154,11 @@ pub fn diff_branches<'c, T>(
 
 /// Number of distinct lineages among `branches` (recorded with every sync,
 /// see [`crate::sync_state::SyncRecord`]).
-pub fn lineage_count(branches: &[Branch]) -> usize {
+pub fn lineage_count<'c, 's: 'c, 'b: 'c>(
+    branches: impl IntoIterator<Item = &'c Branch<'s, 'b>>,
+) -> usize {
     branches
-        .iter()
+        .into_iter()
         .map(|branch| branch.lineage_id)
         .collect::<HashSet<_>>()
         .len()

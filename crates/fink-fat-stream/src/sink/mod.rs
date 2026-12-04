@@ -7,7 +7,8 @@
 //! |------|------|-----|
 //! | accepted alerts → `observations` | every source batch | queued in the [`SqlOutbox`], [flushed](SqlSink::flush) idempotently when Postgres is reachable |
 //! | archived trajectories → `archived_trajectories` | every night close | same queue |
-//! | live branches → the 6 trajectory tables | every night close | [`SqlSink::sync_night`]: delta, or full rewrite / reset on request ([`fink_fat_sql::night_sync`]) |
+//! | live and trashed branches → the 6 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands` | every night close | [`SqlSink::sync_night`]: delta, or full rewrite / reset on request ([`fink_fat_sql::night_sync`]) |
+//! | pending admin commands ← `lineage_admin_commands` | every night open | [`SqlSink::fetch_admin_commands`], best effort |
 //!
 //! # Never blocking the tracker
 //!
@@ -62,12 +63,16 @@ pub mod rows;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use fink_fat_engine::topocentric_kf::branching::{ArchivedTrajectory, Branch, BranchCollection};
+use fink_fat_engine::{
+    engine_config::lifecycle_config::LifecycleConfig,
+    topocentric_kf::branching::{AdminCommand, ArchivedTrajectory, Branch, BranchCollection},
+};
 use fink_fat_io::archive;
 use fink_fat_sql::{
     SqlError,
     build::{TrajectoryRows, build_archived_rows, referenced_obs_ids},
     delta, incremental,
+    lifecycle::{self, LifecycleSync},
     night_sync::{self, DeltaCounts},
     rows::ObservationRow,
     schema,
@@ -335,13 +340,23 @@ impl SqlSink {
     /// Blocks for the duration of the sync (minutes at LSST scale for a full
     /// rewrite): called at a night close, when no alert is expected.
     ///
+    /// Every write also brings `lineage_status` to the collection's lineage
+    /// classes and trash, and records the outcomes of the admin commands
+    /// the engine applied ([`lifecycle::write_lifecycle`]), in the same
+    /// transaction.
+    ///
     /// # Arguments
     /// * `collection` – The state to publish, with its last closed night.
+    /// * `lifecycle_config` – The lineage class thresholds.
     ///
     /// # Returns
     /// The outcome; Postgres failures are in [`SyncOutcome::Failed`], never
     /// an error.
-    pub fn sync_night(&mut self, collection: &BranchCollection<'_, '_>) -> SyncOutcome {
+    pub fn sync_night(
+        &mut self,
+        collection: &BranchCollection<'_, '_>,
+        lifecycle_config: &LifecycleConfig,
+    ) -> SyncOutcome {
         let Some(night_id) = collection.last_closed_night_id else {
             return SyncOutcome::UpToDate;
         };
@@ -354,6 +369,7 @@ impl SqlSink {
                 sync_collection(
                     client,
                     collection,
+                    lifecycle_config,
                     i64::from(night_id.0),
                     &self.archive_path,
                 )
@@ -370,6 +386,26 @@ impl SqlSink {
                 SyncOutcome::Failed(failure)
             }
         }
+    }
+
+    /// The pending admin commands on trashed lineages
+    /// ([`lifecycle::fetch_pending_commands`]), read when a night opens so
+    /// the engine applies them before its first visit.
+    ///
+    /// Best effort, like every database access of the sink: one attempt,
+    /// the connection opened if needed. A command not read now stays
+    /// pending and is read at the next night's opening.
+    ///
+    /// # Errors
+    /// [`SinkFailure`] when Postgres is unreachable or refuses the query
+    /// (the connection is dropped, reopened at the next access).
+    pub fn fetch_admin_commands(&mut self) -> std::result::Result<Vec<AdminCommand>, SinkFailure> {
+        let fetched = connect_if_needed(&mut self.client, &self.url, &self.config)
+            .and_then(|client| Ok(lifecycle::fetch_pending_commands(client)?));
+        if fetched.is_err() {
+            self.client = None;
+        }
+        fetched
     }
 }
 
@@ -426,6 +462,7 @@ fn insert_pending(
 fn sync_collection(
     client: &mut Client,
     collection: &BranchCollection<'_, '_>,
+    lifecycle_config: &LifecycleConfig,
     night_id: i64,
     archive_path: &Utf8Path,
 ) -> std::result::Result<Option<(SyncKind, usize)>, SinkFailure> {
@@ -434,38 +471,42 @@ fn sync_collection(
         ids: collection.ids,
     };
     let state = sync_state::read_sync_state(client)?;
+    let published: Vec<&Branch> = collection.published_branches().collect();
     let record = SyncRecord {
         last_synced_night: Some(night_id),
-        n_branches: collection.branches.len() as i64,
-        n_lineages: delta::lineage_count(&collection.branches) as i64,
+        n_branches: published.len() as i64,
+        n_lineages: delta::lineage_count(published.iter().copied()) as i64,
         run: Some(run),
     };
+    let lifecycle = || LifecycleSync::of(collection, lifecycle_config);
     let kind = match sync_state::plan_sync(state.as_ref(), &EngineMark { run, night_id }) {
         SyncPlan::UpToDate => return Ok(None),
         SyncPlan::Diverged(divergence) => return Err(SinkFailure::Diverged(divergence)),
         SyncPlan::Delta => {
             let index = night_sync::read_branch_index(client)?;
-            let delta = delta::night_delta(&index, &collection.branches);
+            let delta = delta::night_delta(&index, published.iter().copied());
             let rows = build_rows(client, &delta.created)?;
             SyncKind::Delta(night_sync::apply_night_delta(
-                client, &delta, &rows, &record,
+                client,
+                &delta,
+                &rows,
+                &lifecycle(),
+                &record,
             )?)
         }
         SyncPlan::Full => {
-            let branches: Vec<&Branch> = collection.branches.iter().collect();
-            let rows = build_rows(client, &branches)?;
-            night_sync::rewrite_trajectory_tables(client, &rows, &record)?;
+            let rows = build_rows(client, &published)?;
+            night_sync::rewrite_trajectory_tables(client, &rows, &lifecycle(), &record)?;
             SyncKind::Full
         }
         SyncPlan::Reset => {
-            let branches: Vec<&Branch> = collection.branches.iter().collect();
-            let rows = build_rows(client, &branches)?;
+            let rows = build_rows(client, &published)?;
             let archived = build_archived_rows(&archive::read_log(archive_path)?);
-            night_sync::reset_to_run(client, &rows, &archived, &record)?;
+            night_sync::reset_to_run(client, &rows, &archived, &lifecycle(), &record)?;
             SyncKind::Reset
         }
     };
-    Ok(Some((kind, collection.branches.len())))
+    Ok(Some((kind, published.len())))
 }
 
 /// The trajectory-table rows of `branches`, their statistics computed from

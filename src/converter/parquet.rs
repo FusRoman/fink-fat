@@ -139,20 +139,16 @@ impl KfStateColumns {
 /// described in [`BranchCollectionDataFrames`], ready to be persisted (e.g.
 /// to Parquet) independently of `fink-fat-engine`, which deliberately does
 /// not depend on Polars.
+///
+/// Like the SQL export, the branch tables hold the live branches and the
+/// trashed lineages' ([`BranchCollection::published_branches`]).
 pub fn to_dataframes(
     branch_collection: &BranchCollection,
 ) -> Result<BranchCollectionDataFrames, PolarsError> {
-    let n_branches = branch_collection.branches.len();
-    let n_track_id_rows: usize = branch_collection
-        .branches
-        .iter()
-        .map(|b| b.bank.track_ids().len())
-        .sum();
-    let n_hypotheses: usize = branch_collection
-        .branches
-        .iter()
-        .map(|b| b.bank.hypotheses().len())
-        .sum();
+    let published: Vec<_> = branch_collection.published_branches().collect();
+    let n_branches = published.len();
+    let n_track_id_rows: usize = published.iter().map(|b| b.bank.track_ids().len()).sum();
+    let n_hypotheses: usize = published.iter().map(|b| b.bank.hypotheses().len()).sum();
     let n_archived = branch_collection.archived.len();
 
     // `branches`
@@ -191,7 +187,7 @@ pub fn to_dataframes(
 
     let mut next_hypothesis_id: u64 = 0;
 
-    for branch in &branch_collection.branches {
+    for branch in published {
         branch_id.push(branch.branch_id);
         lineage_id.push(branch.lineage_id);
         parent_branch_id.push(branch.parent_branch_id);

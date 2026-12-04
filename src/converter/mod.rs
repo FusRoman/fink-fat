@@ -56,7 +56,12 @@ pub fn convert(
                 )
             })?;
             let observation_rows = read_observation_rows(&path_observation)?;
-            fink_fat_sql::write_bulk_tables(&collection, &observation_rows, &database_url)?;
+            fink_fat_sql::write_bulk_tables(
+                &collection,
+                &engine_config.lifecycle,
+                &observation_rows,
+                &database_url,
+            )?;
         }
     }
 

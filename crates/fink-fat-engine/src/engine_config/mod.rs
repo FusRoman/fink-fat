@@ -37,6 +37,8 @@
 //! - [`grid_population`]: the `(ρ, ρ̇)` admissible-region seeding grid and
 //!   its dynamical population priors.
 //! - [`night_advance_params`]: tuning for advancing all banks by one night.
+//! - [`lifecycle_config`]: which lineages are protected (moved to the trash
+//!   instead of being dropped when stale).
 //! - [`log_level`]: the engine's tracing verbosity setting.
 //! - [`error`]: the error types returned by the load/validate pipeline.
 //! - [`units`]: human-friendly YAML unit parsing shared by the fields above
@@ -48,6 +50,7 @@ pub mod grid_population;
 pub mod hypothesis_cap;
 pub mod kalman_context;
 pub mod kf_bank_config;
+pub mod lifecycle_config;
 pub mod log_level;
 pub mod main_config;
 pub mod night_advance_params;

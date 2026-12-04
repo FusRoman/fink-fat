@@ -13,14 +13,18 @@ use std::sync::{Mutex, MutexGuard};
 
 use camino::Utf8Path;
 use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
+    engine_config::{
+        EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
+    },
     topocentric_kf::branching::{Branch, BranchCollection},
 };
 use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::{
     Survey,
     build::{TrajectoryRows, referenced_obs_ids},
-    delta, night_sync,
+    delta,
+    lifecycle::LifecycleSync,
+    night_sync,
     rows::ObservationRow,
     sync_state::{self, RunPosition, SyncRecord, SyncState},
     write_bulk_tables,
@@ -63,8 +67,8 @@ pub const TRAJECTORY_TABLES: [&str; 6] = [
     "branch_best_state",
 ];
 
-/// The 8 tables both the stream and `convert` load, in a fixed order.
-pub const TABLES: [&str; 8] = [
+/// The 9 tables both the stream and `convert` load, in a fixed order.
+pub const TABLES: [&str; 9] = [
     "observations",
     "branches",
     "kf_bank",
@@ -73,7 +77,14 @@ pub const TABLES: [&str; 8] = [
     "kf_state",
     "branch_best_state",
     "archived_trajectories",
+    "lineage_status",
 ];
+
+/// Lineage class thresholds of the fixtures: their engine configurations
+/// keep the default `lifecycle` section.
+pub fn lifecycle() -> LifecycleConfig {
+    LifecycleConfig::default()
+}
 
 /// A connection to the test database.
 pub fn connect() -> Client {
@@ -89,7 +100,8 @@ pub fn reset_database(client: &mut Client) {
             "DROP SCHEMA IF EXISTS fink_fat_staging, fink_fat_retired CASCADE;
              DROP TABLE IF EXISTS branch_best_state, kf_state, hypotheses, branch_observations,
                  kf_bank, branches, archived_trajectories, observations, fink_fat_sync_state,
-                 orbit_fit_failures, skybot_obs_status, refinery_schema_history
+                 orbit_fit_failures, skybot_obs_status, lineage_status,
+                 lineage_admin_commands, refinery_schema_history
                  CASCADE;",
         )
         .expect("reset the test database");
@@ -156,7 +168,7 @@ pub fn trajectory_digests(client: &mut impl GenericClient) -> Vec<(i64, String)>
         .collect()
 }
 
-/// [`digest`] of each of the 8 loaded tables, in [`TABLES`] order.
+/// [`digest`] of each of the 9 loaded tables, in [`TABLES`] order.
 pub fn table_digests(client: &mut impl GenericClient) -> Vec<(i64, String)> {
     TABLES.iter().map(|table| digest(client, table)).collect()
 }
@@ -227,7 +239,7 @@ pub fn final_collection<'a>(
     collection
 }
 
-/// Check that the 8 tables hold exactly what `convert` loads from
+/// Check that the 9 tables hold exactly what `convert` loads from
 /// `collection` and the observations already in the database — then leave
 /// them as `convert` loaded them.
 pub fn assert_tables_match_convert(
@@ -235,9 +247,21 @@ pub fn assert_tables_match_convert(
     collection: &BranchCollection<'_, '_>,
     what: &str,
 ) {
+    assert_tables_match_convert_with(client, collection, &lifecycle(), what);
+}
+
+/// [`assert_tables_match_convert`] for an engine configured with the class
+/// thresholds `lifecycle_config`.
+pub fn assert_tables_match_convert_with(
+    client: &mut Client,
+    collection: &BranchCollection<'_, '_>,
+    lifecycle_config: &LifecycleConfig,
+    what: &str,
+) {
     let published = table_digests(client);
     let observations = observation_rows(client);
-    write_bulk_tables(collection, &observations, &database_url()).expect("convert");
+    write_bulk_tables(collection, lifecycle_config, &observations, &database_url())
+        .expect("convert");
     let converted = table_digests(client);
     for ((table, published), converted) in TABLES.iter().zip(&published).zip(&converted) {
         assert_eq!(published, converted, "table {table}: {what} vs convert");
@@ -284,10 +308,16 @@ pub fn run_position(collection: &BranchCollection<'_, '_>) -> RunPosition {
 pub fn sync_record_of(collection: &BranchCollection<'_, '_>) -> SyncRecord {
     SyncRecord {
         last_synced_night: collection.last_closed_night_id.map(|n| i64::from(n.0)),
-        n_branches: collection.branches.len() as i64,
-        n_lineages: delta::lineage_count(&collection.branches) as i64,
+        n_branches: collection.published_branches().count() as i64,
+        n_lineages: delta::lineage_count(collection.published_branches()) as i64,
         run: Some(run_position(collection)),
     }
+}
+
+/// The lineage-lifecycle writes of a sync of `collection` (see
+/// [`lifecycle`]).
+pub fn lifecycle_sync_of(collection: &BranchCollection<'_, '_>) -> LifecycleSync {
+    LifecycleSync::of(collection, &lifecycle())
 }
 
 /// The trajectory-table rows of `branches`, their statistics computed from
@@ -313,7 +343,7 @@ pub fn open_sink(config: &EngineConfig) -> SqlSink {
 
 /// Sync `collection` through `sink`; how it was synced.
 pub fn sync(sink: &mut SqlSink, collection: &BranchCollection<'_, '_>) -> SyncKind {
-    match sink.sync_night(collection) {
+    match sink.sync_night(collection, &lifecycle()) {
         SyncOutcome::Synced { kind, .. } => kind,
         other => panic!("expected a sync, got {other:?}"),
     }

@@ -5,6 +5,8 @@
 //! | Variant | Level | When |
 //! |---------|-------|------|
 //! | [`StreamEvent::NightOpened`] | INFO | a night opens |
+//! | [`StreamEvent::AdminCommandsApplied`] | INFO | admin commands on trashed lineages were applied at a night's opening |
+//! | [`StreamEvent::AdminCommandsUnavailable`] | WARN | the pending admin commands could not be read; read again at the next opening |
 //! | [`StreamEvent::NightClosed`] | INFO | a night closes, with its summary |
 //! | [`StreamEvent::Recovered`] | INFO | start-up resumed an open night from the journal |
 //! | [`StreamEvent::JournalDiscarded`] | WARN | start-up found a journal of an already closed night |
@@ -24,6 +26,8 @@ use std::time::Duration;
 
 use photom::NightId;
 
+use fink_fat_engine::topocentric_kf::branching::AppliedCommand;
+
 use crate::{
     clock::CloseTrigger,
     ingest::Rejection,
@@ -36,6 +40,22 @@ pub enum StreamEvent<'a> {
     NightOpened {
         /// The night (MJD of its `dayObs`).
         night_id: NightId,
+    },
+    /// Admin commands on trashed lineages were applied at the opening of
+    /// a night (emitted only when there was some).
+    AdminCommandsApplied {
+        /// The night opened.
+        night_id: NightId,
+        /// Each command applied, with its outcome.
+        applied: &'a [AppliedCommand],
+    },
+    /// Reading the pending admin commands failed: none applied tonight,
+    /// they stay pending.
+    AdminCommandsUnavailable {
+        /// The night opened.
+        night_id: NightId,
+        /// Why.
+        failure: &'a SinkFailure,
     },
     /// A visit was folded into the open night.
     VisitAdvanced {
@@ -153,6 +173,23 @@ impl StreamEvent<'_> {
             Self::NightOpened { night_id } => {
                 tracing::info!(target: TARGET, %night_id, "night opened");
             }
+            Self::AdminCommandsApplied { night_id, applied } => {
+                for command in *applied {
+                    tracing::info!(
+                        target: TARGET,
+                        %night_id,
+                        command_id = command.command_id,
+                        outcome = command.outcome.as_str(),
+                        "admin command applied"
+                    );
+                }
+            }
+            Self::AdminCommandsUnavailable { night_id, failure } => tracing::warn!(
+                target: TARGET,
+                %night_id,
+                %failure,
+                "pending admin commands not read, left for the next night"
+            ),
             Self::VisitAdvanced {
                 visit,
                 n_observations,

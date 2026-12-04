@@ -29,7 +29,9 @@
 //! observations into distinct exposure epochs (§ [`visit`] — LSST cadence
 //! means a night is hundreds of epochs, not one), the per-visit branch/
 //! score/prune step for *existing* lineages (§ [`orchestrate`]), seeding
-//! *brand-new* lineages from unclaimed observations (§ [`discovery`]), and
+//! *brand-new* lineages from unclaimed observations (§ [`discovery`]), the
+//! lineage classes and the trash of stale protected lineages (§
+//! [`lifecycle`]), and
 //! [`BranchCollection`] (§ [`collection`]), the single entry point that ties
 //! both into fink-fat's night-after-night loop.
 //!
@@ -56,6 +58,7 @@ pub mod candidate_search;
 pub mod collection;
 pub mod detection_probability;
 pub mod discovery;
+pub mod lifecycle;
 pub mod llr_score;
 pub mod merge;
 pub mod night_session;
@@ -72,5 +75,10 @@ pub use collection::{
     SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotFormat, decode_snapshot, encode_snapshot_into,
     parse_snapshot_header, snapshot_header,
 };
+pub use lifecycle::{
+    AdminAction, AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, LineageClass,
+    TrashedLineage,
+};
 pub use night_session::{IdCounters, NightRefused, NightSession, VisitOutcome};
+pub use pruning::StaleReason;
 pub use run_id::RunId;

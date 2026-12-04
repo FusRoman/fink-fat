@@ -110,7 +110,8 @@ its source of truth:
 | --- | --- | --- |
 | accepted alerts → `observations` | every batch | queued in `sql_outbox.v2.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
 | archived trajectories → `archived_trajectories` | every night close | same queue |
-| live branches → the 6 trajectory tables | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README) |
+| live and trashed branches → the 6 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands` | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README) |
+| pending admin commands ← `lineage_admin_commands` | every night open | read, then applied by the engine before the night's first visit; if Postgres is unreachable, read again at the next opening |
 
 Postgres failures are logged and counted, never fatal:
 
@@ -120,6 +121,9 @@ Postgres failures are logged and counted, never fatal:
   On start-up, the driver publishes its snapshot if the database's
   `fink_fat_sync_state` is behind. Each sync compares the tables with the
   snapshot, so it also repairs whatever a failed one left;
+- the outcomes of the admin commands applied before a failed sync stay in
+  the snapshot until a sync records them: a command is applied once and
+  recorded once;
 - `fink-fat db resync` makes the next sync rewrite every row of the
   trajectory tables instead of applying a delta;
 - a sync from another tracking run than the one the tables hold (a storage

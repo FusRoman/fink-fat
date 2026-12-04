@@ -11,6 +11,7 @@ use crate::engine_config::{
     grid_population::GridConfig,
     kalman_context::KalmanContextConfig,
     kf_bank_config::KFBankConfig,
+    lifecycle_config::LifecycleConfig,
     log_level::LogLevel,
     night_advance_params::NightAdvanceParams,
     pair_config::PairConfig,
@@ -43,6 +44,8 @@ use crate::engine_config::{
 ///   ([`GridConfig`]).
 /// - `advance_params`: tuning for advancing all banks by one night
 ///   ([`NightAdvanceParams`]).
+/// - `lifecycle`: which lineages are protected from automatic removal
+///   ([`LifecycleConfig`]).
 /// - `healpix_depth`: HEALPix tessellation depth for spatial binning.
 /// - `time_binner_width`: time bin width for temporal binning.
 /// - `storage_path`: root directory for on-disk artifacts produced by the pipeline.
@@ -91,6 +94,10 @@ pub struct EngineConfig {
     /// Tuning parameters for advancing all hypothesis banks by one night.
     /// See [`NightAdvanceParams`].
     pub advance_params: NightAdvanceParams,
+
+    /// Lineage classes: which stale lineages go to the trash instead of
+    /// being archived or discarded by the engine. See [`LifecycleConfig`].
+    pub lifecycle: LifecycleConfig,
 
     /// Healpix depth used for spatial binning (nested representation).
     ///
@@ -208,6 +215,7 @@ impl Default for EngineConfig {
             merge_params: MergeParams::default(),
             seeding_grid_config: GridConfig::default(),
             advance_params: NightAdvanceParams::default(),
+            lifecycle: LifecycleConfig::default(),
             time_binner_width: 0.021, // ~30 min in days
             healpix_depth: 8,
             storage_path: "./storage".to_string(),
@@ -360,7 +368,8 @@ impl Validate for EngineConfig {
     /// - Every nested section, delegated to its own
     ///   [`Validate`] implementation and re-prefixed with the field name
     ///   (`pairs`, `triplets`, `kalman_shared_context`, `merge_params`,
-    ///   `kfbank_config`, `seeding_grid_config`, `advance_params`).
+    ///   `kfbank_config`, `seeding_grid_config`, `advance_params`,
+    ///   `lifecycle`).
     /// - `log_level`, `log_targets` and `log_retention_days` are not
     ///   validated here (`log_level` is checked by serde; the CLI resolves
     ///   `log_targets`).
@@ -437,6 +446,9 @@ impl Validate for EngineConfig {
         }
         if let Err(e) = self.advance_params.validate() {
             errors.extend(prefix_errors(e, "advance_params"));
+        }
+        if let Err(e) = self.lifecycle.validate() {
+            errors.extend(prefix_errors(e, "lifecycle"));
         }
 
         if errors.is_empty() {

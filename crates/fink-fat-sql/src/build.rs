@@ -218,8 +218,9 @@ impl TrajectoryRows {
     ///
     /// # Arguments
     ///
-    /// * `branch_collection` — the collection to convert (only `branches` is
-    ///   read).
+    /// * `branch_collection` — the collection to convert: its live branches
+    ///   and its trashed lineages'
+    ///   ([`BranchCollection::published_branches`]).
     /// * `obs_index` — see [`ObsIndex`].
     ///
     /// # Errors
@@ -230,7 +231,7 @@ impl TrajectoryRows {
         obs_index: &ObsIndex,
     ) -> Result<Self, SqlError> {
         Self::build_for(
-            &branch_collection.branches.iter().collect::<Vec<_>>(),
+            &branch_collection.published_branches().collect::<Vec<_>>(),
             obs_index,
         )
     }

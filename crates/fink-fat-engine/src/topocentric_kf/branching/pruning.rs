@@ -11,8 +11,14 @@ use std::hash::Hash;
 
 use ahash::AHashMap;
 
+use crate::engine_config::{
+    lifecycle_config::LifecycleConfig, night_advance_params::NightAdvanceParams,
+};
 use crate::topocentric_kf::branching::archive::ArchivedTrajectory;
 use crate::topocentric_kf::branching::branch::Branch;
+use crate::topocentric_kf::branching::lifecycle::{
+    LifecycleMark, LineageClass, TrashedLineage, classify_branch, classify_lineage,
+};
 
 use crate::logging::LogTarget;
 
@@ -36,6 +42,9 @@ pub enum PruningEvent {
         /// as an [`ArchivedTrajectory`] rather than discarded — see
         /// [`purge_stale_lineages`].
         n_lineages_archived: usize,
+        /// How many of `n_lineages_purged` were protected and moved to the
+        /// trash instead (see [`lifecycle`](super::lifecycle)).
+        n_lineages_trashed: usize,
     },
 }
 
@@ -65,8 +74,9 @@ impl PruningEvent {
                 n_after,
                 n_lineages_purged,
                 n_lineages_archived,
+                n_lineages_trashed,
             } => tracing::debug!(
-                target: PruningEvent::TARGET, n_before, n_after, n_lineages_purged, n_lineages_archived, "Stale lineage purge"
+                target: PruningEvent::TARGET, n_before, n_after, n_lineages_purged, n_lineages_archived, n_lineages_trashed, "Stale lineage purge"
             ),
         }
     }
@@ -175,13 +185,41 @@ pub fn apply_n_scan_pruning<'state_lf, 'bank_config>(
     survivors
 }
 
-/// Pure decision predicate for [`purge_stale_lineages`]: is this lineage a
-/// stale zombie that should be dropped?
+/// Which staleness test removed a lineage from the live set (see
+/// [`stale_reason`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum StaleReason {
+    /// Coasted at least `max_lineage_lifetime_nights` with its best
+    /// `cumulative_llr` at or below `stale_llr_floor`.
+    LowLlr,
+    /// Coasted at least `hard_stale_nights`, whatever its LLR.
+    HardAge,
+}
+
+impl StaleReason {
+    /// The reason as stored in `lineage_status.trash_reason`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LowLlr => "stale_low_llr",
+            Self::HardAge => "stale_hard_age",
+        }
+    }
+}
+
+/// Pure decision for [`purge_stale_lineages`]: is this lineage a stale
+/// zombie that should leave the live set, and by which test?
 ///
-/// True iff staleness pruning is enabled (`max_lifetime_nights != 0`), the
-/// lineage has coasted at least `max_lifetime_nights` nights without a real
-/// update (`age`), **and** its best branch's `best_llr` is not strictly above
-/// `stale_llr_floor`.
+/// Two tests, either one is enough:
+///
+/// * [`StaleReason::LowLlr`] — staleness pruning is enabled
+///   (`max_lifetime_nights != 0`), the lineage has coasted at least
+///   `max_lifetime_nights` nights without a real update (`age`), **and** its
+///   best branch's `best_llr` is not strictly above `stale_llr_floor`;
+/// * [`StaleReason::HardAge`] — `hard_stale_nights` is set (and not `0`) and
+///   `age` reached it, whatever the LLR.
+///
+/// When both fire, [`StaleReason::LowLlr`] is reported: the engine's own
+/// scoring condemned the lineage, the age alone would have too.
 ///
 /// The LLR test is written via `partial_cmp` (`!= Some(Greater)`) rather than
 /// `best_llr <= stale_llr_floor` on purpose: it treats a **non-finite** score
@@ -192,13 +230,13 @@ pub fn apply_n_scan_pruning<'state_lf, 'bank_config>(
 /// `NaN.partial_cmp(&floor)` is `None`, which is `!= Some(Greater)`, so they
 /// are pruned; `+inf` (a genuinely over-confident but finite-evidence
 /// lineage) compares `Greater` and is kept.
-pub(crate) fn lineage_is_stale(
+pub fn stale_reason(
     age: usize,
     best_llr: f64,
     max_lifetime_nights: usize,
     stale_llr_floor: f64,
     hard_stale_nights: Option<usize>,
-) -> bool {
+) -> Option<StaleReason> {
     let scored = max_lifetime_nights != 0
         && age >= max_lifetime_nights
         && best_llr.partial_cmp(&stale_llr_floor) != Some(std::cmp::Ordering::Greater);
@@ -210,7 +248,24 @@ pub(crate) fn lineage_is_stale(
     // criterion that cannot be biased against a population.
     let hard = hard_stale_nights.is_some_and(|limit| limit != 0 && age >= limit);
 
-    scored || hard
+    if scored {
+        Some(StaleReason::LowLlr)
+    } else if hard {
+        Some(StaleReason::HardAge)
+    } else {
+        None
+    }
+}
+
+/// What [`purge_stale_lineages`] did with the night's branches.
+pub struct StalePurge<'state_lf, 'bank_config> {
+    /// Branches still propagated.
+    pub survivors: Vec<Branch<'state_lf, 'bank_config>>,
+    /// Reconstructions of the stale seeds and young lineages credible enough
+    /// to keep.
+    pub archived: Vec<ArchivedTrajectory>,
+    /// The stale protected lineages, moved to the trash.
+    pub trashed: Vec<TrashedLineage<'state_lf, 'bank_config>>,
 }
 
 /// Stop propagating every lineage whose freshest branch hasn't consumed a
@@ -244,90 +299,118 @@ pub(crate) fn lineage_is_stale(
 /// removed ~52 000 contaminated reconstructions (the goal) but also erased
 /// 37 561 valid ones (pure collateral).
 ///
+/// # Protected lineages go to the trash
+///
+/// A stale lineage whose class is [`LineageClass::Protected`] (see
+/// [`classify_lineage`]) is neither archived nor discarded: its best
+/// protected branch, bank included, leaves as a [`TrashedLineage`], and only
+/// an admin command takes it out (see [`lifecycle`](super::lifecycle)). The
+/// best *protected* branch rather than the best overall, so that a
+/// reactivated lineage is still protected and goes back to the trash if it
+/// goes stale again.
+///
+/// # Staleness age
+///
+/// Counted from the freshest [`Branch::staleness_origin`] of the lineage:
+/// its last real update, or its reactivation when later.
+///
 /// # Arguments
 /// * `branches` – Live branches, already capped by [`cap_top_b_per_lineage`]
 ///   and [`apply_n_scan_pruning`].
-/// * `max_lifetime_nights` – Staleness threshold, in nights. `0` disables
-///   this pass entirely (every branch is kept, whatever its age) — the
-///   historical behavior, and the default.
-/// * `stale_llr_floor` – `cumulative_llr` ceiling a lineage's best branch
-///   must be at or below to be purged, once stale. Has no effect while
-///   `max_lifetime_nights == 0`.
-/// * `archive_min_real_updates` – Minimum real (non-null) observations a
-///   purged lineage must have consumed for its reconstruction to be archived
-///   rather than discarded. `0` archives every purged lineage.
-/// * `current_step` – Current night index.
+/// * `params` – Reads the staleness tests (`max_lineage_lifetime_nights`,
+///   `stale_llr_floor`, `hard_stale_nights`, see [`stale_reason`]) and
+///   `archive_min_real_updates`, the minimum real observations a purged
+///   seed or young lineage must have consumed to be archived rather than
+///   discarded. Both tests disabled turns this pass off.
+/// * `lifecycle` – Thresholds of the protected class.
+/// * `now` – Current night index and night, recorded on trashed lineages.
 ///
 /// # Returns
-/// `(survivors, archived)` — the branches still being propagated (every
-/// branch of a lineage within its lifetime budget or still LLR-plausible,
-/// unchanged), and the reconstructions of the lineages that just left.
+/// The [`StalePurge`]: the branches still propagated (every branch of a
+/// lineage not stale, unchanged), the archived reconstructions and the
+/// trashed lineages.
 pub fn purge_stale_lineages<'state_lf, 'bank_config>(
     branches: Vec<Branch<'state_lf, 'bank_config>>,
-    max_lifetime_nights: usize,
-    stale_llr_floor: f64,
-    hard_stale_nights: Option<usize>,
-    archive_min_real_updates: usize,
-    current_step: usize,
-) -> (
-    Vec<Branch<'state_lf, 'bank_config>>,
-    Vec<ArchivedTrajectory>,
-) {
+    params: &NightAdvanceParams,
+    lifecycle: &LifecycleConfig,
+    now: LifecycleMark,
+) -> StalePurge<'state_lf, 'bank_config> {
+    let max_lifetime_nights = params.max_lineage_lifetime_nights;
+    let hard_stale_nights = params.hard_stale_nights;
+    let current_step = now.step;
+    let mut purge = StalePurge {
+        survivors: Vec::new(),
+        archived: Vec::new(),
+        trashed: Vec::new(),
+    };
+
     // Both arms disabled: nothing can ever be stale.
     if max_lifetime_nights == 0 && hard_stale_nights.is_none_or(|n| n == 0) {
-        return (branches, Vec::new());
+        purge.survivors = branches;
+        return purge;
     }
 
     let n_before = branches.len();
     let by_lineage = group_in_first_seen_order(branches, |branch| branch.lineage_id);
-
     let mut n_lineages_purged = 0;
-    let mut archived: Vec<ArchivedTrajectory> = Vec::new();
-    let mut survivors: Vec<Branch<'state_lf, 'bank_config>> = Vec::new();
 
     for lineage_branches in by_lineage {
-        let freshest_update = lineage_branches
+        let freshest_origin = lineage_branches
             .iter()
-            .map(|b| b.last_real_update_step)
+            .map(Branch::staleness_origin)
             .max()
             .unwrap_or(0);
-        let age = current_step.saturating_sub(freshest_update);
+        let age = current_step.saturating_sub(freshest_origin);
 
         let best_llr = lineage_branches
             .iter()
             .map(|b| b.cumulative_llr)
             .fold(f64::NEG_INFINITY, f64::max);
 
-        if !lineage_is_stale(
+        let Some(reason) = stale_reason(
             age,
             best_llr,
             max_lifetime_nights,
-            stale_llr_floor,
+            params.stale_llr_floor,
             hard_stale_nights,
-        ) {
-            survivors.extend(lineage_branches);
+        ) else {
+            purge.survivors.extend(lineage_branches);
+            continue;
+        };
+
+        n_lineages_purged += 1;
+        if classify_lineage(&lineage_branches, lifecycle) == Some(LineageClass::Protected) {
+            let protected: Vec<_> = lineage_branches
+                .into_iter()
+                .filter(|branch| classify_branch(branch, lifecycle) == LineageClass::Protected)
+                .collect();
+            purge.trashed.push(TrashedLineage {
+                branch: best_by_cumulative_llr(protected),
+                trashed_at: now,
+                reason,
+            });
             continue;
         }
 
-        n_lineages_purged += 1;
         // Archive the same branch the staleness decision was taken on (the
         // lineage's best by `cumulative_llr`), so what gets reported is the
         // arc the engine itself judged most plausible.
         let best = best_by_cumulative_llr(lineage_branches);
-        if let Some(entry) = archive_entry(&best, archive_min_real_updates, current_step) {
-            archived.push(entry);
+        if let Some(entry) = archive_entry(&best, params.archive_min_real_updates, current_step) {
+            purge.archived.push(entry);
         }
     }
 
     PruningEvent::StaleLineagePurgeSummary {
         n_before,
-        n_after: survivors.len(),
+        n_after: purge.survivors.len(),
         n_lineages_purged,
-        n_lineages_archived: archived.len(),
+        n_lineages_archived: purge.archived.len(),
+        n_lineages_trashed: purge.trashed.len(),
     }
     .emit();
 
-    (survivors, archived)
+    purge
 }
 
 /// Turn a branch about to leave the live set into an [`ArchivedTrajectory`],
@@ -343,7 +426,7 @@ pub fn purge_stale_lineages<'state_lf, 'bank_config>(
 /// Also refuses an empty `track_ids` defensively — `designation()` panics on
 /// one, and while a live branch always carries at least its founding pair,
 /// this is the boundary where that history leaves the engine.
-fn archive_entry(
+pub(crate) fn archive_entry(
     branch: &Branch<'_, '_>,
     archive_min_real_updates: usize,
     current_step: usize,
@@ -424,8 +507,26 @@ fn best_by_cumulative_llr<'state_lf, 'bank_config>(
 
 #[cfg(test)]
 mod stale_lineage_tests {
-    use super::lineage_is_stale;
+    use super::stale_reason;
     use proptest::prelude::*;
+
+    /// Whether [`stale_reason`] removes the lineage, by either test.
+    fn lineage_is_stale(
+        age: usize,
+        best_llr: f64,
+        max_lifetime_nights: usize,
+        stale_llr_floor: f64,
+        hard_stale_nights: Option<usize>,
+    ) -> bool {
+        stale_reason(
+            age,
+            best_llr,
+            max_lifetime_nights,
+            stale_llr_floor,
+            hard_stale_nights,
+        )
+        .is_some()
+    }
 
     // ── Unit truth table ──────────────────────────────────────────────────
     #[test]
@@ -509,6 +610,25 @@ mod stale_lineage_tests {
         // `max_lifetime_nights == 0` disables the scored arm entirely; the hard
         // cap must still apply on its own.
         assert!(lineage_is_stale(20, f64::INFINITY, 0, 0.0, Some(5)));
+    }
+
+    #[test]
+    fn the_reason_names_the_test_that_fired() {
+        use super::StaleReason;
+        assert_eq!(stale_reason(2, -1.0, 3, 0.0, Some(10)), None);
+        assert_eq!(
+            stale_reason(5, -1.0, 3, 0.0, None),
+            Some(StaleReason::LowLlr)
+        );
+        assert_eq!(
+            stale_reason(10, 1_000.0, 3, 0.0, Some(10)),
+            Some(StaleReason::HardAge)
+        );
+        // Both fire: the scored test is reported.
+        assert_eq!(
+            stale_reason(10, -1.0, 3, 0.0, Some(10)),
+            Some(StaleReason::LowLlr)
+        );
     }
 
     // ── Property-based ────────────────────────────────────────────────────

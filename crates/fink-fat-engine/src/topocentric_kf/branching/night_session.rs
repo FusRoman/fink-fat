@@ -42,14 +42,21 @@ use crate::{
     error::EngineError,
     spacetime_bucket::{bucket::build_alert_bucket_index, healpix_binner::HealpixBinner},
     topocentric_kf::branching::{
-        Branch, BranchCollection,
+        ArchivedTrajectory, Branch, BranchCollection,
         candidate_search::SingleBinTimeBinner,
         discovery::seed_new_lineages_from_leftovers,
+        lifecycle::{
+            AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, TrashedLineage,
+            resolve_admin_commands,
+        },
         orchestrate::{
             GateRecord, OrchestrateEvent, PrefilterAnchor, compute_prefilter_anchors,
             lineage_might_be_in_visit, resolve_observer_state, spawn_branches_for_lineage,
         },
-        pruning::{apply_n_scan_pruning, cap_top_b_per_lineage, purge_stale_lineages},
+        pruning::{
+            StalePurge, apply_n_scan_pruning, archive_entry, cap_top_b_per_lineage,
+            purge_stale_lineages,
+        },
         run_id::RunId,
         visit::Visit,
     },
@@ -156,6 +163,9 @@ impl From<NightRefused<'_, '_>> for EngineError {
 pub struct NightSession<'state_lf, 'bank_config> {
     /// Night index being advanced (N-scan / staleness bookkeeping).
     current_step: usize,
+    /// The night being advanced, when the caller named it (recorded on
+    /// lifecycle events, see [`LifecycleMark`]).
+    night_id: Option<NightId>,
     /// What [`BranchCollection::last_closed_night_id`] becomes at
     /// [`Self::close`]: the night being advanced, or the previous value when
     /// the caller did not name the night.
@@ -174,6 +184,15 @@ pub struct NightSession<'state_lf, 'bank_config> {
     ids: IdCounters,
     /// The run of `ids`, handed over unchanged to the closed collection.
     run_id: Option<RunId>,
+    /// The trash, taken from the collection: admin commands take lineages
+    /// out of it, the stale purge at close adds to it.
+    trashed: Vec<TrashedLineage<'state_lf, 'bank_config>>,
+    /// Applied admin commands not yet recorded by the database: those of
+    /// the collection, then tonight's.
+    pending_command_outcomes: Vec<AppliedCommand>,
+    /// Trajectories archived tonight by admin commands; the stale purge's
+    /// are added at close.
+    archived: Vec<ArchivedTrajectory>,
     /// Visits fed to [`Self::advance_visit`] so far.
     n_visits: usize,
     /// Of those, visits skipped because the observer state did not resolve.
@@ -188,7 +207,8 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     ///   branches become the session's live set without being copied (at
     ///   LSST scale a clone of every branch is the night's largest
     ///   allocation). Its per-night outputs (`archived`, `last_night_*`) are
-    ///   dropped — flush them before. A caller that still needs the previous
+    ///   dropped — flush them before. Its trash and its pending command
+    ///   outcomes are carried over. A caller that still needs the previous
     ///   state afterwards clones it explicitly.
     /// * `night_id` – Night being advanced, when the caller knows it. Recorded
     ///   as the collection's last closed night at [`Self::close`], which lets
@@ -224,6 +244,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             .max(IdCounters::above_live_branches(&collection.branches));
         Ok(Self {
             current_step,
+            night_id,
             last_closed_night_id: night_id.or(collection.last_closed_night_id),
             branches: collection.branches,
             prefilter_anchors: None,
@@ -231,6 +252,9 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             gate_records: Vec::new(),
             ids,
             run_id: collection.run_id,
+            trashed: collection.trashed,
+            pending_command_outcomes: collection.pending_command_outcomes,
+            archived: Vec::new(),
             n_visits: 0,
             n_unresolved_visits: 0,
         })
@@ -254,6 +278,83 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     /// Visits skipped because their observer state could not be resolved.
     pub fn n_unresolved_visits(&self) -> usize {
         self.n_unresolved_visits
+    }
+
+    /// Lineages in the trash right now.
+    pub fn trashed(&self) -> &[TrashedLineage<'state_lf, 'bank_config>] {
+        &self.trashed
+    }
+
+    /// Apply admin commands to the trash (see
+    /// [`lifecycle`](super::lifecycle)), in order:
+    ///
+    /// * [`AdminAction::Delete`](super::lifecycle::AdminAction::Delete): the
+    ///   lineage leaves the trash and is archived with tonight's archived
+    ///   trajectories (dropped without an archive in the degenerate case of
+    ///   a bank without a live hypothesis, see `archive_entry`);
+    /// * [`AdminAction::Reactivate`](super::lifecycle::AdminAction::Reactivate):
+    ///   the lineage goes back to the live branches, marked reactivated
+    ///   tonight — its staleness age restarts from zero;
+    /// * a designation absent from the trash gives
+    ///   [`CommandOutcome::NotInTrash`], and nothing changes.
+    ///
+    /// A command already applied (its id among the pending outcomes) is
+    /// skipped, so a command read again before the database recorded its
+    /// outcome is never applied twice.
+    ///
+    /// To call before the first [`Self::advance_visit`], so a reactivated
+    /// lineage takes part in the whole night (later, it misses the visits
+    /// already advanced).
+    ///
+    /// # Arguments
+    /// * `commands` – Commands in the order they were queued.
+    ///
+    /// # Returns
+    /// The commands applied now, with their outcomes; they are also added
+    /// to the pending outcomes the closed collection carries.
+    pub fn apply_admin_commands(&mut self, commands: &[AdminCommand]) -> Vec<AppliedCommand> {
+        let now = LifecycleMark::new(self.current_step, self.night_id);
+        let already_applied = self
+            .pending_command_outcomes
+            .iter()
+            .map(|applied| applied.command_id)
+            .collect();
+        let resolved = resolve_admin_commands(
+            commands,
+            self.trashed
+                .iter()
+                .map(|trashed| trashed.lineage_designation().clone()),
+            &already_applied,
+        );
+
+        let mut applied = Vec::with_capacity(resolved.len());
+        for (command, outcome) in resolved {
+            let taken = take_from_trash(&mut self.trashed, |trashed| {
+                outcome != CommandOutcome::NotInTrash
+                    && *trashed.lineage_designation() == command.lineage_designation
+            });
+            for trashed in taken {
+                let mut branch = trashed.branch;
+                match outcome {
+                    CommandOutcome::Deleted => {
+                        self.archived
+                            .extend(archive_entry(&branch, 0, self.current_step))
+                    }
+                    CommandOutcome::Reactivated => {
+                        branch.reactivated_at = Some(now);
+                        self.branches.push(branch);
+                    }
+                    CommandOutcome::NotInTrash => {}
+                }
+            }
+            applied.push(AppliedCommand {
+                command_id: command.id,
+                outcome,
+                applied_at: now,
+            });
+        }
+        self.pending_command_outcomes.extend_from_slice(&applied);
+        applied
     }
 
     /// Fold one visit into the night: propagate every lineage that may be in
@@ -434,8 +535,10 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     ///
     /// # Returns
     /// The collection for the next night (`current_step + 1`), carrying this
-    /// night's archived arcs, gate records and consumed-then-pruned ids, the
-    /// advanced id counters and the night as its last closed one.
+    /// night's archived arcs (stale purge and admin deletes), gate records
+    /// and consumed-then-pruned ids, the trash (with the protected lineages
+    /// gone stale tonight), the pending command outcomes, the advanced id
+    /// counters and the night as its last closed one.
     ///
     /// # Errors
     /// Propagates a discovery failure (see [`seed_new_lineages_from_leftovers`]).
@@ -453,14 +556,18 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         // night has been folded in.
         let n_branches_before_n_scan = self.branches.len();
         let branches = apply_n_scan_pruning(self.branches, params.n_scan, self.current_step);
-        let (mut branches, archived) = purge_stale_lineages(
+        let StalePurge {
+            survivors: mut branches,
+            archived,
+            trashed,
+        } = purge_stale_lineages(
             branches,
-            params.max_lineage_lifetime_nights,
-            params.stale_llr_floor,
-            params.hard_stale_nights,
-            params.archive_min_real_updates,
-            self.current_step,
+            params,
+            &engine_config.lifecycle,
+            LifecycleMark::new(self.current_step, self.night_id),
         );
+        self.archived.extend(archived);
+        self.trashed.extend(trashed);
         OrchestrateEvent::NightPruningSummary {
             n_branches_before_n_scan,
             n_branches_after: branches.len(),
@@ -510,9 +617,25 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             ids: self.ids,
             run_id: self.run_id,
             last_closed_night_id: self.last_closed_night_id,
-            archived,
+            archived: self.archived,
+            trashed: self.trashed,
+            pending_command_outcomes: self.pending_command_outcomes,
         })
     }
+}
+
+/// Remove from `trash` every lineage `selected` picks, keeping the others in
+/// order.
+///
+/// # Returns
+/// The removed lineages, in trash order.
+fn take_from_trash<'s, 'b>(
+    trash: &mut Vec<TrashedLineage<'s, 'b>>,
+    selected: impl Fn(&TrashedLineage<'s, 'b>) -> bool,
+) -> Vec<TrashedLineage<'s, 'b>> {
+    let (taken, kept) = std::mem::take(trash).into_iter().partition(selected);
+    *trash = kept;
+    taken
 }
 
 /// Outcome of checking one lineage against one visit — either it carries
@@ -670,6 +793,57 @@ mod tests {
         assert_eq!(
             NightSession::begin(collection, None, 0).unwrap().run_id,
             Some(RunId(7))
+        );
+    }
+
+    fn delete(id: i64, designation: &str) -> AdminCommand {
+        AdminCommand {
+            id,
+            lineage_designation: crate::topocentric_kf::branching::BranchId(
+                designation.to_string(),
+            ),
+            action: crate::topocentric_kf::branching::AdminAction::Delete,
+        }
+    }
+
+    #[test]
+    fn a_command_outside_the_trash_is_recorded_as_not_in_trash() {
+        let mut session = NightSession::begin(closed_at(Some(5)), Some(NightId(6)), 3).unwrap();
+        let applied = session.apply_admin_commands(&[delete(1, "FF2026ABC")]);
+        assert_eq!(
+            applied,
+            [AppliedCommand {
+                command_id: 1,
+                outcome: CommandOutcome::NotInTrash,
+                applied_at: LifecycleMark::new(3, Some(NightId(6))),
+            }]
+        );
+        assert_eq!(session.pending_command_outcomes, applied);
+        assert!(session.branches.is_empty() && session.archived.is_empty());
+    }
+
+    #[test]
+    fn a_pending_outcome_is_carried_over_and_never_applied_again() {
+        let pending = AppliedCommand {
+            command_id: 1,
+            outcome: CommandOutcome::Deleted,
+            applied_at: LifecycleMark::new(2, Some(NightId(5))),
+        };
+        let collection = BranchCollection {
+            pending_command_outcomes: vec![pending],
+            ..closed_at(Some(5))
+        };
+        let mut session = NightSession::begin(collection, Some(NightId(6)), 3).unwrap();
+        let applied = session.apply_admin_commands(&[delete(1, "A"), delete(2, "B")]);
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].command_id, 2);
+        assert_eq!(
+            session
+                .pending_command_outcomes
+                .iter()
+                .map(|outcome| outcome.command_id)
+                .collect::<Vec<_>>(),
+            [1, 2]
         );
     }
 }
