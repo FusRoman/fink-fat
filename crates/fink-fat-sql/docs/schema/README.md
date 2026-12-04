@@ -10,7 +10,7 @@ Tables written by the fink-fat engine (convert, streaming), fink-fat-explorer an
 | --------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
 | [public.observations](public.observations.md)                   | 13      | One row per alert (detection) fed to the tracker: its astrometry, photometry and epoch. Written by fink-fat convert (full reload from a parquet) and by the streaming pipeline (live, idempotent inserts). The only store of past alerts in the database, hence WAL-logged.                                                                                                                                                                                 | BASE TABLE |
 | [public.archived_trajectories](public.archived_trajectories.md) | 29      | Closed trajectories: lineages that stopped being propagated (stale purge) but whose association history is kept as a result, with their final MAP Kalman state. Keyed by designation; only ever inserted into between full reloads.                                                                                                                                                                                                                         | BASE TABLE |
-| [public.fink_fat_sync_state](public.fink_fat_sync_state.md)     | 8       | Single-row record of the last write of the trajectory tables: a nightly sync of the streaming pipeline (delta or full rewrite), or a convert. Empty until the first one, or until a `fink-fat db resync` requests one.                                                                                                                                                                                                                                      | BASE TABLE |
+| [public.fink_fat_sync_state](public.fink_fat_sync_state.md)     | 12      | Single-row record of the last write of the trajectory tables: a nightly sync of the streaming pipeline (delta or full rewrite), or a convert. Empty until the first one, or until a `fink-fat db resync` requests one.                                                                                                                                                                                                                                      | BASE TABLE |
 | [public.orbit_fits](public.orbit_fits.md)                       | 24      | Orbit fits computed by fink-fat-explorer (single lineage on demand, or bulk): Gauss IOD then n-body differential correction (outfit). Append-only history, one row per fit; owned by the explorer, never truncated by a load, no FK to the trajectory tables.                                                                                                                                                                                               | BASE TABLE |
 | [public.orbit_fit_failures](public.orbit_fit_failures.md)       | 3       | One row per failed bulk orbit fit (Gauss IOD found no orbit), so that the homepage quality tier can tell a failed branch from one never submitted. Owned by fink-fat-explorer, append-only.                                                                                                                                                                                                                                                                 | BASE TABLE |
 | [public.cnd_queries](public.cnd_queries.md)                     | 7       | MPC Check Near-Duplicates (CND) checks of a lineage's observations, on demand or in bulk: one row per check attempt, including those that found nothing. Owned by fink-fat-explorer, append-only.                                                                                                                                                                                                                                                           | BASE TABLE |
@@ -38,7 +38,7 @@ erDiagram
 "public.orbit_fits" }o--o| "public.branches" : "by value, no FK"
 "public.orbit_fit_failures" }o--|| "public.branches" : "by value, no FK"
 "public.cnd_queries" }o--o| "public.branches" : "by value, no FK"
-"public.skybot_obs_status" }o--|| "public.branches" : "by value, no FK"
+"public.skybot_obs_status" }o--o| "public.branches" : "by value, no FK"
 "public.skybot_obs_status" |o--|| "public.observations" : "by value, no FK"
 "public.mpc_submissions" }o--o| "public.branches" : "by value, no FK"
 
@@ -97,11 +97,15 @@ erDiagram
   bigint n_branches "Rows of `branches` after that write."
   bigint n_lineages "Distinct lineages among those branches."
   bigint n_archived "Rows of `archived_trajectories` after that write."
+  uuid run_id "Tracking run (random UUID drawn when the engine started from an empty storage) whose branches the trajectory tables hold. NULL until a run writes them, or after a convert of a snapshot older than run ids: the next sync then adopts its run."
+  bigint next_branch_id "Next branch id the engine would hand out after that write. A sync from the same run with a lower value comes from an older snapshot, and is refused."
+  bigint next_lineage_id "Next lineage id the engine would hand out after that write (see next_branch_id)."
+  boolean reset_requested "Set by `fink-fat db adopt-run`: if the next sync comes from another run (or an older snapshot), it resets the engine tables to that run instead of refusing; cleared by every write."
 }
 "public.orbit_fits" {
   bigint id "Identifier of the fit."
   text lineage_designation "Lineage fitted (branches.lineage_designation, by value)."
-  bigint branch_id "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed."
+  bigint branch_id "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone fitted_at "When the fit was stored."
   bigint__ observation_ids "Observations submitted to the fit (observations.id), before outlier rejection."
   integer n_observations_used "Observations kept by the fit after outlier rejection."
@@ -132,7 +136,7 @@ erDiagram
 "public.cnd_queries" {
   bigint id "Identifier of the check."
   text lineage_designation "Lineage checked (branches.lineage_designation, by value)."
-  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows."
+  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone queried_at "When the check ran."
   double_precision time_separation_s "Time tolerance of the near-duplicate search, seconds."
   double_precision angle_separation_arcsec "Angular tolerance of the near-duplicate search, arcsec."
@@ -154,7 +158,7 @@ erDiagram
 "public.skybot_obs_status" {
   bigint obs_id "Observation checked (observations.id, by value). Primary key."
   text lineage_designation "Lineage the observation was checked for."
-  bigint branch_id "Branch the observation was checked for."
+  bigint branch_id "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone checked_at "When it was last checked."
   double_precision radius_arcsec "Search radius, arcsec."
   jsonb hits "Known objects found, as a JSON array of SkybotHit ([] when none)."
@@ -162,7 +166,7 @@ erDiagram
 "public.mpc_submissions" {
   bigint id "Identifier of the attempt."
   text lineage_designation "Lineage submitted (branches.lineage_designation, by value)."
-  bigint branch_id "Branch submitted (branches.branch_id, by value)."
+  bigint branch_id "Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   text trk_sub "Tracklet identifier (ADES trkSub) sent to the MPC."
   text endpoint "test (submit_xml_test) or production (submit_xml)."
   text submission_id "Acknowledgement id returned by the MPC; NULL if the POST failed."

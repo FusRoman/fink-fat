@@ -769,6 +769,31 @@
           "nullable": false,
           "default": "0",
           "comment": "Rows of `archived_trajectories` after that write."
+        },
+        {
+          "name": "run_id",
+          "type": "uuid",
+          "nullable": true,
+          "comment": "Tracking run (random UUID drawn when the engine started from an empty storage) whose branches the trajectory tables hold. NULL until a run writes them, or after a convert of a snapshot older than run ids: the next sync then adopts its run."
+        },
+        {
+          "name": "next_branch_id",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Next branch id the engine would hand out after that write. A sync from the same run with a lower value comes from an older snapshot, and is refused."
+        },
+        {
+          "name": "next_lineage_id",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Next lineage id the engine would hand out after that write (see next_branch_id)."
+        },
+        {
+          "name": "reset_requested",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Set by `fink-fat db adopt-run`: if the next sync comes from another run (or an older snapshot), it resets the engine tables to that run instead of refusing; cleared by every write."
         }
       ],
       "indexes": [
@@ -810,6 +835,16 @@
           "referenced_table": "",
           "columns": [
             "n_lineages"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_reset_requested_not_null",
+          "type": "n",
+          "def": "NOT NULL reset_requested",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "reset_requested"
           ]
         },
         {
@@ -895,7 +930,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed."
+          "comment": "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "fitted_at",
@@ -1395,7 +1430,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch checked (branches.branch_id, by value); NULL for older rows."
+          "comment": "Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "queried_at",
@@ -1741,8 +1776,8 @@
         {
           "name": "branch_id",
           "type": "bigint",
-          "nullable": false,
-          "comment": "Branch the observation was checked for."
+          "nullable": true,
+          "comment": "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "checked_at",
@@ -1790,16 +1825,6 @@
         }
       ],
       "constraints": [
-        {
-          "name": "skybot_obs_status_branch_id_not_null",
-          "type": "n",
-          "def": "NOT NULL branch_id",
-          "table": "public.skybot_obs_status",
-          "referenced_table": "",
-          "columns": [
-            "branch_id"
-          ]
-        },
         {
           "name": "skybot_obs_status_checked_at_not_null",
           "type": "n",
@@ -1883,7 +1908,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch submitted (branches.branch_id, by value)."
+          "comment": "Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "trk_sub",
@@ -3539,7 +3564,7 @@
       "parent_columns": [
         "branch_id"
       ],
-      "parent_cardinality": "exactly_one",
+      "parent_cardinality": "zero_or_one",
       "def": "by value, no FK",
       "virtual": true
     },
