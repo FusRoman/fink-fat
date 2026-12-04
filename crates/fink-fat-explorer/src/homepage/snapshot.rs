@@ -31,15 +31,20 @@ use dioxus::server::axum::body::Bytes;
 use fink_fat_engine::topocentric_kf::branching::best_branch::{best_first, ranked_llr};
 use sqlx::PgPool;
 
-use crate::fit_pipeline::params;
 use crate::get_pool;
 use crate::homepage::dynamic_pop_plot::PlotSeries;
 use crate::homepage::family::DynamicalFamily;
 use crate::homepage::interaction::SortColumn;
-use crate::homepage::quality_tier::{assign_quality_tier, FitMethod, LatestFit, QualityTier};
+use crate::homepage::lineage_class::LineageClass;
+use crate::homepage::quality_tier::{
+    assign_quality_tier, FitMethod, LatestFit, QualityTier, MIN_BASELINE_DAYS, MIN_OBSERVATIONS,
+};
 use crate::homepage::series_route::etag_for;
 use crate::homepage::series_wire::{encode_series, SeriesWireError};
 use crate::homepage::snapshot_refresh::{tracked, BuildStep};
+use fink_fat_ades::quality_tier::{
+    ELIGIBLE_BRANCH_QUERY, LATEST_ORBIT_FIT_FAILURE_QUERY, LATEST_ORBIT_FIT_QUERY,
+};
 
 /// Raw row shape of [`SNAPSHOT_QUERY`].
 #[derive(sqlx::FromRow)]
@@ -54,6 +59,9 @@ struct SnapshotRow {
     n_nights: i64,
     median_inter_night_dt_days: Option<f64>,
     well_sampled_nights: i64,
+    /// `lineage_status.class` of the branch's lineage; `None` if the lineage
+    /// has no `lineage_status` row (see [`class_of`]).
+    class: Option<String>,
     semi_major_axis: f64,
     eccentricity: f64,
     // Raw Kalman attributable state — not used by the (a, e) plot or the
@@ -85,20 +93,41 @@ struct SnapshotRow {
 /// The one query the whole homepage is built from: every branch, joined to its
 /// best hypothesis' state, precomputed by `fink-fat convert` in
 /// `branch_best_state` (one row per branch, so this is a hash join of two
-/// sequential scans). A branch without any hypothesis has no
+/// sequential scans), and to its lineage's class in `lineage_status` (one
+/// row per lineage). A branch without any hypothesis has no
 /// `branch_best_state` row and is left out, as the former per-branch
 /// best-hypothesis lookup did.
 const SNAPSHOT_QUERY: &str = "
     SELECT b.branch_id, b.lineage_id, b.designation, b.lineage_designation,
            b.cumulative_llr, b.n_real_updates,
            b.arc_length_days, b.n_nights, b.median_inter_night_dt_days,
-           b.well_sampled_nights,
+           b.well_sampled_nights, ls.class,
            s.semi_major_axis, s.eccentricity,
            s.ra, s.dec, s.ra_dot, s.dec_dot, s.rho, s.rho_dot, s.epoch,
            s.r_obs_x, s.r_obs_y, s.r_obs_z, s.v_obs_x, s.v_obs_y, s.v_obs_z
     FROM branches b
     JOIN branch_best_state s ON s.branch_id = b.branch_id
+    LEFT JOIN lineage_status ls ON ls.lineage_designation = b.lineage_designation
 ";
+
+/// The class of a branch's lineage, from its `lineage_status.class` value.
+///
+/// Every writer of the trajectory tables writes `lineage_status` in the same
+/// transaction, so a missing or unknown value only comes from a database
+/// written by an older fink-fat. Such a lineage counts as a
+/// [`LineageClass::Seed`]: hidden by default, like every lineage whose
+/// evidence is unknown.
+///
+/// # Arguments
+/// * `column` — the `lineage_status.class` value, `None` without a row.
+///
+/// # Return
+/// The class.
+fn class_of(column: Option<&str>) -> LineageClass {
+    column
+        .and_then(LineageClass::from_column)
+        .unwrap_or(LineageClass::Seed)
+}
 
 /// The hypothesis count shown in the navbar, from the planner's row estimate
 /// rather than a `COUNT(*)` over tens of millions of rows. `fink-fat convert`
@@ -156,10 +185,10 @@ pub async fn read_data_marker(pool: &PgPool) -> Result<DataMarker, sqlx::Error> 
     sqlx::query_as(DATA_MARKER_QUERY).fetch_one(pool).await
 }
 
-/// One row of `params::ELIGIBLE_BRANCH_QUERY` — only `branch_id` is used
-/// here, but that query also selects `lineage_designation` (needed by
-/// `bulk_orbit_fit::run`, its other caller), so the shape has to match both
-/// columns.
+/// One row of [`fink_fat_ades::quality_tier::ELIGIBLE_BRANCH_QUERY`] —
+/// only `branch_id` is used here, but that query also selects
+/// `lineage_designation` (needed by `bulk_orbit_fit::run`, its other
+/// caller), so the shape has to match both columns.
 #[derive(sqlx::FromRow)]
 struct EligibleBranchRow {
     branch_id: i64,
@@ -167,18 +196,9 @@ struct EligibleBranchRow {
     lineage_designation: String,
 }
 
-/// A branch's latest `orbit_fits` row, just the columns
-/// [`assign_quality_tier`] needs. Mirrors what
-/// `orbit_fit::latest::get_latest_orbit_fit_result` reads for the
-/// single-lineage fit page, minus everything specific to rendering a fit
-/// result.
-const LATEST_ORBIT_FIT_QUERY: &str = "
-    SELECT DISTINCT ON (branch_id) branch_id, fit_method, num_measurements, fitted_at
-    FROM orbit_fits
-    WHERE branch_id IS NOT NULL
-    ORDER BY branch_id, fitted_at DESC
-";
-
+/// A branch's latest `orbit_fits` row
+/// ([`fink_fat_ades::quality_tier::LATEST_ORBIT_FIT_QUERY`]), just the
+/// columns [`assign_quality_tier`] needs.
 #[derive(sqlx::FromRow)]
 struct LatestFitRow {
     branch_id: i64,
@@ -245,14 +265,8 @@ async fn build_best_orbit_index(
         .collect())
 }
 
-/// A branch's latest recorded failed bulk-fit attempt, if any — see
-/// `orbit_fit_failures` in `crates/fink-fat-sql/sql/migrations/V1__baseline.sql`.
-const LATEST_ORBIT_FIT_FAILURE_QUERY: &str = "
-    SELECT DISTINCT ON (branch_id) branch_id, attempted_at
-    FROM orbit_fit_failures
-    ORDER BY branch_id, attempted_at DESC
-";
-
+/// A branch's latest recorded failed bulk-fit attempt
+/// ([`fink_fat_ades::quality_tier::LATEST_ORBIT_FIT_FAILURE_QUERY`]).
 #[derive(sqlx::FromRow)]
 struct LatestFailureRow {
     branch_id: i64,
@@ -287,15 +301,15 @@ impl QualityIndex {
 }
 
 /// Branches the bulk orbit fit would attempt, see
-/// [`params::ELIGIBLE_BRANCH_QUERY`].
+/// [`ELIGIBLE_BRANCH_QUERY`].
 ///
 /// # Errors
 ///
 /// The query failing.
 async fn fetch_eligible(pool: &PgPool) -> Result<HashSet<i64>, sqlx::Error> {
-    let rows: Vec<EligibleBranchRow> = sqlx::query_as(params::ELIGIBLE_BRANCH_QUERY)
-        .bind(params::MIN_OBSERVATIONS as i64)
-        .bind(params::MIN_BASELINE_DAYS)
+    let rows: Vec<EligibleBranchRow> = sqlx::query_as(ELIGIBLE_BRANCH_QUERY)
+        .bind(MIN_OBSERVATIONS as i64)
+        .bind(MIN_BASELINE_DAYS)
         .fetch_all(pool)
         .await?;
     Ok(rows.into_iter().map(|r| r.branch_id).collect())
@@ -367,6 +381,8 @@ pub struct BranchRow {
     /// this branch's latest `orbit_fits`/`orbit_fit_failures` rows — see
     /// [`crate::homepage::quality_tier`].
     pub quality_tier: QualityTier,
+    /// Class of the branch's lineage (the same for all its branches).
+    pub class: LineageClass,
     /// Raw Kalman attributable state, `f64` (unlike the `f32` orbital
     /// elements above, which only ever feed the (a, e) plot) — see the field
     /// comment on [`SnapshotRow`] for why this is carried at all. `epoch` is
@@ -397,6 +413,8 @@ pub struct LineageEntry {
     /// Slice of [`Snapshot::others_idx`] holding this lineage's remaining
     /// branches, already ordered by descending LLR.
     pub others: Range<u32>,
+    /// The lineage's class, which the class filter applies to.
+    pub class: LineageClass,
     /// `lineage_designation` lowercased once, so the search box's
     /// case-insensitive substring match (the old `ILIKE '%…%'`) is a plain
     /// `str::contains` with no per-row allocation.
@@ -415,17 +433,10 @@ pub struct Snapshot {
     /// only cost ~20 ms, but paying it once at build time keeps every
     /// interaction bounded by the page size instead of the population.
     sorted: [Vec<u32>; SortColumn::ALL.len()],
-    /// The (a, e) plot's series, already encoded with
-    /// [`crate::homepage::series_wire::encode_series`]: one series per
-    /// (family, quality tier) pair present in the data, ordered by family then
-    /// tier — the order both legends list their chips in. Encoded once here so
-    /// a request only clones this reference-counted buffer instead of cloning
-    /// and serializing the whole population.
-    pub series_payload: Bytes,
-    /// HTTP entity tag of [`Snapshot::series_payload`], derived from its
-    /// content (see [`crate::homepage::series_route::etag_for`]): a rebuild
-    /// over unchanged data keeps it, so browsers keep their cached copy.
-    pub series_etag: Box<str>,
+    /// The (a, e) plot's series, one payload per [`LineageClass`], indexed by
+    /// [`LineageClass::index`]: the client only downloads the classes it
+    /// shows.
+    pub series: [SeriesPayload; LineageClass::ALL.len()],
     pub n_branches: i64,
     pub n_hypotheses: i64,
     pub n_lineages: i64,
@@ -443,6 +454,48 @@ impl Snapshot {
     /// default `lineage_id ASC` order (which `lineages` is already in).
     pub fn order(&self, column: Option<SortColumn>) -> Option<&[u32]> {
         column.map(|c| self.sorted[c.index()].as_slice())
+    }
+}
+
+/// The (a, e) plot's series of one [`LineageClass`].
+pub struct SeriesPayload {
+    /// The series, already encoded with
+    /// [`crate::homepage::series_wire::encode_series`]: one series per
+    /// (family, quality tier) pair present in the class, ordered by family
+    /// then tier — the order both legends list their chips in. Encoded once
+    /// here so a request only clones this reference-counted buffer instead
+    /// of cloning and serializing the population.
+    pub payload: Bytes,
+    /// HTTP entity tag of [`SeriesPayload::payload`], derived from its
+    /// content (see [`crate::homepage::series_route::etag_for`]): a rebuild
+    /// over unchanged data keeps it, so browsers keep their cached copy.
+    pub etag: Box<str>,
+    /// Number of points (branches) in the payload, for the class legend,
+    /// which counts a class without downloading it.
+    pub n_points: u64,
+}
+
+impl SeriesPayload {
+    /// Encodes the series of one class.
+    ///
+    /// # Arguments
+    /// * `branches` — every branch of the class.
+    ///
+    /// # Return
+    /// The payload, its entity tag and its point count.
+    ///
+    /// # Errors
+    /// [`SeriesWireError`] if the series cannot be encoded.
+    fn encode<'a>(branches: impl Iterator<Item = &'a BranchRow>) -> Result<Self, SeriesWireError> {
+        let series = build_series(branches);
+        let n_points = series.iter().map(|s| s.a.len() as u64).sum();
+        let payload = Bytes::from(encode_series(&series)?);
+        let etag = etag_for(&payload).into_boxed_str();
+        Ok(Self {
+            payload,
+            etag,
+            n_points,
+        })
     }
 }
 
@@ -605,6 +658,7 @@ fn assemble(
                 best_orbit.family,
             );
             let quality_tier = quality.tier_for(&row);
+            let class = class_of(row.class.as_deref());
 
             BranchRow {
                 branch_id: row.branch_id,
@@ -620,6 +674,7 @@ fn assemble(
                 semi_major_axis,
                 eccentricity,
                 quality_tier,
+                class,
                 ra: row.ra,
                 dec: row.dec,
                 ra_dot: row.ra_dot,
@@ -665,6 +720,7 @@ fn assemble(
                     lineage_id: branch.lineage_id,
                     best: i,
                     others: start..start,
+                    class: branch.class,
                     search_key: branch.lineage_designation.to_lowercase().into_boxed_str(),
                 });
             }
@@ -672,8 +728,11 @@ fn assemble(
     }
 
     let sorted = build_orders(&branches, &lineages);
-    let series_payload = Bytes::from(encode_series(&build_series(&branches))?);
-    let series_etag = etag_for(&series_payload).into_boxed_str();
+    // One payload per class, in `LineageClass::ALL` order (so indexed by
+    // `LineageClass::index`).
+    let [first, second, third] = LineageClass::ALL
+        .map(|class| SeriesPayload::encode(branches.iter().filter(|b| b.class == class)));
+    let series = [first?, second?, third?];
 
     let n_branches = branches.len() as i64;
     let n_lineages = lineages.len() as i64;
@@ -683,8 +742,7 @@ fn assemble(
         lineages,
         others_idx,
         sorted,
-        series_payload,
-        series_etag,
+        series,
         n_branches,
         n_hypotheses,
         n_lineages,
@@ -761,7 +819,7 @@ fn total_cmp_f64(a: f64, b: f64) -> std::cmp::Ordering {
 /// every branch also carries a tier. Each point's `lineage_designation` rides
 /// along too, so the plot can label points on hover and link through to the
 /// lineage page on click.
-fn build_series(branches: &[BranchRow]) -> Vec<PlotSeries> {
+fn build_series<'a>(branches: impl Iterator<Item = &'a BranchRow>) -> Vec<PlotSeries> {
     type GroupEntry = (Vec<f32>, Vec<f32>, Vec<Box<str>>);
     let mut grouped: HashMap<(DynamicalFamily, QualityTier), GroupEntry> = HashMap::new();
     for branch in branches {
@@ -797,6 +855,7 @@ pub struct PageQuery<'a> {
     pub search: &'a str,
     pub hidden_families: &'a [DynamicalFamily],
     pub hidden_tiers: &'a [QualityTier],
+    pub hidden_classes: &'a [LineageClass],
     pub sort_column: Option<SortColumn>,
     pub descending: bool,
     pub offset: usize,
@@ -829,7 +888,7 @@ impl Snapshot {
                     return false;
                 }
             }
-            true
+            !query.hidden_classes.contains(&entry.class)
         };
 
         // The default (no column sort) order is ascending `lineage_id`, which
@@ -926,6 +985,7 @@ mod tests {
             n_nights: if median.is_some() { 3 } else { 1 },
             median_inter_night_dt_days: median,
             well_sampled_nights: 0,
+            class: Some("protected".to_string()),
             semi_major_axis,
             eccentricity,
             // Not exercised by any test in this module (those all go through
@@ -958,6 +1018,7 @@ mod tests {
             search,
             hidden_families: hidden,
             hidden_tiers: &[],
+            hidden_classes: &[],
             sort_column,
             descending,
             offset: 0,
@@ -1202,8 +1263,10 @@ mod tests {
             0,
         );
 
-        let series = crate::homepage::series_wire::decode_series(&snap.series_payload)
-            .expect("snapshot payload decodes");
+        let series = crate::homepage::series_wire::decode_series(
+            &snap.series[LineageClass::Protected.index()].payload,
+        )
+        .expect("snapshot payload decodes");
         let families: Vec<DynamicalFamily> = series.iter().map(|s| s.family).collect();
         assert_eq!(
             families,
@@ -1253,6 +1316,7 @@ mod tests {
                 search: "",
                 hidden_families: &[],
                 hidden_tiers: &hidden,
+                hidden_classes: &[],
                 sort_column: None,
                 descending: false,
                 offset: 0,
@@ -1292,5 +1356,58 @@ mod tests {
         // too, same as every other column's ties, so 30 comes before 20.
         let desc = ids(&snap, &query(Some(SortColumn::QualityTier), true, &[], ""));
         assert_eq!(desc, vec![30, 20, 10]);
+    }
+
+    #[test]
+    fn each_class_gets_its_own_series_payload() {
+        let mut rows = vec![
+            row(1, 10, 0.0, "Trojan", None),
+            row(2, 20, 0.0, "NEA>Apollo", None),
+            row(3, 20, 0.0, "NEA>Apollo", None),
+            row(4, 30, 0.0, "MB>Inner", None),
+        ];
+        rows[1].class = Some("young".to_string());
+        rows[2].class = Some("young".to_string());
+        // No `lineage_status` row: counted as a seed.
+        rows[3].class = None;
+        let snap = assemble_default(rows, 0, 0);
+
+        let points = |class: LineageClass| {
+            let payload = &snap.series[class.index()];
+            let series = crate::homepage::series_wire::decode_series(&payload.payload)
+                .expect("snapshot payload decodes");
+            let designations: Vec<Box<str>> = series
+                .into_iter()
+                .flat_map(|s| s.lineage_designations)
+                .collect();
+            assert_eq!(designations.len() as u64, payload.n_points);
+            designations
+        };
+        assert_eq!(points(LineageClass::Protected), vec![Box::from("L10")]);
+        assert_eq!(
+            points(LineageClass::Young),
+            vec![Box::from("L20"), Box::from("L20")]
+        );
+        assert_eq!(points(LineageClass::Seed), vec![Box::from("L30")]);
+    }
+
+    #[test]
+    fn hidden_classes_filter_the_listing() {
+        let mut rows = vec![
+            row(1, 10, 0.0, "MB>Inner", None),
+            row(2, 20, 0.0, "MB>Inner", None),
+            row(3, 30, 0.0, "MB>Inner", None),
+        ];
+        rows[1].class = Some("young".to_string());
+        rows[2].class = Some("seed".to_string());
+        let snap = assemble_default(rows, 0, 0);
+
+        let mut q = query(None, false, &[], "");
+        q.hidden_classes = &crate::homepage::lineage_class::HIDDEN_BY_DEFAULT;
+        assert_eq!(ids(&snap, &q), vec![10]);
+        assert_eq!(snap.page(&q).1, 1, "the count must agree with the listing");
+
+        q.hidden_classes = &[];
+        assert_eq!(ids(&snap, &q), vec![10, 20, 30]);
     }
 }

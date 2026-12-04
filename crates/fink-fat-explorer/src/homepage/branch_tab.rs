@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use crate::homepage::family::DynamicalFamily;
 use crate::homepage::interaction::{Pagination, SortColumn, SortDirection, PAGE_SIZE};
+use crate::homepage::lineage_class::LineageClass;
 use crate::homepage::lineage_table_glossary::LineageTableGlossary;
 use crate::homepage::quality_tier::QualityTier;
 use crate::Route;
@@ -26,6 +27,7 @@ struct Branch {
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct LineageGroup {
     lineage_id: i64,
+    class: LineageClass,
     best: Branch,
     others: Vec<Branch>,
 }
@@ -53,6 +55,7 @@ async fn list_lineages(
     search_query: String,
     hidden_families: Vec<DynamicalFamily>,
     hidden_tiers: Vec<QualityTier>,
+    hidden_classes: Vec<LineageClass>,
 ) -> Result<Option<LineagePage>, ServerFnError> {
     use crate::homepage::{
         interaction::PAGE_SIZE,
@@ -72,6 +75,7 @@ async fn list_lineages(
         search: &search,
         hidden_families: &hidden_families,
         hidden_tiers: &hidden_tiers,
+        hidden_classes: &hidden_classes,
         sort_column,
         descending: sort_direction == SortDirection::Desc,
         offset: (page * PAGE_SIZE).max(0) as usize,
@@ -98,6 +102,7 @@ async fn list_lineages(
             let entry = &snap.lineages[idx as usize];
             LineageGroup {
                 lineage_id: entry.lineage_id,
+                class: entry.class,
                 best: to_branch(&snap.branches[entry.best as usize]),
                 others: snap.others_idx[entry.others.start as usize..entry.others.end as usize]
                     .iter()
@@ -204,9 +209,10 @@ fn TabHeader(
     };
 
     rsx! {
-        div { class: "grid grid-cols-9 gap-4 px-4 py-2 text-sm font-semibold opacity-60 sticky top-0 z-10 bg-base-100",
+        div { class: "grid grid-cols-10 gap-4 px-4 py-2 text-sm font-semibold opacity-60 sticky top-0 z-10 bg-base-100",
             span { "Designation" }
             span { "Lineage" }
+            span { "Class" }
             span {
                 class: "cursor-pointer select-none flex items-center gap-1 hover:text-primary transition-colors {family_active_class}",
                 onclick: move |_| on_sort.call(SortColumn::Family),
@@ -261,6 +267,16 @@ fn format_median_dt(days: Option<f64>) -> String {
     }
 }
 
+/// The "Class" column's cell: the lineage's class as a daisyUI badge.
+#[component]
+fn ClassBadge(class: LineageClass) -> Element {
+    rsx! {
+        span {
+            span { class: "badge badge-sm {class.badge_class()}", "{class}" }
+        }
+    }
+}
+
 /// The "Quality" column's cell, shared between a lineage's best-branch row
 /// and its collapsed "others" rows so the badge markup exists once.
 #[component]
@@ -287,7 +303,7 @@ fn LineageTable(groups: Vec<LineageGroup>) -> Element {
                     class: "collapse collapse-arrow bg-base-100 border border-base-300",
 
                     div { class: "collapse-title",
-                        div { class: "grid grid-cols-9 gap-4 items-center",
+                        div { class: "grid grid-cols-10 gap-4 items-center",
                             span { class: "font-medium", "{group.best.designation}" }
                             span {
                                 Link {
@@ -298,6 +314,7 @@ fn LineageTable(groups: Vec<LineageGroup>) -> Element {
                                     "{group.best.lineage_designation}"
                                 }
                             }
+                            ClassBadge { class: group.class }
                             span {
                                 span {
                                     class: "badge badge-sm text-white border-0",
@@ -324,9 +341,10 @@ fn LineageTable(groups: Vec<LineageGroup>) -> Element {
                                 for branch in &group.others {
                                     div {
                                         key: "{branch.branch_id}",
-                                        class: "grid grid-cols-9 gap-4 items-center px-2 py-1 text-sm hover:bg-base-200 rounded",
+                                        class: "grid grid-cols-10 gap-4 items-center px-2 py-1 text-sm hover:bg-base-200 rounded",
                                         span { "{branch.designation}" }
                                         span { "{branch.lineage_designation}" }
+                                        ClassBadge { class: group.class }
                                         span {
                                             span {
                                                 class: "badge badge-sm text-white border-0",
@@ -364,6 +382,7 @@ pub fn BranchTab(
     search_query: String,
     hidden_families: Signal<HashSet<DynamicalFamily>>,
     hidden_tiers: Signal<HashSet<QualityTier>>,
+    hidden_classes: Signal<HashSet<LineageClass>>,
     refresh_token: Signal<u64>,
 ) -> Element {
     let mut current_page = use_signal(|| 0_i64);
@@ -400,6 +419,8 @@ pub fn BranchTab(
         hidden.sort();
         let mut hidden_t: Vec<QualityTier> = hidden_tiers().into_iter().collect();
         hidden_t.sort();
+        let mut hidden_c: Vec<LineageClass> = hidden_classes().into_iter().collect();
+        hidden_c.sort();
 
         let _ = refresh_token();
 
@@ -410,6 +431,7 @@ pub fn BranchTab(
             debounced_search(),
             hidden,
             hidden_t,
+            hidden_c,
         )
         .await
     });
@@ -437,6 +459,14 @@ pub fn BranchTab(
     // Same, for the quality-tier filter.
     use_effect(move || {
         let _ = hidden_tiers();
+        if *current_page.peek() != 0 {
+            current_page.set(0);
+        }
+    });
+
+    // Same, for the lineage-class filter.
+    use_effect(move || {
+        let _ = hidden_classes();
         if *current_page.peek() != 0 {
             current_page.set(0);
         }

@@ -79,29 +79,10 @@ impl LifecycleMark {
 }
 
 /// How much evidence a lineage holds, which decides what the engine may do
-/// with it once stale (see the [module doc](self#classes)).
-///
-/// Ordered by evidence: `Seed < Young < Protected`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum LineageClass {
-    /// Never extended since its founding pair (`n_real_updates == 1`).
-    Seed,
-    /// Extended, but below the protection thresholds.
-    Young,
-    /// At or above both thresholds of [`LifecycleConfig`].
-    Protected,
-}
-
-impl LineageClass {
-    /// The class as stored in `lineage_status.class`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Seed => "seed",
-            Self::Young => "young",
-            Self::Protected => "protected",
-        }
-    }
-}
+/// with it once stale (see the [module doc](self#classes)). Defined in
+/// `fink-fat-types`, shared with the SQL writers and the explorer; the
+/// protection thresholds are those of [`LifecycleConfig`].
+pub use fink_fat_types::LineageClass;
 
 /// Class of a candidate history from its evidence counters.
 ///

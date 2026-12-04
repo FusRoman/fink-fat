@@ -8,17 +8,15 @@ use crate::skybot_search::{dedup_hits_by_name, SkybotHit};
 /// one per service, so the "☰" toggle in
 /// [`super::trajectory_plot::TrajectoryPlot`] stays a single button. A
 /// section is skipped entirely when that service's hit list is empty.
+///
+/// The parent mounts it only while it is open and unmounts it on
+/// `on_close`, like the lineage page's other overlays.
 #[component]
 pub fn CrossMatchPanel(
     skybot_hits: Vec<SkybotHit>,
     cnd_hits: Vec<CndHit>,
-    open: bool,
     on_close: EventHandler<()>,
 ) -> Element {
-    if !open {
-        return rsx! {};
-    }
-
     let distinct_skybot_hits = dedup_hits_by_name(&skybot_hits);
 
     rsx! {

@@ -2,6 +2,7 @@ pub mod branch_tab;
 pub mod dynamic_pop_plot;
 pub mod family;
 pub mod interaction;
+pub mod lineage_class;
 mod lineage_table_glossary;
 pub mod orbit3d_plot;
 mod orbit3d_population_glossary;
@@ -25,6 +26,7 @@ use crate::homepage::{
     branch_tab::BranchTab,
     dynamic_pop_plot::{use_population_series, DynamicPopPlot, PopulationLegendBar},
     family::DynamicalFamily,
+    lineage_class::HIDDEN_BY_DEFAULT,
     orbit3d_plot::Orbit3DPlot,
     quality_tier::QualityTier,
     refresh_status::{
@@ -87,6 +89,12 @@ pub fn Home() -> Element {
     // chips (plot) and the "Quality" column filter (table).
     let hidden_tiers = use_signal(HashSet::<QualityTier>::new);
 
+    // Lineage classes turned off, shared by the (a, e) plot, the 3D view and
+    // the table. Unlike the two sets above it does not start empty: seeds and
+    // young lineages are hidden until the user turns them on (see
+    // `lineage_class` for why).
+    let hidden_classes = use_signal(|| HIDDEN_BY_DEFAULT.into_iter().collect::<HashSet<_>>());
+
     let mut plot_view = use_signal(|| HomepagePlotView::PopulationAe);
 
     // Bumped once a requested snapshot rebuild has actually landed. All three
@@ -98,7 +106,7 @@ pub fn Home() -> Element {
     // Shared with `PopulationLegendBar`, which stays visible across all 3
     // views: fetched once here rather than inside `DynamicPopPlot`, which is
     // now only mounted while the (a, e) view is active.
-    let orbital_data = use_population_series(refresh_token);
+    let orbital_data = use_population_series(refresh_token, hidden_classes);
 
     // `force = false`: rebuild only if the database changed; `true`: always.
     let request_refresh = move |force: bool| {
@@ -191,13 +199,19 @@ pub fn Home() -> Element {
 
             // Stays visible no matter which view is active below, since
             // `hidden_families`/`hidden_tiers` filter both the (a, e) plot
-            // and the lineage table. The view switch rides in the same row
+            // and the lineage table, and `hidden_classes` all three views. The view switch rides in the same row
             // rather than its own — it used to cost a whole extra row of
             // vertical space, which pushed the (a, e) plot's x axis below
             // the fold.
             div { class: "px-6 pt-4 flex items-start gap-4",
                 div { class: "flex-1 min-w-0",
-                    PopulationLegendBar { orbital_data, hidden_families, hidden_tiers }
+                    PopulationLegendBar {
+                        orbital_data,
+                        hidden_families,
+                        hidden_tiers,
+                        hidden_classes,
+                        refresh_token,
+                    }
                 }
                 div { class: "join bg-base-100 shadow-sm rounded-box shrink-0",
                     for view in HomepagePlotView::ALL {
@@ -217,7 +231,7 @@ pub fn Home() -> Element {
                         DynamicPopPlot { orbital_data, hidden_families, hidden_tiers }
                     },
                     HomepagePlotView::Orbit3D => rsx! {
-                        Orbit3DPlot {}
+                        Orbit3DPlot { hidden_classes, refresh_token }
                     },
                     HomepagePlotView::Table => rsx! {
                         div { class: "flex-1 min-h-0 flex flex-col",
@@ -225,6 +239,7 @@ pub fn Home() -> Element {
                                 search_query: search_input(),
                                 hidden_families,
                                 hidden_tiers,
+                                hidden_classes,
                                 refresh_token,
                             }
                         }
