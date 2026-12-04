@@ -18,6 +18,8 @@
 //!
 //! * [`JournalEntry::Alert`] for every alert accepted into the night (raw
 //!   record, arrival time included);
+//! * [`JournalEntry::Rejected`] for every other received alert — rejected,
+//!   duplicate or late — with only its `diaSourceId` and why;
 //! * [`JournalEntry::VisitEmitted`] each time a visit is handed to the
 //!   tracker — written *after* that visit's alerts, *before* any alert that
 //!   arrived after the visit was emitted.
@@ -43,9 +45,20 @@
 //! not whenever the restarted clock would have. Alerts arriving after a
 //! marker for their visit become leftovers again, as they were live.
 //!
-//! Only accepted alerts are journaled — rejected, duplicate or late ones
-//! would be rejected again — and only the open night: the journal is
-//! emptied when the night closes.
+//! Only accepted alerts are replayed: a [`JournalEntry::Rejected`] entry
+//! only counts. The journal holds what the driver received since the last
+//! close — the open night, preceded by the alerts rejected while no night
+//! was open — and is emptied when the night closes.
+//!
+//! # Counters
+//!
+//! The journal is also the record of the night's alert counts
+//! ([`NightCounters`](crate::night_counters::NightCounters)): every received
+//! alert leaves exactly one entry, so the counts rebuilt from the journal
+//! after a crash are those of the interrupted run. An alert the source
+//! redelivers after the restart (journaled, but not acknowledged before the
+//! crash) is recognised by its `diaSourceId` and dropped without a second
+//! count.
 //!
 //! # Durability
 //!
@@ -68,16 +81,43 @@
 use camino::Utf8Path;
 use fink_fat_io::framed_file;
 
-use crate::{error::Result, log_format::check_legacy_logs, record::AlertRecord};
+use crate::{error::Result, ingest::Rejection, log_format::check_legacy_logs, record::AlertRecord};
 
-/// Filename of the journal under the engine's `storage_path`. The `v2`
+/// Filename of the journal under the engine's `storage_path`. The `v3`
 /// is the format version (see [`crate::log_format`]): v2 added
-/// [`AlertRecord::dia_object_id`].
-pub const JOURNAL_FILENAME: &str = "night_journal.v2.rkyvlog";
+/// [`AlertRecord::dia_object_id`], v3 [`JournalEntry::Rejected`].
+pub const JOURNAL_FILENAME: &str = "night_journal.v3.rkyvlog";
 
 /// Filenames of the journal in older formats, checked by
 /// [`NightJournal::open`].
-pub const LEGACY_JOURNAL_FILENAMES: &[&str] = &["night_journal.rkyvlog"];
+pub const LEGACY_JOURNAL_FILENAMES: &[&str] =
+    &["night_journal.rkyvlog", "night_journal.v2.rkyvlog"];
+
+/// Why a received alert was not accepted into the night, as journaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum RejectReason {
+    /// [`Rejection::NoDiaObject`].
+    NoDiaObject,
+    /// [`Rejection::Cut`].
+    Cut,
+    /// [`Rejection::Unconvertible`].
+    Unconvertible,
+    /// [`Rejection::Duplicate`].
+    Duplicate,
+    /// The alert belongs to a night already closed.
+    Late,
+}
+
+impl From<&Rejection> for RejectReason {
+    fn from(rejection: &Rejection) -> Self {
+        match rejection {
+            Rejection::NoDiaObject => Self::NoDiaObject,
+            Rejection::Cut(_) => Self::Cut,
+            Rejection::Unconvertible(_) => Self::Unconvertible,
+            Rejection::Duplicate => Self::Duplicate,
+        }
+    }
+}
 
 /// One step of the open night, as recorded in the journal (see the
 /// [module doc](self#content)).
@@ -87,6 +127,13 @@ pub enum JournalEntry {
     /// belongs to the open night and was not a duplicate. Stored raw, so the
     /// replay re-ingests it under the current configuration.
     Alert(AlertRecord),
+    /// A received alert that was not accepted. Counted, never replayed.
+    Rejected {
+        /// The alert's `diaSourceId`.
+        dia_source_id: i64,
+        /// Why it was not accepted.
+        reason: RejectReason,
+    },
     /// The visit was handed to the tracker at this point of the alert
     /// sequence, with every alert of it journaled before this entry (and
     /// not already handed back as a leftover).
@@ -94,6 +141,18 @@ pub enum JournalEntry {
         /// Rubin `visit` identifier.
         visit: i64,
     },
+}
+
+impl JournalEntry {
+    /// The `diaSourceId` of the received alert this entry records; `None`
+    /// for a visit marker.
+    pub fn dia_source_id(&self) -> Option<i64> {
+        match self {
+            Self::Alert(record) => Some(record.dia_source_id),
+            Self::Rejected { dia_source_id, .. } => Some(*dia_source_id),
+            Self::VisitEmitted { .. } => None,
+        }
+    }
 }
 
 /// Writer of the open night's journal.
@@ -193,6 +252,10 @@ mod tests {
     fn entries() -> Vec<JournalEntry> {
         vec![
             JournalEntry::Alert(sample_record()),
+            JournalEntry::Rejected {
+                dia_source_id: 99,
+                reason: RejectReason::Late,
+            },
             JournalEntry::VisitEmitted {
                 visit: sample_record().visit,
             },
@@ -218,8 +281,8 @@ mod tests {
         drop(journal);
 
         let (_, replayed) = NightJournal::open(&path).unwrap();
-        assert_eq!(replayed.len(), 3);
-        assert_eq!(replayed[2], entries()[0]);
+        assert_eq!(replayed.len(), 4);
+        assert_eq!(replayed[3], entries()[0]);
     }
 
     #[test]
@@ -245,7 +308,7 @@ mod tests {
         drop(journal);
 
         let (_, replayed) = NightJournal::open(&path).unwrap();
-        assert_eq!(replayed.len(), 4, "appends land after the cut");
+        assert_eq!(replayed.len(), 6, "appends land after the cut");
     }
 
     #[test]
@@ -290,17 +353,23 @@ mod tests {
             .iter()
             .map(|entry| match entry {
                 JournalEntry::Alert(record) => (record.dia_source_id, record.dia_object_id),
-                JournalEntry::VisitEmitted { .. } => panic!("no marker was written"),
+                _ => panic!("only alerts were written"),
             })
             .collect();
         assert_eq!(alerts, vec![(1_234, Some(1_200)), (5_678, None)]);
     }
 
     #[test]
+    fn every_received_alert_entry_names_its_source() {
+        let ids: Vec<Option<i64>> = entries().iter().map(JournalEntry::dia_source_id).collect();
+        assert_eq!(ids, [Some(1_234), Some(99), None]);
+    }
+
+    #[test]
     fn a_journal_of_the_previous_format_blocks_the_opening_unless_empty() {
         let dir = TempDir::new().unwrap();
         let path = journal_path(&dir);
-        let legacy = dir.path().join(LEGACY_JOURNAL_FILENAMES[0]);
+        let legacy = dir.path().join(LEGACY_JOURNAL_FILENAMES[1]);
 
         std::fs::write(&legacy, b"").unwrap();
         assert!(NightJournal::open(&path).is_ok());

@@ -128,8 +128,8 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     );
     let resumed = resumed_driver.run().expect("resumed run");
     assert!(
-        resumed.n_duplicates > 0,
-        "redelivered alerts are deduplicated"
+        resumed.n_redelivered > 0,
+        "alerts journaled before the crash are dropped as redelivered"
     );
     assert!(resumed.n_late > 0, "alerts of closed nights are skipped");
 

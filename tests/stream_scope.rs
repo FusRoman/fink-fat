@@ -7,7 +7,8 @@
 //!
 //! * reject exactly those, counted apart, and account for every received
 //!   alert;
-//! * never let one into its night journal, so a restart cannot resurrect it;
+//! * journal one only as a rejection (its id and reason, for the night's
+//!   statistics), never as an alert, so a restart cannot resurrect it;
 //! * keep both identifiers of the accepted ones in the journal;
 //! * refuse to start over a journal of the previous format that still holds
 //!   entries, rather than silently drop an acknowledged night.
@@ -22,7 +23,7 @@ use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext
 use fink_fat_stream::{
     AlertRecord, Driver, DriverConfig, DriverStats, NightJournal, ReplaySource, StreamError,
     StreamPaths,
-    journal::{JournalEntry, LEGACY_JOURNAL_FILENAMES},
+    journal::{JournalEntry, LEGACY_JOURNAL_FILENAMES, RejectReason},
 };
 
 /// Alerts per replay batch: one, so the driver can be stopped anywhere.
@@ -67,7 +68,8 @@ fn assert_every_alert_accounted_for(stats: &DriverStats) {
             + stats.n_cut
             + stats.n_unconvertible
             + stats.n_duplicates
-            + stats.n_late,
+            + stats.n_late
+            + stats.n_redelivered,
         "{stats:?}"
     );
 }
@@ -116,8 +118,21 @@ fn a_stream_of_known_objects_only_tracks_nothing() {
     assert_eq!(stats.n_no_dia_object, alerts.len());
     assert_eq!((stats.n_accepted, stats.n_visits), (0, 0));
     assert_every_alert_accounted_for(&stats);
-    let journal = StreamPaths::under(&config).journal;
-    assert_eq!(std::fs::metadata(&journal).map_or(0, |m| m.len()), 0);
+    // No night ever opened: the journal keeps the rejections, to count
+    // them in the next night's statistics, and nothing to track.
+    let (_, entries) =
+        NightJournal::open(&StreamPaths::under(&config).journal).expect("read journal");
+    assert_eq!(entries.len(), alerts.len());
+    assert!(
+        entries.iter().all(|entry| matches!(
+            entry,
+            JournalEntry::Rejected {
+                reason: RejectReason::NoDiaObject,
+                ..
+            }
+        )),
+        "only rejections are journaled"
+    );
 }
 
 /// Stopped mid-night, the journal holds only in-scope alerts, each with the
@@ -151,7 +166,7 @@ fn the_journal_holds_only_in_scope_alerts_with_their_dia_object_id() {
         .iter()
         .filter_map(|entry| match entry {
             JournalEntry::Alert(record) => Some(record),
-            JournalEntry::VisitEmitted { .. } => None,
+            JournalEntry::Rejected { .. } | JournalEntry::VisitEmitted { .. } => None,
         })
         .collect();
     assert!(!journaled.is_empty(), "the open night is journaled");

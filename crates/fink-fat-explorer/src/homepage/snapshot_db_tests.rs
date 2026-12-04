@@ -18,7 +18,7 @@ use fink_fat_engine::{
 use fink_fat_sql::{
     build::TrajectoryRows,
     delta::NightDelta,
-    lifecycle::LifecycleSync,
+    lineage_tables::LineageSync,
     night_sync,
     sync_state::{self, RunPosition, SyncRecord},
     write_bulk_tables,
@@ -85,7 +85,7 @@ fn the_marker_changes_with_every_write_of_the_trajectory_tables() {
         );
         previous = current;
     };
-    let no_lifecycle = LifecycleSync::default();
+    let no_lifecycle = LineageSync::default();
     night_sync::rewrite_trajectory_tables(&mut client, &empty, &no_lifecycle, &record(61_000, 1))
         .expect("full rewrite");
     check("full rewrite");

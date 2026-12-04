@@ -1,6 +1,6 @@
 //! The branch-collection snapshot file (`branch_collection.rkyv`).
 //!
-//! The format (header, rkyv payload, legacy files) is the engine's: see
+//! The format (header, rkyv payload) is the engine's: see
 //! [`encode_snapshot_into`] and [`decode_snapshot`]. This module adds the
 //! file side:
 //!
@@ -28,9 +28,6 @@ use fink_fat_engine::{
 use crate::error::{IoError, Result};
 
 /// Read and decode the snapshot file at `path`.
-///
-/// Legacy header-less files are upgraded on the fly (see
-/// [`decode_snapshot`]).
 ///
 /// # Errors
 /// [`IoError::File`] when the file cannot be opened or mapped,
@@ -207,7 +204,7 @@ mod tests {
     use std::collections::HashSet;
 
     use fink_fat_engine::topocentric_kf::branching::{
-        IdCounters, SNAPSHOT_FILENAME, SNAPSHOT_VERSION, SnapshotFormat, parse_snapshot_header,
+        IdCounters, SNAPSHOT_FILENAME, SNAPSHOT_MAGIC,
     };
     use tempfile::TempDir;
 
@@ -231,6 +228,7 @@ mod tests {
             run_id: Some(RunId(0xfeed)),
             trashed: Vec::new(),
             pending_command_outcomes: Vec::new(),
+            pending_night_reports: Vec::new(),
         }
     }
 
@@ -255,12 +253,7 @@ mod tests {
         write(&path, &snapshot).unwrap();
 
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(
-            parse_snapshot_header(&bytes),
-            SnapshotFormat::Versioned {
-                version: SNAPSHOT_VERSION
-            }
-        );
+        assert_eq!(&bytes[..SNAPSHOT_MAGIC.len()], &SNAPSHOT_MAGIC);
         assert!(
             !Utf8PathBuf::from(format!("{path}.tmp")).exists(),
             "the temporary file must be renamed away"
@@ -375,13 +368,13 @@ mod tests {
     fn a_snapshot_without_a_run_gets_one_and_keeps_its_state() {
         let dir = TempDir::new().unwrap();
         let path = snapshot_path(&dir);
-        let mut legacy = sample_snapshot();
-        legacy.run_id = None;
-        write(&path, &legacy).unwrap();
+        let mut without_run = sample_snapshot();
+        without_run.run_id = None;
+        write(&path, &without_run).unwrap();
 
         let started = read_or_start(&path).unwrap();
         assert!(started.run_id.is_some());
-        let mut expected = legacy;
+        let mut expected = without_run;
         expected.run_id = started.run_id;
         assert_same(&read(&path).unwrap(), &expected);
     }

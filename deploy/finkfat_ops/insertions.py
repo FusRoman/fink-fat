@@ -33,6 +33,7 @@ REBUILT_TABLES = frozenset(
         "kf_state",
         "branch_best_state",
         "lineage_status",
+        "lineage_overview",
         "fink_fat_sync_state",
         "refinery_schema_history",
     }

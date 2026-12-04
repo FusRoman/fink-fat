@@ -71,8 +71,8 @@ use fink_fat_io::archive;
 use fink_fat_sql::{
     SqlError,
     build::{TrajectoryRows, build_archived_rows, referenced_obs_ids},
-    delta, incremental,
-    lifecycle::{self, LifecycleSync},
+    delta, incremental, lifecycle,
+    lineage_tables::LineageSync,
     night_sync::{self, DeltaCounts},
     rows::ObservationRow,
     schema,
@@ -340,10 +340,11 @@ impl SqlSink {
     /// Blocks for the duration of the sync (minutes at LSST scale for a full
     /// rewrite): called at a night close, when no alert is expected.
     ///
-    /// Every write also brings `lineage_status` to the collection's lineage
-    /// classes and trash, and records the outcomes of the admin commands
-    /// the engine applied ([`lifecycle::write_lifecycle`]), in the same
-    /// transaction.
+    /// Every write also, in the same transaction, brings `lineage_status`
+    /// to the collection's lineage classes and trash, records the outcomes
+    /// of the admin commands the engine applied, writes its pending night
+    /// reports and recomputes `lineage_overview`
+    /// ([`lineage_tables::write_lineage_tables`](fink_fat_sql::lineage_tables::write_lineage_tables)).
     ///
     /// # Arguments
     /// * `collection` – The state to publish, with its last closed night.
@@ -478,7 +479,7 @@ fn sync_collection(
         n_lineages: delta::lineage_count(published.iter().copied()) as i64,
         run: Some(run),
     };
-    let lifecycle = || LifecycleSync::of(collection, lifecycle_config);
+    let lineage = || LineageSync::of(collection, lifecycle_config);
     let kind = match sync_state::plan_sync(state.as_ref(), &EngineMark { run, night_id }) {
         SyncPlan::UpToDate => return Ok(None),
         SyncPlan::Diverged(divergence) => return Err(SinkFailure::Diverged(divergence)),
@@ -490,19 +491,19 @@ fn sync_collection(
                 client,
                 &delta,
                 &rows,
-                &lifecycle(),
+                &lineage(),
                 &record,
             )?)
         }
         SyncPlan::Full => {
             let rows = build_rows(client, &published)?;
-            night_sync::rewrite_trajectory_tables(client, &rows, &lifecycle(), &record)?;
+            night_sync::rewrite_trajectory_tables(client, &rows, &lineage(), &record)?;
             SyncKind::Full
         }
         SyncPlan::Reset => {
             let rows = build_rows(client, &published)?;
             let archived = build_archived_rows(&archive::read_log(archive_path)?);
-            night_sync::reset_to_run(client, &rows, &archived, &lifecycle(), &record)?;
+            night_sync::reset_to_run(client, &rows, &archived, &lineage(), &record)?;
             SyncKind::Reset
         }
     };

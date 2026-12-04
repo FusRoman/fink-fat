@@ -61,18 +61,11 @@ struct LineageSummaryRow {
     arc_length_days: f64,
 }
 
-/// Same non-finite sanitization used by `homepage::branch_tab::list_lineages`,
-/// duplicated here rather than shared because it is a tiny SQL fragment tied
-/// to the literal column name it sanitizes in each query.
+/// `cumulative_llr` as ranked by the best-branch rule (non-finite values
+/// count as 0): the SQL function the `V5` migration creates, mirror of the
+/// engine's `best_branch::ranked_llr`.
 #[cfg(feature = "server")]
-const SANITIZED_LLR_EXPR: &str = "
-    CASE
-        WHEN cumulative_llr = 'NaN'::double precision THEN 0
-        WHEN cumulative_llr = 'Infinity'::double precision THEN 0
-        WHEN cumulative_llr = '-Infinity'::double precision THEN 0
-        ELSE cumulative_llr
-    END
-";
+const SANITIZED_LLR_EXPR: &str = "fink_fat_ranked_llr(cumulative_llr)";
 
 /// This lineage's best branch's latest `orbit_fits` row, preferring an
 /// n-body differential-correction fit over a Gauss-IOD-only one whenever
@@ -201,7 +194,7 @@ pub async fn get_lineage_summary(
                    {SANITIZED_LLR_EXPR} AS cumulative_llr, n_real_updates, arc_length_days, n_nights
             FROM branches
             WHERE lineage_designation = $1
-            ORDER BY {SANITIZED_LLR_EXPR} DESC
+            ORDER BY {SANITIZED_LLR_EXPR} DESC, branch_id
             LIMIT 1
         )
         SELECT

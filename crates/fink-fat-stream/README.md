@@ -35,7 +35,8 @@ replay)       convert,    fsync before     in seqNum order    the night's own
 | `clock` | `NightClock`: when a night closes. Includes an analytic Sun for twilight. |
 | `night` | `LiveNight`: the engine's `NightSession`, plus a dataset holding only the open night's observations. |
 | `journal` | `NightJournal`: append-only log of the open night, used to rebuild it after a crash. |
-| `log_format` | Format versions of the journal and the outbox, carried by their filenames (`….v2.rkyvlog`). |
+| `night_counters` | `NightCounters`: the night's alert counts by fate, a fold of the journal (pure). |
+| `log_format` | Format versions of the journal and the outbox, carried by their filenames (`….v3.rkyvlog`, `….v2.rkyvlog`). |
 | `source` | `AlertSource` trait. `kafka`: `KafkaSource`, Fink's livestream (`kafka` feature). `replay`: `ReplaySource`, a parquet dump. `ColumnMap`: field names, shared by both. |
 | `sink` | `SqlSink`: writes to the explorer's Postgres through a durable outbox, without ever blocking tracking. |
 | `driver` | `Driver`: the loop that ties everything together. |
@@ -67,7 +68,7 @@ All files live under the engine's `storage_path`:
 | --- | --- |
 | `branch_collection.rkyv` | Snapshot written at each night close, in the same format as `fink-fat track`. It records the last closed night. |
 | `archived_trajectories.rkyvlog` | Archive of closed trajectories, in the same format as `fink-fat track`. |
-| `night_journal.v2.rkyvlog` | Journal of the open night: accepted alerts and "visit emitted" markers. |
+| `night_journal.v3.rkyvlog` | Journal of the open night: accepted alerts, the `diaSourceId` and reason of every other received alert, and "visit emitted" markers. |
 | `sql_outbox.v2.rkyvlog` | Rows not yet written to Postgres (see [Postgres](#postgres)). |
 
 The snapshot, the archive and the two logs are read and written through
@@ -77,9 +78,10 @@ snapshot, and on opening a log, a torn last frame left by a crash is cut off.
 Each batch from the source is journaled and fsynced **before** it is
 acknowledged.
 
-The `v2` in the journal and outbox names is their format version. At
+The `v3` / `v2` in the journal and outbox names is their format version. At
 start-up, an empty log of an older format (`night_journal.rkyvlog`,
-`sql_outbox.rkyvlog`) is removed; a non-empty one stops the driver, which
+`night_journal.v2.rkyvlog`, `sql_outbox.rkyvlog`) is removed; a non-empty
+one stops the driver, which
 cannot read it: finish it with the version that wrote it (let the night
 close and the outbox flush), or delete it knowingly.
 
@@ -94,8 +96,14 @@ On restart, the driver:
 1. loads the snapshot;
 2. replays the journal: visits are re-emitted exactly where the markers put
    them;
-3. resumes the source. Redelivered alerts are dropped as duplicates; alerts
-   of closed nights count as late.
+3. resumes the source. Alerts journaled before the crash and redelivered
+   (journaled, not yet acknowledged) are dropped without being counted
+   again; alerts of closed nights count as late.
+
+Every received alert leaves one journal entry, so the night's alert counts
+(received, accepted, rejected by reason, duplicates, late) are rebuilt from
+the journal after a crash: the night's report holds the same counts with or
+without a restart.
 
 A crash between the archive write and the snapshot appends the night's
 archived batch twice, with the same trajectories and designations.
@@ -110,7 +118,7 @@ its source of truth:
 | --- | --- | --- |
 | accepted alerts → `observations` | every batch | queued in `sql_outbox.v2.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
 | archived trajectories → `archived_trajectories` | every night close | same queue |
-| live and trashed branches → the 6 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands` | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README) |
+| live and trashed branches → the 6 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands`, the night's report → `night_summary` / `night_lineage_updates`, best branch per lineage → `lineage_overview` | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README); the night reports wait in the snapshot until a sync writes them |
 | pending admin commands ← `lineage_admin_commands` | every night open | read, then applied by the engine before the night's first visit; if Postgres is unreachable, read again at the next opening |
 
 Postgres failures are logged and counted, never fatal:

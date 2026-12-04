@@ -332,10 +332,12 @@ fn admin_commands_take_lineages_out_of_the_trash() {
     }
 }
 
-/// Digests of the 6 trajectory tables and `lineage_status`.
+/// Digests of the 6 trajectory tables, `lineage_status` and
+/// `lineage_overview`.
 fn published_digests(client: &mut Client) -> Vec<(i64, String)> {
     let mut digests = trajectory_digests(client);
     digests.push(digest(client, "lineage_status"));
+    digests.push(digest(client, "lineage_overview"));
     digests
 }
 
@@ -430,7 +432,9 @@ fn the_trash_is_published_and_each_command_recorded_once() {
             }
         ));
         let by_rewrite = published_digests(&mut client);
-        let tables = TRAJECTORY_TABLES.iter().chain(&["lineage_status"]);
+        let tables = TRAJECTORY_TABLES
+            .iter()
+            .chain(&["lineage_status", "lineage_overview"]);
         for ((table, by_delta), by_rewrite) in tables.zip(&by_delta).zip(&by_rewrite) {
             assert_eq!(
                 by_delta, by_rewrite,

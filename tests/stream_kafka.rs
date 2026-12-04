@@ -47,8 +47,8 @@ use apache_avro::{Reader, Schema, writer::datum::GenericDatumWriter};
 use common::{
     archived_hash, combine_unordered, database_url,
     kafka::{
-        FINK_SHAPED_SCHEMA, alert_messages, bootstrap, create_topic, kafka_config, produce,
-        produce_alerts, resolve_bootstrap, unique_name, with_millisecond_arrivals,
+        FINK_SHAPED_SCHEMA, TestTopic, alert_messages, bootstrap, create_topic, kafka_config,
+        produce, produce_alerts, resolve_bootstrap, unique_name, with_millisecond_arrivals,
     },
     load_fixture, night_fingerprint,
     sql::{
@@ -142,7 +142,7 @@ fn assert_kafka_run_matches_the_replay(partitions: i32) {
     let Some(bootstrap) = bootstrap() else { return };
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("equivalence");
+    let topic = TestTopic::new(&bootstrap, "equivalence");
     produce_alerts(&bootstrap, &topic, &alerts, partitions);
 
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
@@ -206,7 +206,7 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
     let Some(bootstrap) = bootstrap() else { return };
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("resume");
+    let topic = TestTopic::new(&bootstrap, "resume");
     produce_alerts(&bootstrap, &topic, &alerts, partitions);
     let group = unique_name("group");
 
@@ -296,7 +296,7 @@ fn a_kafka_run_publishes_what_convert_would_load() {
     let _database = lock_database();
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("database");
+    let topic = TestTopic::new(&bootstrap, "database");
     produce_alerts(&bootstrap, &topic, &alerts, PARTITIONS);
     let mut client = connect();
     reset_database(&mut client);
@@ -353,7 +353,7 @@ fn assert_a_stopped_run_publishes_every_row_once(
     let _database = lock_database();
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("resume_database");
+    let topic = TestTopic::new(&bootstrap, "resume_database");
     produce_alerts(&bootstrap, &topic, &alerts, partitions);
     let group = unique_name("group");
     let mut client = connect();
@@ -427,7 +427,7 @@ fn assert_a_stopped_run_publishes_every_row_once(
     assert_tables_match_convert(&mut client, &collection, "resumed Kafka run");
 }
 
-/// Row count of each of the 9 loaded tables, in `common::sql::TABLES` order.
+/// Row count of each of the 10 loaded tables, in `common::sql::TABLES` order.
 fn table_sizes(client: &mut postgres::Client) -> Vec<i64> {
     table_digests(client)
         .into_iter()
@@ -468,7 +468,7 @@ fn an_idle_partition_does_not_hold_the_others_back() {
     let Some(bootstrap) = bootstrap() else { return };
     let (_tmp, obs_dataset, _) = load_fixture();
     let alerts = with_millisecond_arrivals(&synthetic_alerts(&obs_dataset));
-    let topic = unique_name("idle");
+    let topic = TestTopic::new(&bootstrap, "idle");
     // Three partitions, everything in partition 0: 1 and 2 stay empty.
     create_topic(&bootstrap, &topic, 3);
     produce(&bootstrap, &topic, &alert_messages(&alerts), 1);
@@ -502,7 +502,7 @@ fn both_identifiers_cross_the_broker_unchanged() {
             ..alert
         })
         .collect();
-    let topic = unique_name("identifiers");
+    let topic = TestTopic::new(&bootstrap, "identifiers");
     produce_alerts(&bootstrap, &topic, &alerts, 1);
 
     let mut source =
@@ -540,7 +540,7 @@ fn an_undecodable_message_is_skipped_and_committed() {
         messages[0].2,
     );
     messages.insert(1, poison);
-    let topic = unique_name("poison");
+    let topic = TestTopic::new(&bootstrap, "poison");
     produce(&bootstrap, &topic, &messages, 1);
     let group = unique_name("group");
 
@@ -563,7 +563,7 @@ fn a_raised_stop_flag_stops_without_closing_the_night() {
     let config = engine_config(&storage_dir(&tmp, "kafka"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
-    let topic = unique_name("stop");
+    let topic = TestTopic::new(&bootstrap, "stop");
     let driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
         None,
@@ -615,7 +615,7 @@ fn real_fink_alerts_are_consumed_in_arrival_order() {
     order.sort_by_key(|&i| (expected[i].0, expected[i].1));
     let messages: Vec<_> = order.iter().map(|&i| messages[i].clone()).collect();
     expected.sort();
-    let topic = unique_name("real");
+    let topic = TestTopic::new(&bootstrap, "real");
     create_topic(&bootstrap, &topic, 3);
     produce(&bootstrap, &topic, &messages, 3);
 

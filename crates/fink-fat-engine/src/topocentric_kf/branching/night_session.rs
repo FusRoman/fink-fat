@@ -49,6 +49,7 @@ use crate::{
             AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, TrashedLineage,
             resolve_admin_commands,
         },
+        night_report::{AlertCounts, NightReport, lineage_night_updates},
         orchestrate::{
             GateRecord, OrchestrateEvent, PrefilterAnchor, compute_prefilter_anchors,
             lineage_might_be_in_visit, resolve_observer_state, spawn_branches_for_lineage,
@@ -90,7 +91,6 @@ impl IdCounters {
     ///
     /// Only a lower bound on the true counters: an id whose last holder was
     /// pruned or archived is not in `ids` and could be re-issued. Used to
-    /// rebuild counters that were never persisted (legacy snapshots) and to
     /// guard against hand-assembled collections.
     pub fn above(ids: impl IntoIterator<Item = (u64, u64)>) -> Self {
         ids.into_iter()
@@ -193,6 +193,14 @@ pub struct NightSession<'state_lf, 'bank_config> {
     /// Trajectories archived tonight by admin commands; the stale purge's
     /// are added at close.
     archived: Vec<ArchivedTrajectory>,
+    /// Night reports a sync has not written yet, carried over unchanged
+    /// (see [`night_report`](super::night_report#exactly-once)).
+    pending_night_reports: Vec<NightReport>,
+    /// The lineage-id counter when the night opened: lineages at or above
+    /// it are tonight's seeds (see [`lineage_night_updates`]).
+    first_new_lineage_id: u64,
+    /// Lineages reactivated by admin commands tonight.
+    n_reactivated: usize,
     /// Visits fed to [`Self::advance_visit`] so far.
     n_visits: usize,
     /// Of those, visits skipped because the observer state did not resolve.
@@ -255,6 +263,9 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             trashed: collection.trashed,
             pending_command_outcomes: collection.pending_command_outcomes,
             archived: Vec::new(),
+            pending_night_reports: collection.pending_night_reports,
+            first_new_lineage_id: ids.next_lineage_id,
+            n_reactivated: 0,
             n_visits: 0,
             n_unresolved_visits: 0,
         })
@@ -343,6 +354,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
                     CommandOutcome::Reactivated => {
                         branch.reactivated_at = Some(now);
                         self.branches.push(branch);
+                        self.n_reactivated += 1;
                     }
                     CommandOutcome::NotInTrash => {}
                 }
@@ -535,10 +547,11 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     ///
     /// # Returns
     /// The collection for the next night (`current_step + 1`), carrying this
-    /// night's archived arcs (stale purge and admin deletes), gate records
-    /// and consumed-then-pruned ids, the trash (with the protected lineages
-    /// gone stale tonight), the pending command outcomes, the advanced id
-    /// counters and the night as its last closed one.
+    /// night's archived arcs (stale purge and admin deletes), gate records,
+    /// consumed-then-pruned ids and [`NightReport`] (alert counts left at
+    /// zero), the trash (with the protected lineages gone stale tonight), the
+    /// pending command outcomes and night reports, the advanced id counters
+    /// and the night as its last closed one.
     ///
     /// # Errors
     /// Propagates a discovery failure (see [`seed_new_lineages_from_leftovers`]).
@@ -567,6 +580,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             LifecycleMark::new(self.current_step, self.night_id),
         );
         self.archived.extend(archived);
+        let n_trashed = trashed.len();
         self.trashed.extend(trashed);
         OrchestrateEvent::NightPruningSummary {
             n_branches_before_n_scan,
@@ -609,6 +623,20 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         )?;
         branches.extend(new_lineages);
 
+        let report = NightReport {
+            night_id: self.night_id.map(u32::from),
+            step: self.current_step,
+            n_visits: self.n_visits,
+            lineages: lineage_night_updates(
+                &branches,
+                self.current_step,
+                self.first_new_lineage_id,
+            ),
+            n_trashed,
+            n_reactivated: self.n_reactivated,
+            alerts: AlertCounts::default(),
+        };
+
         Ok(BranchCollection {
             branches,
             last_night_consumed_then_pruned_ids: consumed_then_pruned_ids,
@@ -620,6 +648,8 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             archived: self.archived,
             trashed: self.trashed,
             pending_command_outcomes: self.pending_command_outcomes,
+            last_night_report: Some(report),
+            pending_night_reports: self.pending_night_reports,
         })
     }
 }

@@ -63,8 +63,8 @@ deal with the network or a global subscriber have their own error:
   building the whole buffer in memory. That file is fsynced, then renamed
   over the target, and the parent directory is fsynced. At any moment the
   target holds either the previous snapshot or the new one, complete.
-- **Legacy files**: snapshots without a header, or of an older format
-  version, are upgraded when they are read.
+- **Other versions**: a snapshot without the header, or of another format
+  version, is refused with an error naming it; there is no upgrade.
 - **Run identity**: `load_or_start` (used by `track` and the stream) makes
   sure the collection belongs to a tracking run. A snapshot without a
   `RunId` (a new storage, or a file older than run ids) gets a random one,

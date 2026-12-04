@@ -32,8 +32,11 @@
 //! version ([`SNAPSHOT_VERSION`], little-endian `u32`) and zero padding —
 //! followed by the rkyv-encoded [`BranchCollectionSnapshot`]. The header
 //! length is a multiple of 16 so the payload keeps rkyv's alignment inside
-//! the memory-mapped file. A file without the magic is a legacy, pre-header
-//! snapshot and is still readable (see [`parse_snapshot_header`]).
+//! the memory-mapped file.
+//!
+//! There is no upgrade path: a file of another version, or without the
+//! magic, is refused with a clear error. Bump [`SNAPSHOT_VERSION`] at every
+//! change of the snapshot's layout; the run then starts again from scratch.
 //!
 //! Only the encoding lives here: reading the file (memory map) and writing it
 //! durably (temporary file, fsync, atomic rename) is `fink_fat_io::snapshot`.
@@ -52,8 +55,8 @@ use crate::{
     spacetime_bucket::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchSnapshot,
-        branch::BranchSnapshotV2,
         lifecycle::{AppliedCommand, TrashedLineage, TrashedLineageSnapshot},
+        night_report::NightReport,
         night_session::{IdCounters, NightSession},
         orchestrate::{GateRecord, OrchestrateEvent},
         run_id::RunId,
@@ -68,56 +71,46 @@ use crate::{
 /// (which only reads it, for `tracking_analysis --from-snapshot`).
 pub const SNAPSHOT_FILENAME: &str = "branch_collection.rkyv";
 
-/// First bytes of every headered snapshot file (see the
+/// First bytes of every snapshot file (see the
 /// [module doc](self#snapshot-file-format)).
 pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FFATSNAP";
 
-/// Snapshot format version written by this build.
-///
-/// * `0` — legacy, header-less file (implicit; never written any more).
-/// * `1` — header, plus persisted [`IdCounters`] and last closed night.
-/// * `2` — plus the [`RunId`].
-/// * `3` — plus the trash and the pending admin-command outcomes, and two
-///   new branch fields (`n_nights`, `reactivated_at`).
-pub const SNAPSHOT_VERSION: u32 = 3;
+/// Snapshot format version written and read by this build — the only one it
+/// reads (see the [module doc](self#snapshot-file-format)).
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 /// Byte length of the snapshot header: magic, version, padding.
 pub const SNAPSHOT_HEADER_LEN: usize = 16;
 
-/// Layout of a snapshot file, as told by its first bytes (see
-/// [`parse_snapshot_header`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SnapshotFormat {
-    /// No magic: the whole file is a legacy, header-less rkyv payload.
-    LegacyV0,
-    /// Headered file; the payload starts at [`SNAPSHOT_HEADER_LEN`].
-    Versioned {
-        /// Format version read from the header.
-        version: u32,
-    },
-    /// The magic is there but the header is cut short.
-    TruncatedHeader,
-}
-
-/// Header written in front of a snapshot payload of format `version`.
-pub fn snapshot_header(version: u32) -> [u8; SNAPSHOT_HEADER_LEN] {
+/// Header written in front of a snapshot payload: the magic, the version
+/// and zero padding.
+fn snapshot_header() -> [u8; SNAPSHOT_HEADER_LEN] {
     let mut header = [0; SNAPSHOT_HEADER_LEN];
     header[..SNAPSHOT_MAGIC.len()].copy_from_slice(&SNAPSHOT_MAGIC);
-    header[SNAPSHOT_MAGIC.len()..SNAPSHOT_MAGIC.len() + 4].copy_from_slice(&version.to_le_bytes());
+    header[SNAPSHOT_MAGIC.len()..SNAPSHOT_MAGIC.len() + 4]
+        .copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
     header
 }
 
-/// Tell a snapshot file's layout from its leading `bytes` (the whole file is
-/// fine). Pure: no validation of the payload itself.
-pub fn parse_snapshot_header(bytes: &[u8]) -> SnapshotFormat {
+/// Check the header at the start of `bytes` (the whole file is fine). Pure:
+/// the payload itself is not validated.
+///
+/// # Errors
+/// [`SnapshotError::NotASnapshot`] without the magic,
+/// [`SnapshotError::TruncatedHeader`] when the file stops inside the header,
+/// [`SnapshotError::UnsupportedVersion`] for another version than
+/// [`SNAPSHOT_VERSION`].
+fn check_snapshot_header(bytes: &[u8]) -> Result<(), SnapshotError> {
     if !bytes.starts_with(&SNAPSHOT_MAGIC) {
-        return SnapshotFormat::LegacyV0;
+        return Err(SnapshotError::NotASnapshot);
     }
-    match bytes.get(SNAPSHOT_MAGIC.len()..SNAPSHOT_HEADER_LEN) {
-        Some(rest) => SnapshotFormat::Versioned {
-            version: u32::from_le_bytes(rest[..4].try_into().expect("4-byte slice")),
-        },
-        None => SnapshotFormat::TruncatedHeader,
+    let version = bytes
+        .get(SNAPSHOT_MAGIC.len()..SNAPSHOT_MAGIC.len() + 4)
+        .filter(|_| bytes.len() >= SNAPSHOT_HEADER_LEN)
+        .ok_or(SnapshotError::TruncatedHeader)?;
+    match u32::from_le_bytes(version.try_into().expect("4-byte slice")) {
+        SNAPSHOT_VERSION => Ok(()),
+        other => Err(SnapshotError::UnsupportedVersion(other)),
     }
 }
 
@@ -162,7 +155,7 @@ pub struct BranchCollection<'state_lf, 'bank_config> {
     /// `2`. Carried unchanged through every night.
     pub run_id: Option<RunId>,
     /// Last night advanced with a known [`NightId`]; `None` for a fresh
-    /// collection, a legacy snapshot, or when no night was ever named. A
+    /// collection, or when no night was ever named. A
     /// night at or before it is refused by [`NightSession::begin`] (see
     /// [`Self::is_night_closed`]).
     pub last_closed_night_id: Option<NightId>,
@@ -201,6 +194,17 @@ pub struct BranchCollection<'state_lf, 'bank_config> {
     /// clears it once a sync recorded them. Recording them again is
     /// harmless.
     pub pending_command_outcomes: Vec<AppliedCommand>,
+    /// What happened during the night just advanced (see
+    /// [`night_report`](super::night_report)), its alert counts at zero;
+    /// `None` before the first night and after a snapshot load. Not
+    /// persisted: a caller that publishes it moves it to
+    /// [`Self::pending_night_reports`] before saving the snapshot.
+    pub last_night_report: Option<NightReport>,
+    /// Night reports the database may not have written yet (see
+    /// [`night_report`](super::night_report#exactly-once)). Persisted; a
+    /// caller clears it once a sync wrote them. Writing them again is
+    /// harmless.
+    pub pending_night_reports: Vec<NightReport>,
 }
 
 /// Owned, borrow-free snapshot of a [`BranchCollection`], for persisting the
@@ -230,133 +234,25 @@ pub struct BranchCollectionSnapshot {
     pub trashed: Vec<TrashedLineageSnapshot>,
     /// See [`BranchCollection::pending_command_outcomes`].
     pub pending_command_outcomes: Vec<AppliedCommand>,
+    /// See [`BranchCollection::pending_night_reports`].
+    pub pending_night_reports: Vec<NightReport>,
 }
 
-/// Payload of a format-`2` snapshot, kept only to read files written
-/// before the trash existed.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct BranchCollectionSnapshotV2 {
-    branches: Vec<BranchSnapshotV2>,
-    last_night_consumed_then_pruned_ids: HashSet<ObsId>,
-    current_step: usize,
-    ids: IdCounters,
-    last_closed_night_id: Option<u32>,
-    run_id: Option<RunId>,
-}
-
-/// Payload of a format-`1` snapshot, kept only to read files written
-/// before the [`RunId`] was persisted.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct BranchCollectionSnapshotV1 {
-    branches: Vec<BranchSnapshotV2>,
-    last_night_consumed_then_pruned_ids: HashSet<ObsId>,
-    current_step: usize,
-    ids: IdCounters,
-    last_closed_night_id: Option<u32>,
-}
-
-/// Payload of a legacy, header-less snapshot (format `0`), kept only to read
-/// files written before the format was versioned.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct BranchCollectionSnapshotV0 {
-    branches: Vec<BranchSnapshotV2>,
-    last_night_consumed_then_pruned_ids: HashSet<ObsId>,
-    current_step: usize,
-}
-
-impl From<BranchCollectionSnapshotV0> for BranchCollectionSnapshot {
-    /// Upgrade a legacy payload. Its id counters were never persisted, so
-    /// they are rebuilt one past the live ids — the best available bound, but
-    /// ids of lineages archived before the upgrade may be issued again.
-    fn from(legacy: BranchCollectionSnapshotV0) -> Self {
-        let ids = IdCounters::above(legacy.branches.iter().map(|b| (b.branch_id, b.lineage_id)));
-        BranchCollectionSnapshotV2 {
-            branches: legacy.branches,
-            last_night_consumed_then_pruned_ids: legacy.last_night_consumed_then_pruned_ids,
-            current_step: legacy.current_step,
-            ids,
-            last_closed_night_id: None,
-            run_id: None,
-        }
-        .into()
-    }
-}
-
-impl From<BranchCollectionSnapshotV1> for BranchCollectionSnapshot {
-    /// Upgrade a format-`1` payload: everything is kept, the run is unknown
-    /// (`fink_fat_io::snapshot::load_or_start` gives it one).
-    fn from(v1: BranchCollectionSnapshotV1) -> Self {
-        BranchCollectionSnapshotV2 {
-            branches: v1.branches,
-            last_night_consumed_then_pruned_ids: v1.last_night_consumed_then_pruned_ids,
-            current_step: v1.current_step,
-            ids: v1.ids,
-            last_closed_night_id: v1.last_closed_night_id,
-            run_id: None,
-        }
-        .into()
-    }
-}
-
-impl From<BranchCollectionSnapshotV2> for BranchCollectionSnapshot {
-    /// Upgrade a format-`2` payload: an empty trash, no pending command
-    /// outcome, and each branch upgraded (see [`BranchSnapshotV2`]).
-    fn from(v2: BranchCollectionSnapshotV2) -> Self {
-        Self {
-            branches: v2.branches.into_iter().map(BranchSnapshot::from).collect(),
-            last_night_consumed_then_pruned_ids: v2.last_night_consumed_then_pruned_ids,
-            current_step: v2.current_step,
-            ids: v2.ids,
-            last_closed_night_id: v2.last_closed_night_id,
-            run_id: v2.run_id,
-            trashed: Vec::new(),
-            pending_command_outcomes: Vec::new(),
-        }
-    }
-}
-
-/// Decode a whole snapshot file's `bytes`, whatever its format.
+/// Decode a whole snapshot file's `bytes`.
 ///
 /// `bytes` must start on a 16-byte boundary (true of a memory map) so the
 /// payload keeps rkyv's alignment.
 ///
 /// # Errors
-/// [`SnapshotError::TruncatedHeader`] / [`SnapshotError::UnsupportedVersion`]
-/// for a bad header, [`SnapshotError::Decode`] when the payload fails rkyv
-/// validation.
+/// [`SnapshotError::NotASnapshot`] without the magic,
+/// [`SnapshotError::TruncatedHeader`] when the file stops inside the header,
+/// [`SnapshotError::UnsupportedVersion`] for another version than
+/// [`SNAPSHOT_VERSION`], [`SnapshotError::Decode`] when the payload fails
+/// rkyv validation.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<BranchCollectionSnapshot, SnapshotError> {
-    let decode_err = |e: rkyv::rancor::Error| SnapshotError::Decode(e.to_string());
-    match parse_snapshot_header(bytes) {
-        SnapshotFormat::Versioned {
-            version: SNAPSHOT_VERSION,
-        } => rkyv::from_bytes::<BranchCollectionSnapshot, rkyv::rancor::Error>(
-            &bytes[SNAPSHOT_HEADER_LEN..],
-        )
-        .map_err(decode_err),
-        SnapshotFormat::Versioned { version: 2 } => rkyv::from_bytes::<
-            BranchCollectionSnapshotV2,
-            rkyv::rancor::Error,
-        >(&bytes[SNAPSHOT_HEADER_LEN..])
-        .map(BranchCollectionSnapshot::from)
-        .map_err(decode_err),
-        SnapshotFormat::Versioned { version: 1 } => rkyv::from_bytes::<
-            BranchCollectionSnapshotV1,
-            rkyv::rancor::Error,
-        >(&bytes[SNAPSHOT_HEADER_LEN..])
-        .map(BranchCollectionSnapshot::from)
-        .map_err(decode_err),
-        SnapshotFormat::Versioned { version } => Err(SnapshotError::UnsupportedVersion(version)),
-        SnapshotFormat::TruncatedHeader => Err(SnapshotError::TruncatedHeader),
-        SnapshotFormat::LegacyV0 => {
-            let legacy = rkyv::from_bytes::<BranchCollectionSnapshotV0, rkyv::rancor::Error>(bytes)
-                .map_err(decode_err)?;
-            tracing::warn!(
-                "legacy snapshot without header: id counters rebuilt from live branches, \
-                 last closed night unknown"
-            );
-            Ok(legacy.into())
-        }
-    }
+    check_snapshot_header(bytes)?;
+    rkyv::from_bytes::<BranchCollectionSnapshot, rkyv::rancor::Error>(&bytes[SNAPSHOT_HEADER_LEN..])
+        .map_err(|e| SnapshotError::Decode(e.to_string()))
 }
 
 /// Encode `snapshot` into `writer` in the current format
@@ -383,7 +279,7 @@ pub fn encode_snapshot_into<W: Write>(
     mut writer: W,
 ) -> Result<W, SnapshotError> {
     writer
-        .write_all(&snapshot_header(SNAPSHOT_VERSION))
+        .write_all(&snapshot_header())
         .map_err(SnapshotError::Write)?;
     Ok(rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
         snapshot,
@@ -469,6 +365,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
                 .map(TrashedLineage::to_snapshot)
                 .collect(),
             pending_command_outcomes: self.pending_command_outcomes.clone(),
+            pending_night_reports: self.pending_night_reports.clone(),
         }
     }
 
@@ -507,6 +404,8 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
                 })
                 .collect(),
             pending_command_outcomes: snapshot.pending_command_outcomes,
+            last_night_report: None,
+            pending_night_reports: snapshot.pending_night_reports,
         }
     }
 
@@ -530,6 +429,8 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             archived: Vec::new(),
             trashed: Vec::new(),
             pending_command_outcomes: Vec::new(),
+            last_night_report: None,
+            pending_night_reports: Vec::new(),
         }
     }
 
@@ -648,7 +549,11 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::topocentric_kf::branching::lifecycle::{CommandOutcome, LifecycleMark};
+    use crate::topocentric_kf::branching::{
+        BranchId,
+        lifecycle::{CommandOutcome, LifecycleMark},
+        night_report::{AlertCounts, LineageNightUpdate},
+    };
 
     /// Branch-free snapshot carrying distinctive values in every other field.
     fn sample_snapshot() -> BranchCollectionSnapshot {
@@ -668,6 +573,27 @@ mod tests {
                 outcome: CommandOutcome::Reactivated,
                 applied_at: LifecycleMark::new(11, Some(NightId(60_311))),
             }],
+            pending_night_reports: vec![NightReport {
+                night_id: Some(60_311),
+                step: 11,
+                n_visits: 40,
+                lineages: vec![LineageNightUpdate {
+                    lineage_id: 76,
+                    lineage_designation: BranchId("L76".into()),
+                    is_new: true,
+                }],
+                n_trashed: 2,
+                n_reactivated: 1,
+                alerts: AlertCounts {
+                    n_received: 9,
+                    n_accepted: 5,
+                    n_rejected_no_object: 1,
+                    n_rejected_cut: 1,
+                    n_rejected_unconvertible: 0,
+                    n_rejected_duplicate: 1,
+                    n_late: 1,
+                },
+            }],
         }
     }
 
@@ -683,43 +609,45 @@ mod tests {
         assert_eq!(a.run_id, b.run_id);
         assert_eq!(a.trashed.len(), b.trashed.len());
         assert_eq!(a.pending_command_outcomes, b.pending_command_outcomes);
+        assert_eq!(a.pending_night_reports, b.pending_night_reports);
     }
 
     #[test]
-    fn header_round_trips_through_the_parser() {
-        let header = snapshot_header(SNAPSHOT_VERSION);
-        assert_eq!(
-            parse_snapshot_header(&header),
-            SnapshotFormat::Versioned {
-                version: SNAPSHOT_VERSION
-            }
-        );
+    fn the_header_carries_the_magic_and_the_version() {
+        let header = snapshot_header();
+        assert!(check_snapshot_header(&header).is_ok());
+        assert_eq!(&header[..8], &SNAPSHOT_MAGIC);
         assert_eq!(&header[12..], &[0; 4], "padding must be zeroed");
     }
 
     #[test]
-    fn bytes_without_magic_are_legacy() {
-        assert_eq!(parse_snapshot_header(&[]), SnapshotFormat::LegacyV0);
-        assert_eq!(parse_snapshot_header(&[0xAB; 64]), SnapshotFormat::LegacyV0);
-    }
-
-    #[test]
-    fn magic_with_short_header_is_truncated() {
-        let header = snapshot_header(SNAPSHOT_VERSION);
-        for len in [SNAPSHOT_MAGIC.len(), SNAPSHOT_HEADER_LEN - 1] {
-            assert_eq!(
-                parse_snapshot_header(&header[..len]),
-                SnapshotFormat::TruncatedHeader
-            );
+    fn bytes_without_magic_are_refused() {
+        for bytes in [&[][..], &[0xAB; 64][..]] {
+            assert!(matches!(
+                decode_snapshot(bytes),
+                Err(SnapshotError::NotASnapshot)
+            ));
         }
     }
 
     #[test]
-    fn unknown_version_is_refused() {
-        let header = snapshot_header(SNAPSHOT_VERSION + 1);
+    fn magic_with_short_header_is_truncated() {
+        let header = snapshot_header();
+        for len in [SNAPSHOT_MAGIC.len(), SNAPSHOT_HEADER_LEN - 1] {
+            assert!(matches!(
+                check_snapshot_header(&header[..len]),
+                Err(SnapshotError::TruncatedHeader)
+            ));
+        }
+    }
+
+    #[test]
+    fn another_version_is_refused() {
+        let mut header = snapshot_header();
+        header[8..12].copy_from_slice(&(SNAPSHOT_VERSION - 1).to_le_bytes());
         assert!(matches!(
             decode_snapshot(&header),
-            Err(SnapshotError::UnsupportedVersion(v)) if v == SNAPSHOT_VERSION + 1
+            Err(SnapshotError::UnsupportedVersion(v)) if v == SNAPSHOT_VERSION - 1
         ));
     }
 
@@ -734,12 +662,7 @@ mod tests {
     fn a_snapshot_round_trips_through_encoding() {
         let snapshot = sample_snapshot();
         let bytes = encode_snapshot_into(&snapshot, Vec::new()).unwrap();
-        assert_eq!(
-            parse_snapshot_header(&bytes),
-            SnapshotFormat::Versioned {
-                version: SNAPSHOT_VERSION
-            }
-        );
+        assert!(check_snapshot_header(&bytes).is_ok());
         assert_same(&decode_snapshot(&aligned(&bytes)).unwrap(), &snapshot);
     }
 
@@ -748,79 +671,8 @@ mod tests {
         let snapshot = sample_snapshot();
         let bytes = encode_snapshot_into(&snapshot, Vec::new()).unwrap();
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).unwrap();
-        assert_eq!(
-            &bytes[..SNAPSHOT_HEADER_LEN],
-            &snapshot_header(SNAPSHOT_VERSION)
-        );
+        assert_eq!(&bytes[..SNAPSHOT_HEADER_LEN], &snapshot_header());
         assert_eq!(&bytes[SNAPSHOT_HEADER_LEN..], &payload[..]);
-    }
-
-    #[test]
-    fn legacy_v0_bytes_are_upgraded_on_decode() {
-        let legacy = BranchCollectionSnapshotV0 {
-            branches: Vec::new(),
-            last_night_consumed_then_pruned_ids: HashSet::from([4]),
-            current_step: 5,
-        };
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&legacy).unwrap();
-
-        let upgraded = decode_snapshot(&bytes).unwrap();
-        assert_eq!(upgraded.current_step, 5);
-        assert_eq!(
-            upgraded.last_night_consumed_then_pruned_ids,
-            HashSet::from([4])
-        );
-        assert_eq!(upgraded.ids, IdCounters::default());
-        assert_eq!(upgraded.last_closed_night_id, None);
-        assert_eq!(upgraded.run_id, None);
-    }
-
-    #[test]
-    fn v1_bytes_are_upgraded_without_a_run() {
-        let v1 = BranchCollectionSnapshotV1 {
-            branches: Vec::new(),
-            last_night_consumed_then_pruned_ids: HashSet::from([4]),
-            current_step: 5,
-            ids: IdCounters {
-                next_branch_id: 30,
-                next_lineage_id: 8,
-            },
-            last_closed_night_id: Some(61_000),
-        };
-        let mut bytes = snapshot_header(1).to_vec();
-        bytes.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&v1).unwrap());
-
-        let upgraded = decode_snapshot(&aligned(&bytes)).unwrap();
-        assert_eq!(upgraded.current_step, 5);
-        assert_eq!(upgraded.ids, v1.ids);
-        assert_eq!(upgraded.last_closed_night_id, Some(61_000));
-        assert_eq!(upgraded.run_id, None);
-        assert!(upgraded.trashed.is_empty());
-    }
-
-    #[test]
-    fn v2_bytes_are_upgraded_with_an_empty_trash() {
-        let v2 = BranchCollectionSnapshotV2 {
-            branches: Vec::new(),
-            last_night_consumed_then_pruned_ids: HashSet::from([4]),
-            current_step: 5,
-            ids: IdCounters {
-                next_branch_id: 30,
-                next_lineage_id: 8,
-            },
-            last_closed_night_id: Some(61_000),
-            run_id: Some(RunId(7)),
-        };
-        let mut bytes = snapshot_header(2).to_vec();
-        bytes.extend_from_slice(&rkyv::to_bytes::<rkyv::rancor::Error>(&v2).unwrap());
-
-        let upgraded = decode_snapshot(&aligned(&bytes)).unwrap();
-        assert_eq!(upgraded.current_step, 5);
-        assert_eq!(upgraded.ids, v2.ids);
-        assert_eq!(upgraded.last_closed_night_id, Some(61_000));
-        assert_eq!(upgraded.run_id, Some(RunId(7)));
-        assert!(upgraded.trashed.is_empty());
-        assert!(upgraded.pending_command_outcomes.is_empty());
     }
 
     #[test]

@@ -13,7 +13,8 @@ use crate::{
     SqlError,
     build::{self, TrajectoryRows},
     copy, delta,
-    lifecycle::{self, LifecycleSync, StatusWrite},
+    lifecycle::StatusWrite,
+    lineage_tables::{LineageSync, write_lineage_tables},
     night_sync,
     rows::ObservationRow,
     schema,
@@ -125,7 +126,7 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 
 /// Full reload: loads `branch_collection` and `observation_rows` into the
 /// Postgres database at `database_url`, replacing whatever the 8 loaded
-/// tables and `lineage_status` held.
+/// tables, `lineage_status` and `lineage_overview` held.
 ///
 /// # Steps
 /// 0. Migrate the persistent tables to the latest schema version
@@ -141,8 +142,11 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 /// 7. If the snapshot does not continue the run the tables held
 ///    ([`sync_state::divergence`]), unlink the explorer's history from the
 ///    replaced branches ([`night_sync::detach_explorer_history`]).
-/// 8. Replace `lineage_status` and record the outcomes of the snapshot's
-///    applied admin commands ([`lifecycle::write_lifecycle`]).
+/// 8. Write the lineage tables ([`write_lineage_tables`]): replace
+///    `lineage_status`, record the outcomes of the snapshot's applied admin
+///    commands, write its pending night reports (nights already in
+///    `night_summary` kept), recompute `lineage_overview`. The per-night
+///    tables are history: never truncated.
 /// 9. Record the load in `fink_fat_sync_state` ([`sync_state::record_sync`],
 ///    no synced night, the snapshot's run): the explorer sees a new
 ///    `sync_generation`.
@@ -239,9 +243,9 @@ pub fn write_bulk_tables(
     }
 
     // 8.
-    lifecycle::write_lifecycle(
+    write_lineage_tables(
         &mut transaction,
-        &LifecycleSync::of(branch_collection, lifecycle_config),
+        &LineageSync::of(branch_collection, lifecycle_config),
         StatusWrite::Replace,
     )?;
 

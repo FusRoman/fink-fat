@@ -545,7 +545,9 @@ lineage is processed in parallel:
   stale when its best branch has not had a real update for
   `max_lineage_lifetime_nights` and its LLR is below `stale_llr_floor`, or,
   whatever its LLR, after `hard_stale_nights`. A purged lineage is not lost:
-  its best branch becomes an `ArchivedTrajectory` if it has at least
+  its best branch (`branching::best_branch`: highest `cumulative_llr`, a
+  non-finite value counted as 0, lowest `branch_id` on a tie — the rule the
+  database and the explorer apply too) becomes an `ArchivedTrajectory` if it has at least
   `archive_min_real_updates` real updates. Stopping the propagation of a
   coasting lineage (whose error box keeps growing and mis-associating) and
   keeping its reconstruction are two separate concerns.
@@ -561,6 +563,13 @@ lineage is processed in parallel:
   so it goes back to the trash if it goes stale again. Applied commands stay
   in `BranchCollection::pending_command_outcomes` until the database records
   them, and are never applied twice.
+- **Night report** (`branching::night_report`): the close also reports
+  what the night did — visits, lineages with a real update that night
+  (extended, or seeded by its discovery), lineages trashed, lineages
+  reactivated — in `BranchCollection::last_night_report` (not persisted).
+  A caller publishing to a database (the stream) adds its alert counts and
+  moves it to `BranchCollection::pending_night_reports`, persisted until a
+  sync writes it.
 
 ### 4. Discovery
 
@@ -598,7 +607,7 @@ Components larger than `max_component_size` (default 8) are dissolved.
 
 | File (under `storage_path`) | Content |
 | --- | --- |
-| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters, the last closed night, the `RunId` of the tracking run (the namespace of those IDs), the trashed lineages and the outcomes of admin commands not yet recorded by the database (format 3). A file without the header, or of an older format version, is upgraded on read. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
+| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters, the last closed night, the `RunId` of the tracking run (the namespace of those IDs), the trashed lineages, the outcomes of admin commands not yet recorded by the database, and the night reports not yet written to it. A file without the header, or of another format version, is refused: there is no upgrade, a layout change bumps `SNAPSHOT_VERSION` and the run starts again from scratch. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
 | `archived_trajectories.rkyvlog` | Append-only `framed_log`. Each frame is a little-endian `u64` length followed by an rkyv `Vec<ArchivedTrajectory>` (one batch per night). A truncated last frame is ignored on read. A corrupt complete frame is an error. |
 
 The engine only converts between these formats and bytes. Reading and writing
