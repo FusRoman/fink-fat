@@ -3640,7 +3640,8 @@
         {
           "name": "id",
           "type": "bigint",
-          "nullable": false
+          "nullable": false,
+          "comment": "Command identifier, assigned by the database: commands are applied in id order."
         },
         {
           "name": "lineage_designation",

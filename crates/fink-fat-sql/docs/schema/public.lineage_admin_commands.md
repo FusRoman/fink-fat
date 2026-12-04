@@ -8,7 +8,7 @@ Queue of admin commands on trashed lineages. Inserted by an admin; read by the s
 
 | Name                | Type                     | Default | Nullable | Children | Parents | Comment                                                                                                                                                                                                                                          |
 | ------------------- | ------------------------ | ------- | -------- | -------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| id                  | bigint                   |         | false    |          |         |                                                                                                                                                                                                                                                  |
+| id                  | bigint                   |         | false    |          |         | Command identifier, assigned by the database: commands are applied in id order.                                                                                                                                                                  |
 | lineage_designation | text                     |         | false    |          |         | Lineage targeted (lineage_status.lineage_designation, by value).                                                                                                                                                                                 |
 | action              | text                     |         | false    |          |         | delete: archive the trashed lineage (archived_trajectories) and drop it from the trash and the trajectory tables. reactivate: track it again, its staleness age counted from the reactivation; it goes back to the trash if it goes stale again. |
 | requested_at        | timestamp with time zone | now()   | false    |          |         | When the command was queued.                                                                                                                                                                                                                     |
@@ -45,7 +45,7 @@ erDiagram
 
 
 "public.lineage_admin_commands" {
-  bigint id ""
+  bigint id "Command identifier, assigned by the database: commands are applied in id order."
   text lineage_designation "Lineage targeted (lineage_status.lineage_designation, by value)."
   text action "delete: archive the trashed lineage (archived_trajectories) and drop it from the trash and the trajectory tables. reactivate: track it again, its staleness age counted from the reactivation; it goes back to the trash if it goes stale again."
   timestamp_with_time_zone requested_at "When the command was queued."

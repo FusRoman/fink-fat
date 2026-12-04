@@ -125,6 +125,9 @@ COMMENT ON TABLE lineage_admin_commands IS
 'and completed by the sync that publishes the night, in the same transaction. A command is '
 'applied once: the engine also remembers the commands it applied until a sync recorded them.';
 
+COMMENT ON COLUMN lineage_admin_commands.id IS
+'Command identifier, assigned by the database: commands are applied in id order.';
+
 COMMENT ON COLUMN lineage_admin_commands.lineage_designation IS
 'Lineage targeted (lineage_status.lineage_designation, by value).';
 

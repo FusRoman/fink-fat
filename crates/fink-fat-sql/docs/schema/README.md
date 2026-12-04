@@ -272,7 +272,7 @@ erDiagram
   bigint reactivated_at_night "Night (MJD of its dayObs) of the last reactivation; its staleness age counts from there. NULL when never reactivated, or when the night was advanced without a name."
 }
 "public.lineage_admin_commands" {
-  bigint id ""
+  bigint id "Command identifier, assigned by the database: commands are applied in id order."
   text lineage_designation "Lineage targeted (lineage_status.lineage_designation, by value)."
   text action "delete: archive the trashed lineage (archived_trajectories) and drop it from the trash and the trajectory tables. reactivate: track it again, its staleness age counted from the reactivation; it goes back to the trash if it goes stale again."
   timestamp_with_time_zone requested_at "When the command was queued."
