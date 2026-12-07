@@ -10,6 +10,7 @@
 use dioxus::prelude::*;
 
 use crate::help_popover::HelpPopover;
+use crate::homepage::lineage_class::ClassReferenceList;
 use crate::homepage::population_plot_glossary::{FamilyReferenceList, TierReferenceList};
 
 /// A short description of the table, shown above the glossary.
@@ -17,8 +18,9 @@ pub(super) const TABLE_DESCRIPTION: &str = "One row per lineage — its best bra
     Click a sortable column header to sort by it, click again to flip direction. Click the \
     Lineage link to open that lineage's page; click elsewhere on a row to expand it and see the \
     lineage's other branches, if it has any. The search box above matches a lineage's \
-    designation, case-insensitively, anywhere in the string. The family/tier legend above the \
-    view switch filters this table the same way it filters the (a, e) plot.";
+    designation, case-insensitively, anywhere in the string. The family/tier/class legend above \
+    the view switch filters this table the same way it filters the (a, e) plot; seeds and young \
+    lineages are hidden by default.";
 
 /// Column reference, in table order.
 pub(super) const COLUMNS: &[(&str, &str)] = &[
@@ -29,6 +31,10 @@ pub(super) const COLUMNS: &[(&str, &str)] = &[
     (
         "Lineage",
         "The lineage's designation — click it to open that lineage's page. Not sortable.",
+    ),
+    (
+        "Class",
+        "Lineage class badge (protected, young or seed) — see the reference below. Not sortable.",
     ),
     (
         "Family",
@@ -88,6 +94,8 @@ pub fn LineageTableGlossary() -> Element {
             FamilyReferenceList {}
             div { class: "font-semibold mb-2 mt-3", "Quality tiers" }
             TierReferenceList {}
+            div { class: "font-semibold mb-2 mt-3", "Lineage classes" }
+            ClassReferenceList {}
         }
     }
 }

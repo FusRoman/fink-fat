@@ -178,7 +178,7 @@ fn status_row(fact: LineageFacts<'_>) -> LineageStatusRow {
             STATUS_ACTIVE
         }
         .to_string(),
-        class: fact.class.as_str().to_string(),
+        class: fact.class.as_column().to_string(),
         trashed_at_night: fact.trash.and_then(|(mark, _)| night_column(mark)),
         trash_reason: fact.trash.map(|(_, reason)| reason.as_str().to_string()),
         reactivated: fact.reactivated_at.is_some(),

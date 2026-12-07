@@ -12,7 +12,8 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 
-use crate::fit_pipeline::params::{OrbitFitParams, MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
+use crate::fit_pipeline::params::OrbitFitParams;
+use crate::homepage::quality_tier::{MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
 use crate::lineage_page::observations_table::{get_lineage_observations, ObservationRow};
 use crate::orbit_fit::latest::{get_latest_fit_params, get_latest_orbit_fit_result};
 use crate::orbit_fit::run::start_orbit_fit;

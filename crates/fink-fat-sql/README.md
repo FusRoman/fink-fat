@@ -78,6 +78,7 @@ documented by a `COMMENT ON COLUMN` in that same migration.
 | `src/lineage_tables.rs` | `write_lineage_tables`: the three above, in the transaction of every write of the trajectory tables. |
 | `src/night_sync.rs` | Nightly sync of the trajectory tables, by delta or by full rewrite, each in one transaction (streaming pipeline). |
 | `src/sync_state.rs` | `fink_fat_sync_state`: the record of each write (with its tracking run), and the choice between delta, full rewrite, reset and refusal. |
+| `src/queries/` | Read-side SQL text shared by `fink-fat submit` and the explorer, which run it with their own clients: the inputs of the quality tier (`quality_tier.rs`), a lineage's best branch and its observations (`branch.rs`). |
 | `src/error.rs` | `SqlError`. |
 | `sql/**/*.sql` | The DDL itself, kept as plain SQL so it can be read, diffed, linted and run with `psql` (see [SQL scripts](#sql-scripts)). |
 | `examples/create_schema.rs` | Recreates a database and creates every table in it, without data (used to generate the schema docs, and to try the migrations on a throwaway database). |

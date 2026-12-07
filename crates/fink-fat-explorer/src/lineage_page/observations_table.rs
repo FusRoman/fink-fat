@@ -90,7 +90,7 @@ pub(crate) async fn fetch_branch_observations(
 
     let pool = get_pool().await;
     let rows: Vec<ObservationRowSql> =
-        sqlx::query_as(fink_fat_ades::model::FETCH_BRANCH_OBSERVATIONS_QUERY)
+        sqlx::query_as(fink_fat_sql::queries::branch::FETCH_BRANCH_OBSERVATIONS_QUERY)
             .bind(branch_id)
             .fetch_all(pool)
             .await?;

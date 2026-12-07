@@ -1,6 +1,6 @@
-//! Per-branch orbit-fit quality tier: a cascade of conditions on the orbit
-//! fit and on the observation sampling that decides whether a lineage is
-//! worth submitting to the MPC.
+//! Orbit-fit quality tier of a branch: a cascade of conditions on its latest
+//! orbit fit and on its observation sampling that decides whether a lineage
+//! is worth submitting to the MPC.
 //!
 //! [`QualityTier::WellSampledIdentified`]/[`QualityTier::Identified`] mark a
 //! numerically good fit that matches a known object (not a new find). They
@@ -14,13 +14,10 @@
 //! but never included in a run, or been attempted and failed — three states
 //! told apart by recording failures separately.
 //!
-//! Shared with `fink-fat`'s `submit` CLI (this crate has no dependency on
-//! `fink-fat-explorer`'s Postgres client or web framework), together with
-//! [`WELL_SAMPLED_NIGHTS_QUERY`] and [`CROSS_MATCH_LINEAGES_QUERY`] — the raw
-//! SQL text both the explorer's async `sqlx` queries and the CLI's
-//! synchronous `postgres` queries run, so "is this lineage eligible for MPC
-//! submission" can never silently drift between the web UI's badge and the
-//! CLI's actual gate.
+//! Shared by `fink-fat submit`'s eligibility gate and every place the
+//! explorer shows a tier, so "is this lineage eligible for MPC submission"
+//! has one definition. The SQL reading the cascade's inputs is shared the
+//! same way, in `fink_fat_sql::queries::quality_tier`.
 
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +95,33 @@ pub const MIN_NIGHTS_FOR_CONSTRAINT: i64 = 3;
 /// each: two same-night points pin down that night's angular rate directly,
 /// a stronger geometric signal than the arc across nights alone.
 pub const MIN_WELL_SAMPLED_NIGHTS: i64 = 5;
+
+/// Minimum number of observations for an orbit fit: a differential
+/// correction of 6 free elements needs at least 3 optical observations (6
+/// scalar measurements). A branch with fewer is not eligible for the bulk
+/// fit ([`QualityTier::Ineligible`]), and the single-lineage fit refuses a
+/// smaller selection.
+pub const MIN_OBSERVATIONS: usize = 3;
+
+/// Minimum time baseline (days) across the observations of an orbit fit.
+/// Below this, the arc is too short for the correction to reliably
+/// constrain all six elements. Same role as [`MIN_OBSERVATIONS`].
+pub const MIN_BASELINE_DAYS: f64 = 0.25;
+
+/// Whether a branch is eligible for the bulk orbit fit: at least
+/// [`MIN_OBSERVATIONS`] observations spanning at least
+/// [`MIN_BASELINE_DAYS`]. `fink_fat_sql::queries::quality_tier::ELIGIBLE_BRANCH_QUERY`
+/// applies the same predicate in SQL.
+///
+/// # Arguments
+/// * `n_observations` — the branch's observation count.
+/// * `arc_length_days` — time between its first and last observation, days.
+///
+/// # Return
+/// `true` if both thresholds are met.
+pub fn is_fit_eligible(n_observations: i64, arc_length_days: f64) -> bool {
+    n_observations >= MIN_OBSERVATIONS as i64 && arc_length_days >= MIN_BASELINE_DAYS
+}
 
 /// Submission-worthiness tier of one branch's latest orbit-fit attempt,
 /// ordered best (submission-ready) to worst (structurally out of reach).
@@ -281,96 +305,6 @@ pub fn assign_quality_tier(
         (false, true) => QualityTier::Identified,
     }
 }
-
-/// Minimum number of observations a branch needs to be eligible for an
-/// orbit fit attempt at all — see [`ELIGIBLE_BRANCH_QUERY`]. Mirrors
-/// `fink-fat-explorer::fit_pipeline::params::MIN_OBSERVATIONS`; kept as an
-/// independent copy here (a plain numeric literal, not `pub(crate)`-scoped
-/// in that module) rather than a cross-crate dependency, since
-/// `fink-fat-explorer` is not something this crate can depend on. If that
-/// constant ever changes, update this one to match.
-pub const MIN_OBSERVATIONS: i64 = 3;
-
-/// Minimum time baseline (days) across a branch's observations for it to be
-/// fit-eligible — see [`ELIGIBLE_BRANCH_QUERY`]. Mirrors
-/// `fink-fat-explorer::fit_pipeline::params::MIN_BASELINE_DAYS` (see
-/// [`MIN_OBSERVATIONS`]'s doc for why this is a separate copy).
-pub const MIN_BASELINE_DAYS: f64 = 0.25;
-
-/// Every branch the bulk orbit fit would attempt right now: at least
-/// [`MIN_OBSERVATIONS`] observations spanning at least [`MIN_BASELINE_DAYS`].
-/// Bind `$1 = MIN_OBSERVATIONS`, `$2 = MIN_BASELINE_DAYS`. Mirrors
-/// `fink-fat-explorer::fit_pipeline::params::ELIGIBLE_BRANCH_QUERY` (see
-/// [`MIN_OBSERVATIONS`]'s doc for why this is a separate copy) — this is the
-/// `eligible` input [`assign_quality_tier`] needs.
-pub const ELIGIBLE_BRANCH_QUERY: &str = "
-    SELECT bo.branch_id, b.lineage_designation
-    FROM branch_observations bo
-    JOIN branches b ON b.branch_id = bo.branch_id
-    JOIN observations o ON o.id = bo.obs_id
-    GROUP BY bo.branch_id, b.lineage_designation
-    HAVING count(*) >= $1 AND (max(o.mjd_tt) - min(o.mjd_tt)) >= $2
-";
-
-/// A branch's latest `orbit_fits` row, just the columns [`assign_quality_tier`]
-/// needs — the `latest_fit` input.
-pub const LATEST_ORBIT_FIT_QUERY: &str = "
-    SELECT DISTINCT ON (branch_id) branch_id, fit_method, num_measurements, fitted_at
-    FROM orbit_fits
-    WHERE branch_id IS NOT NULL
-    ORDER BY branch_id, fitted_at DESC
-";
-
-/// A branch's latest recorded failed bulk-fit attempt, if any — the
-/// `latest_failure_at` input.
-pub const LATEST_ORBIT_FIT_FAILURE_QUERY: &str = "
-    SELECT DISTINCT ON (branch_id) branch_id, attempted_at
-    FROM orbit_fit_failures
-    ORDER BY branch_id, attempted_at DESC
-";
-
-/// Number of distinct nights (`observations.night_id`) on which each branch
-/// has two or more observations — the geometric bar
-/// [`QualityTier::WellSampledDiscovery`] adds on top of [`QualityTier::Discovery`].
-/// Shared verbatim by `fink-fat-explorer`'s homepage snapshot (async `sqlx`)
-/// and `fink-fat submit`'s eligibility check (synchronous `postgres`).
-pub const WELL_SAMPLED_NIGHTS_QUERY: &str = "
-    SELECT branch_id, COUNT(*) AS well_sampled_nights
-    FROM (
-        SELECT bo.branch_id, o.night_id, COUNT(*) AS n
-        FROM branch_observations bo
-        JOIN observations o ON o.id = bo.obs_id
-        GROUP BY bo.branch_id, o.night_id
-    ) per_night
-    WHERE n >= 2
-    GROUP BY branch_id
-";
-
-/// Every `lineage_designation` with an active CND or Skybot cross-match hit
-/// — Skybot counts any observation ever positively matched; CND only counts
-/// the lineage's *latest* check attempt (an older positive hit superseded by
-/// a clean re-check no longer counts), mirroring
-/// `fink-fat-explorer::cross_match_status::build_cross_match_index`'s fold
-/// semantics exactly. Shared so `fink-fat submit`'s eligibility check can
-/// reproduce the same `has_cross_match` gate
-/// [`assign_quality_tier`] needs without depending on the explorer's own
-/// `sqlx`-based module.
-pub const CROSS_MATCH_LINEAGES_QUERY: &str = "
-    SELECT DISTINCT lineage_designation
-    FROM (
-        SELECT lineage_designation
-        FROM skybot_obs_status
-        WHERE jsonb_array_length(hits) > 0
-        UNION ALL
-        SELECT lineage_designation
-        FROM (
-            SELECT DISTINCT ON (lineage_designation) lineage_designation, hits
-            FROM cnd_queries
-            ORDER BY lineage_designation, queried_at DESC
-        ) latest_cnd
-        WHERE jsonb_array_length(hits) > 0
-    ) matched
-";
 
 #[cfg(test)]
 mod tests {
@@ -557,6 +491,13 @@ mod tests {
         assert!(QualityTier::IodOnly < QualityTier::Failed);
         assert!(QualityTier::Failed < QualityTier::NotFitted);
         assert!(QualityTier::NotFitted < QualityTier::Ineligible);
+    }
+
+    #[test]
+    fn fit_eligibility_needs_both_thresholds() {
+        assert!(is_fit_eligible(MIN_OBSERVATIONS as i64, MIN_BASELINE_DAYS));
+        assert!(!is_fit_eligible(MIN_OBSERVATIONS as i64 - 1, 10.0));
+        assert!(!is_fit_eligible(100, MIN_BASELINE_DAYS / 2.0));
     }
 
     #[test]

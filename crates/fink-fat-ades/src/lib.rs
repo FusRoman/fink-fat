@@ -4,13 +4,14 @@
 //! binary's `submit` CLI subcommand.
 //!
 //! Every item in this crate is a pure function or a plain data type: no
-//! Postgres, no `reqwest` HTTP calls, no filesystem access, no async runtime.
-//! Both consumers do their own I/O (`fink-fat-explorer` via async `sqlx` +
-//! `reqwest`, `fink-fat`'s CLI via the synchronous `postgres` crate +
-//! `reqwest::blocking`) and call into this crate only for request shaping,
-//! response parsing, and the submission-quality-tier decision — so the two
-//! can never silently drift on what an ADES document, a valid submission, or
-//! an "eligible for submission" lineage actually means.
+//! Postgres and no SQL text, no `reqwest` HTTP calls, no filesystem access,
+//! no async runtime. Both consumers do their own I/O (`fink-fat-explorer`
+//! via async `sqlx` + `reqwest`, `fink-fat`'s CLI via the synchronous
+//! `postgres` crate + `reqwest::blocking`) and call into this crate only for
+//! request shaping and response parsing — so the two can never silently
+//! drift on what an ADES document or a valid submission actually means. The
+//! SQL both read the database with lives in `fink-fat-sql`'s `queries`
+//! module.
 //!
 //! # Module layout
 //!
@@ -27,10 +28,6 @@
 //!   production, JSON Submission Status API.
 //! - [`wamo`] — request-body building and response parsing for MPC's WAMO
 //!   per-observation status API.
-//! - [`quality_tier`] — the [`quality_tier::QualityTier`] submission-quality
-//!   cascade and its `well_sampled_nights`/cross-match query text, shared so
-//!   the CLI's eligibility gate and the explorer's homepage badge can never
-//!   disagree.
 //! - [`submitter_config`] — [`submitter_config::SubmitterConfig`], the
 //!   submitter/telescope identity shape shared by `fink-fat submit`'s
 //!   `--submitter-config` YAML file and the explorer's form that generates
@@ -48,7 +45,6 @@ pub mod format_epoch;
 pub mod lsst_band;
 pub mod model;
 pub mod mpc_submission;
-pub mod quality_tier;
 pub mod schema_validation;
 pub mod submission_status_api;
 pub mod submitter_config;

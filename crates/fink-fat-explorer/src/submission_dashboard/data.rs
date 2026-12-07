@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::query::SubmissionQuery;
 
 /// One lineage ready to hand to `fink-fat submit`: eligible
-/// ([`fink_fat_ades::quality_tier::QualityTier::is_submission_eligible`])
+/// ([`fink_fat_types::QualityTier::is_submission_eligible`])
 /// and not already present in `mpc_submissions`.
 ///
 /// This is a **preview**, not the authoritative gate: `fink-fat submit`'s
