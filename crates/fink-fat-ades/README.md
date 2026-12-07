@@ -5,14 +5,15 @@ for Fink-FAT: turning a tracked lineage into an ADES submission, checking it,
 and interpreting what the MPC answers. It is shared by the `fink-fat submit`
 CLI and by [`fink-fat-explorer`](../fink-fat-explorer/README.md) (ADES export
 of the lineage page, submission dashboard), so both always agree on what a
-valid document and an eligible lineage are.
+valid document is.
 
-The crate does no I/O: no Postgres, no HTTP, no filesystem, no async runtime
-(the only side effect is reading the clock for today's date in
-`format_epoch`). Each consumer fetches the data and performs the HTTP calls
-itself, and calls this crate to shape requests, parse responses and decide
-eligibility. Everything is therefore unit tested without a database or a
-network.
+The crate does no I/O: no Postgres and no SQL text, no HTTP, no filesystem,
+no async runtime (the only side effect is reading the clock for today's date
+in `format_epoch`). Each consumer fetches the data and performs the HTTP calls
+itself, and calls this crate to shape requests and parse responses. The
+queries both consumers read the database with live in
+[`fink-fat-sql`](../fink-fat-sql/README.md) (`queries` module). Everything
+here is therefore unit tested without a database or a network.
 
 ## Workflow
 
@@ -22,7 +23,8 @@ From the observations of a lineage's best branch to an MPC verdict:
    [`fink-fat-types`](../fink-fat-types/README.md)) classifies the lineage
    (`WellSampledDiscovery`, `Discovery`, `WellSampledIdentified`,
    `Identified`, `Unconstrained`, …) from the inputs read by the queries of
-   `quality_tier`. Only the discovery tiers are submitted.
+   `fink-fat-sql` (`queries::quality_tier`). Only the discovery tiers are
+   submitted.
 2. **Singleton nights**: `model::remove_singleton_nights` drops every
    observation alone in its night. The MPC rejects a whole batch that contains
    one.
@@ -94,7 +96,6 @@ fn to_ades_xml(
 | `mpc_submission` | `SubmitEndpoint`, request shaping and response parsing for `submit_xml` / `submit_xml_test`, and the test status page. |
 | `submission_status_api` | Response parsing for the JSON Submission Status API. |
 | `wamo` | Request body and response parsing for the WAMO per-observation status API. |
-| `quality_tier` | The SQL query text reading the inputs of the `QualityTier` cascade (defined in `fink-fat-types`), shared by the CLI eligibility gate and the explorer badges. |
 | `submitter_config` | `SubmitterConfig`: the submitter and telescope identity, read from `fink-fat submit --submitter-config` and produced by the explorer form. |
 | `format_epoch`, `lsst_band` | Formatting helpers used by `model`. |
 | `error` | `AdesError`, returned by every fallible function. |

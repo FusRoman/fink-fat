@@ -17,7 +17,7 @@
 //! Shared by `fink-fat submit`'s eligibility gate and every place the
 //! explorer shows a tier, so "is this lineage eligible for MPC submission"
 //! has one definition. The SQL reading the cascade's inputs is shared the
-//! same way, in `fink_fat_ades::quality_tier`.
+//! same way, in `fink_fat_sql::queries::quality_tier`.
 
 use serde::{Deserialize, Serialize};
 
@@ -110,7 +110,7 @@ pub const MIN_BASELINE_DAYS: f64 = 0.25;
 
 /// Whether a branch is eligible for the bulk orbit fit: at least
 /// [`MIN_OBSERVATIONS`] observations spanning at least
-/// [`MIN_BASELINE_DAYS`]. `fink_fat_ades::quality_tier::ELIGIBLE_BRANCH_QUERY`
+/// [`MIN_BASELINE_DAYS`]. `fink_fat_sql::queries::quality_tier::ELIGIBLE_BRANCH_QUERY`
 /// applies the same predicate in SQL.
 ///
 /// # Arguments

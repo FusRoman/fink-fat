@@ -78,7 +78,6 @@ use common::{
     },
     stream::{DIA_OBJECT_ID_OFFSET, engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_ades::model::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_QUERY};
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     topocentric_kf::branching::{Branch, BranchCollection, RunId},
@@ -88,6 +87,7 @@ use fink_fat_sql::{
     build::{build_archived_rows, referenced_obs_ids},
     delta, incremental,
     night_sync::{self, DeltaCounts},
+    queries::branch::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_QUERY},
     rows::ObservationRow,
     sync_state::{self, Divergence},
 };

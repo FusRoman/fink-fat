@@ -42,7 +42,7 @@ use crate::homepage::quality_tier::{
 use crate::homepage::series_route::etag_for;
 use crate::homepage::series_wire::{encode_series, SeriesWireError};
 use crate::homepage::snapshot_refresh::{tracked, BuildStep};
-use fink_fat_ades::quality_tier::{
+use fink_fat_sql::queries::quality_tier::{
     ELIGIBLE_BRANCH_QUERY, LATEST_ORBIT_FIT_FAILURE_QUERY, LATEST_ORBIT_FIT_QUERY,
 };
 
@@ -185,7 +185,7 @@ pub async fn read_data_marker(pool: &PgPool) -> Result<DataMarker, sqlx::Error> 
     sqlx::query_as(DATA_MARKER_QUERY).fetch_one(pool).await
 }
 
-/// One row of [`fink_fat_ades::quality_tier::ELIGIBLE_BRANCH_QUERY`] —
+/// One row of [`fink_fat_sql::queries::quality_tier::ELIGIBLE_BRANCH_QUERY`] —
 /// only `branch_id` is used here, but that query also selects
 /// `lineage_designation` (needed by `bulk_orbit_fit::run`, its other
 /// caller), so the shape has to match both columns.
@@ -197,7 +197,7 @@ struct EligibleBranchRow {
 }
 
 /// A branch's latest `orbit_fits` row
-/// ([`fink_fat_ades::quality_tier::LATEST_ORBIT_FIT_QUERY`]), just the
+/// ([`fink_fat_sql::queries::quality_tier::LATEST_ORBIT_FIT_QUERY`]), just the
 /// columns [`assign_quality_tier`] needs.
 #[derive(sqlx::FromRow)]
 struct LatestFitRow {
@@ -266,7 +266,7 @@ async fn build_best_orbit_index(
 }
 
 /// A branch's latest recorded failed bulk-fit attempt
-/// ([`fink_fat_ades::quality_tier::LATEST_ORBIT_FIT_FAILURE_QUERY`]).
+/// ([`fink_fat_sql::queries::quality_tier::LATEST_ORBIT_FIT_FAILURE_QUERY`]).
 #[derive(sqlx::FromRow)]
 struct LatestFailureRow {
     branch_id: i64,

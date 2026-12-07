@@ -196,7 +196,7 @@ pub(super) const FAMILY_GROUPS: &[(&str, &[FamilyEntry])] = &[
 ];
 
 /// [`QualityTier`] reference, condensed from the tier's own doc comments in
-/// `fink_fat_ades::quality_tier`. Ordered best to worst, same as
+/// `fink_fat_types::quality_tier`. Ordered best to worst, same as
 /// [`QualityTier::ALL`].
 pub(super) const TIER_ENTRIES: &[(QualityTier, &str)] = &[
     (

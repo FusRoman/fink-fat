@@ -46,18 +46,20 @@ use fink_fat_types::quality_tier::{
 
 use fink_fat_ades::{
     model::{
-        AdesHeaderInput, FETCH_BRANCH_OBSERVATIONS_QUERY, NightObservation, ObservationRow,
-        RESOLVE_BEST_BRANCH_QUERY, check_submission_recommendations, normalize_trk_sub,
-        remove_singleton_nights,
+        AdesHeaderInput, NightObservation, ObservationRow, check_submission_recommendations,
+        normalize_trk_sub, remove_singleton_nights,
     },
     mpc_submission::{McpSubmissionRequest, SubmitEndpoint, parse_mpc_submission_response},
+    schema_validation::check_local_schema_violations,
+    survey::Survey,
+    xml::{ades_document_to_xml, build_ades_document},
+};
+use fink_fat_sql::queries::{
+    branch::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_QUERY},
     quality_tier::{
         BRANCH_LATEST_FIT_FAILURE_QUERY, BRANCH_LATEST_ORBIT_FIT_QUERY, BRANCH_TIER_FACTS_QUERY,
         LINEAGE_HAS_CROSS_MATCH_QUERY,
     },
-    schema_validation::check_local_schema_violations,
-    survey::Survey,
-    xml::{ades_document_to_xml, build_ades_document},
 };
 
 use crate::submit::error::SubmitError;
@@ -341,7 +343,7 @@ pub fn format_outcome_line(
 }
 
 /// The quality tier of one branch, read with the shared single-branch
-/// queries of [`fink_fat_ades::quality_tier`] and placed on the cascade by
+/// queries of [`fink_fat_sql::queries::quality_tier`] and placed on the cascade by
 /// [`assign_quality_tier`] — the same inputs the explorer's lineage page and
 /// homepage badges use.
 ///

@@ -237,11 +237,14 @@ pub fn DynamicPopPlot(
 
     // Only the wasm build ever draws a plot from this, so — like `drawn`
     // above — this is only created there; target arch is fixed at compile
-    // time, so hook order stays consistent within a given build.
+    // time, so hook order stays consistent within a given build. `None`
+    // until the series are loaded; `Some` of an empty list when every
+    // lineage class is hidden, which is still drawn (as an empty plot) so
+    // the previously shown points go away.
     #[cfg(target_arch = "wasm32")]
     let series = use_memo(move || match &*orbital_data.read() {
-        Some(Ok(Some(series))) => series.clone(),
-        _ => Vec::new(),
+        Some(Ok(Some(series))) => Some(series.clone()),
+        _ => None,
     });
 
     // Deliberately does *not* read `hidden_families`: doing so would re-render
@@ -281,9 +284,9 @@ pub fn DynamicPopPlot(
                 // the borrow must be released before `spawn`.
                 let plot = {
                     let series = series.read();
-                    if series.is_empty() {
+                    let Some(series) = series.as_ref() else {
                         return;
-                    }
+                    };
 
                     let mut plot = Plot::new();
                     // Every (family, tier) pair is always emitted as a trace;

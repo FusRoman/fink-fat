@@ -57,6 +57,7 @@
 //! | [`lineage_tables`] | [`lineage_tables::write_lineage_tables`]: the three above, in one call |
 //! | [`night_sync`] | Nightly sync of the trajectory tables: delta, or full rewrite |
 //! | [`sync_state`] | `fink_fat_sync_state`: record of each write, delta or full rewrite |
+//! | [`queries`] | Read-side SQL text shared by `fink-fat submit` and the explorer |
 //! | [`error`] | [`SqlError`] |
 //!
 //! # Conventions
@@ -90,6 +91,7 @@ pub mod load;
 pub mod night_sync;
 pub mod nights;
 pub mod overview;
+pub mod queries;
 pub mod rows;
 pub mod schema;
 pub mod sync_state;

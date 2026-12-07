@@ -10,5 +10,5 @@ can use them as well as the engine, the SQL writers and the CLI:
   is worth submitting to the MPC, shared by `fink-fat submit` and the
   explorer.
 
-The SQL that reads the inputs of the quality tier lives in `fink-fat-ades`
-(`quality_tier` module), next to its other query text.
+The SQL that reads the inputs of the quality tier lives in `fink-fat-sql`
+(`queries::quality_tier` module), next to the schema it reads.

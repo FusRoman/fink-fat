@@ -114,7 +114,7 @@ async fn best_orbit_fit(
 }
 
 /// This branch's quality tier, read with the single-branch queries shared
-/// with `fink-fat submit` ([`fink_fat_ades::quality_tier`]) and placed on
+/// with `fink-fat submit` ([`fink_fat_sql::queries::quality_tier`]) and placed on
 /// the same cascade as the homepage badge — scoped to one `branch_id` rather
 /// than the homepage snapshot's whole-table batch load (which would be
 /// wasteful to run just to render one card).
@@ -138,7 +138,7 @@ async fn compute_quality_tier(
     use crate::cross_match_status::lineage_has_cross_match;
     use crate::fit_pipeline::fit::FitMethod;
     use crate::homepage::quality_tier::{assign_quality_tier, is_fit_eligible, LatestFit};
-    use fink_fat_ades::quality_tier::{
+    use fink_fat_sql::queries::quality_tier::{
         BRANCH_LATEST_FIT_FAILURE_QUERY, BRANCH_LATEST_ORBIT_FIT_QUERY, BRANCH_TIER_FACTS_QUERY,
     };
 
