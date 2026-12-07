@@ -41,12 +41,13 @@ pub enum BuildStep {
     FitFailures,
     CrossMatches,
     BestOrbits,
+    LatestNight,
     Indexing,
 }
 
 impl BuildStep {
     /// Every step, in label order.
-    pub const ALL: [BuildStep; 10] = [
+    pub const ALL: [BuildStep; 11] = [
         BuildStep::DataMarker,
         BuildStep::Branches,
         BuildStep::HypothesisCount,
@@ -56,6 +57,7 @@ impl BuildStep {
         BuildStep::FitFailures,
         BuildStep::CrossMatches,
         BuildStep::BestOrbits,
+        BuildStep::LatestNight,
         BuildStep::Indexing,
     ];
 
@@ -71,6 +73,7 @@ impl BuildStep {
             BuildStep::FitFailures => "Reading fit failures",
             BuildStep::CrossMatches => "Reading cross-matches",
             BuildStep::BestOrbits => "Reading the best orbits",
+            BuildStep::LatestNight => "Reading the latest night's lineages",
             BuildStep::Indexing => "Indexing and encoding",
         }
     }

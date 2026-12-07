@@ -1,6 +1,7 @@
 //! SQL text reading the per-night history ([`crate::nights`]): the night
-//! calendar of the explorer's homepage, its side panel and its list of the
-//! latest nights.
+//! calendar of the explorer's homepage, its side panel, its list of the
+//! latest nights, and the lineages of the latest night that the population
+//! views can be restricted to.
 //!
 //! Every query reads `night_summary` or `night_lineage_updates` through
 //! their primary keys, so each one stays a short index scan however many
@@ -91,4 +92,22 @@ pub const NIGHT_LINEAGES_QUERY: &str = "
       AND u.lineage_id > $3
     ORDER BY u.lineage_id
     LIMIT $4
+";
+
+/// The latest night with a `night_summary` row and the designations of the
+/// lineages it extended or seeded: what the population views keep when
+/// their "latest night" switch is on. Read by the explorer's in-RAM
+/// snapshot, once per build. A primary-key lookup on `night_summary`, then
+/// a range of the `night_lineage_updates` primary key.
+///
+/// No bind.
+///
+/// Columns: `night_id BIGINT`, `lineage_designation TEXT`. One row per
+/// lineage of the night; a single row with a `NULL` designation when the
+/// night touched no lineage, and a single all-`NULL` row without any
+/// `night_summary` row.
+pub const LATEST_NIGHT_LINEAGES_QUERY: &str = "
+    SELECT n.night_id, u.lineage_designation
+    FROM (SELECT max(night_id) AS night_id FROM night_summary) n
+    LEFT JOIN night_lineage_updates u ON u.night_id = n.night_id
 ";

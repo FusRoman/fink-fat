@@ -12,6 +12,7 @@ use dioxus::prelude::*;
 use hifitime::Epoch;
 
 use crate::homepage::lineage_class::LineageClass;
+use crate::homepage::scope::PopulationScope;
 #[cfg(feature = "server")]
 use crate::orbit3d::geometry;
 use crate::orbit3d::types::{Body3D, HomepageObjects3D, LineageOrbit3D};
@@ -82,9 +83,12 @@ pub async fn get_planets_3d() -> Result<Vec<Body3D>, ServerFnError> {
 /// * `hidden_classes` — lineage classes left out entirely (neither plotted
 ///   nor counted as excluded); the homepage hides seeds and young lineages
 ///   by default.
+/// * `scope` — every lineage, or only those of the latest night; the others
+///   are left out like a hidden class.
 #[server]
 pub async fn get_homepage_orbit3d(
     hidden_classes: Vec<LineageClass>,
+    scope: PopulationScope,
 ) -> Result<Option<HomepageObjects3D>, ServerFnError> {
     let Some(snapshot) = crate::homepage::snapshot::snapshot() else {
         return Ok(None);
@@ -94,7 +98,9 @@ pub async fn get_homepage_orbit3d(
     let shown: Vec<_> = snapshot
         .lineages
         .iter()
-        .filter(|entry| !hidden_classes.contains(&entry.class))
+        .filter(|entry| {
+            !hidden_classes.contains(&entry.class) && scope.keeps(entry.in_latest_night)
+        })
         .collect();
     let points: Vec<ObjectPoint3D> = shown
         .iter()
@@ -517,6 +523,7 @@ mod tests {
             eccentricity: 0.0,
             quality_tier: QualityTier::NotFitted,
             class: LineageClass::Protected,
+            in_latest_night: false,
             ra,
             dec,
             ra_dot,

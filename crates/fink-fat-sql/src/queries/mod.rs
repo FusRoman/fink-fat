@@ -12,7 +12,7 @@
 //! |--------|-------|
 //! | [`quality_tier`] | The inputs of the orbit-fit quality tier (`fink_fat_types::quality_tier`) |
 //! | [`branch`] | A lineage's best branch and that branch's observations (ADES export) |
-//! | [`nights`] | The per-night history (the explorer's night calendar) |
+//! | [`nights`] | The per-night history (the explorer's night calendar, the population views' "latest night" filter) |
 
 pub mod branch;
 pub mod nights;

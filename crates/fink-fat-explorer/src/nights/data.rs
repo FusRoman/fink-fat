@@ -61,13 +61,6 @@ impl NightsOverview {
             .map(|night| night.night_id)
             .or(self.last_synced_night)
     }
-
-    /// The night the data is "as of": the last synced night, else the
-    /// latest night with a summary.
-    pub fn data_as_of(&self) -> Option<i64> {
-        self.last_synced_night
-            .or_else(|| self.recent.first().map(|night| night.night_id))
-    }
 }
 
 /// Every counter of one night (`night_summary`, see its column comments
@@ -190,7 +183,7 @@ fn into_page(mut rows: Vec<NightLineage>, limit: usize) -> NightLineagePage {
     }
 }
 
-/// The homepage's first read: data freshness, the top of the color scale
+/// The homepage's first read: the last synced night, the top of the color scale
 /// and the latest nights.
 ///
 /// # Errors
@@ -351,7 +344,6 @@ mod tests {
             recent: vec![counts(60_990), counts(60_989)],
         };
         assert_eq!(overview.default_night(), Some(60_990));
-        assert_eq!(overview.data_as_of(), Some(61_000));
 
         let batch_only = NightsOverview {
             last_synced_night: Some(61_000),
@@ -366,6 +358,5 @@ mod tests {
             recent: Vec::new(),
         };
         assert_eq!(empty.default_night(), None);
-        assert_eq!(empty.data_as_of(), None);
     }
 }

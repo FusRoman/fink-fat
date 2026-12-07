@@ -10,7 +10,7 @@ use crate::homepage::{
     refresh_control::{use_provide_snapshot_refresh, SnapshotRefresh},
     tools_menu::ToolsMenu,
 };
-use crate::nights::{night_date, use_provide_nights_overview};
+use crate::nights::use_provide_nights_overview;
 use crate::Route;
 
 /// The sections of the navbar, in display order.
@@ -95,8 +95,8 @@ pub fn AppShell() -> Element {
     }
 }
 
-/// The navbar: the sections, the data freshness and, on the admin
-/// instance, the Tools menu.
+/// The navbar: the sections and, on the admin instance, the ADMIN badge
+/// and the Tools menu.
 #[component]
 fn NavBar(refresh: SnapshotRefresh) -> Element {
     let current = Section::of(&use_route::<Route>());
@@ -159,7 +159,6 @@ fn NavBar(refresh: SnapshotRefresh) -> Element {
                 }
             }
             div { class: "navbar-end gap-2 flex-1",
-                DataFreshness {}
                 if is_admin {
                     span {
                         class: "badge badge-warning badge-sm font-semibold",
@@ -172,27 +171,6 @@ fn NavBar(refresh: SnapshotRefresh) -> Element {
                     }
                 }
             }
-        }
-    }
-}
-
-/// "Data as of `<night>`": the last night the database was synced to.
-#[component]
-fn DataFreshness() -> Element {
-    let overview = crate::nights::use_nights_overview();
-    let as_of = match &*overview.read() {
-        Some(Ok(overview)) => overview.data_as_of(),
-        _ => None,
-    };
-    let Some(night_id) = as_of else {
-        return rsx! {};
-    };
-    let date = night_date(night_id);
-    rsx! {
-        span {
-            class: "badge badge-ghost badge-sm whitespace-nowrap hidden md:inline-flex",
-            title: "Last night published by the streaming pipeline (MJD {night_id})",
-            "Data as of {date}"
         }
     }
 }
