@@ -21,6 +21,11 @@ use crate::homepage::quality_tier::{MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
 /// It seeds the differential correction (when `params.seed_strategy` is
 /// [`SeedStrategy::KalmanOrbit`]) and is stored alongside the result
 /// for traceability, the same way the bulk fit already does.
+///
+/// Open to the public instance, but only the admin instance saves the
+/// result: the server decides ([`crate::access::is_admin`]), never the
+/// caller. Public fits are also capped at [`MAX_CONCURRENT_PUBLIC_FITS`]
+/// running at once; a call over the cap is refused with HTTP 429.
 #[server]
 pub async fn start_orbit_fit(
     lineage_designation: String,
@@ -58,6 +63,24 @@ pub async fn start_orbit_fit(
         )));
     }
 
+    let persist = crate::access::is_admin();
+    let public_permit = if persist {
+        None
+    } else {
+        Some(
+            PUBLIC_FIT_PERMITS
+                .try_acquire()
+                .map_err(|_| ServerFnError::ServerError {
+                    message: format!(
+                        "{MAX_CONCURRENT_PUBLIC_FITS} public orbit fits are already running; \
+                     please retry in a minute"
+                    ),
+                    code: TOO_MANY_REQUESTS_STATUS,
+                    details: None,
+                })?,
+        )
+    };
+
     let job_id = NEXT_ORBIT_FIT_JOB_ID.fetch_add(1, Ordering::Relaxed);
     {
         let jobs = get_orbit_fit_jobs().await;
@@ -66,16 +89,39 @@ pub async fn start_orbit_fit(
             .insert(job_id, OrbitFitJob::new());
     }
 
-    tokio::spawn(run_fit_job(
-        job_id,
-        lineage_designation,
-        branch_id,
-        observation_ids,
-        params,
-    ));
+    tokio::spawn(async move {
+        run_fit_job(
+            job_id,
+            lineage_designation,
+            branch_id,
+            observation_ids,
+            params,
+            persist,
+        )
+        .await;
+        // Released only once the fit is over, so the cap bounds the CPU the
+        // public fits use, not just the rate at which they start.
+        drop(public_permit);
+    });
 
     Ok(job_id)
 }
+
+/// How many unsaved orbit fits the public instance runs at once. A fit holds
+/// a CPU core for seconds to minutes (N-body propagation), so a small cap
+/// keeps a burst of public requests from starving the rest of the server.
+#[cfg(feature = "server")]
+pub const MAX_CONCURRENT_PUBLIC_FITS: usize = 2;
+
+/// HTTP status of a public fit refused because [`MAX_CONCURRENT_PUBLIC_FITS`]
+/// are already running.
+#[cfg(feature = "server")]
+const TOO_MANY_REQUESTS_STATUS: u16 = 429;
+
+/// Permits of the running public fits; admin fits do not take one.
+#[cfg(feature = "server")]
+static PUBLIC_FIT_PERMITS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_PUBLIC_FITS);
 
 #[cfg(feature = "server")]
 async fn push_log(job_id: u64, message: impl Into<String>) {
@@ -94,6 +140,7 @@ async fn run_fit_job(
     branch_id: i64,
     observation_ids: Vec<i64>,
     params: OrbitFitParams,
+    persist: bool,
 ) {
     let outcome = run_fit(
         job_id,
@@ -101,6 +148,7 @@ async fn run_fit_job(
         branch_id,
         &observation_ids,
         &params,
+        persist,
     )
     .await;
 
@@ -351,8 +399,8 @@ async fn load_observations(
         .collect())
 }
 
-/// Runs one branch's fit and stores it, reporting progress through the job's
-/// log as it goes.
+/// Runs one branch's fit and, when `persist` is set, stores it, reporting
+/// progress through the job's log as it goes.
 ///
 /// Everything numerical is delegated to [`crate::fit_pipeline`], which the bulk
 /// fit runs through as well: that is what makes a fit launched here comparable
@@ -365,6 +413,7 @@ async fn run_fit(
     branch_id: i64,
     observation_ids: &[i64],
     params: &OrbitFitParams,
+    persist: bool,
 ) -> Result<super::OrbitFitResult, String> {
     use crate::fit_pipeline::dataset;
     use crate::fit_pipeline::fit::{self, Diagnostics, FitMethod};
@@ -514,8 +563,8 @@ async fn run_fit(
     let delta_vs_previous_fit_json =
         serde_json::to_value(&delta_vs_previous_fit).map_err(|e| e.to_string())?;
 
-    push_log(job_id, "Saving the fit result to the database...").await;
     let result = super::OrbitFitResult {
+        persisted: persist,
         branch_id: Some(branch_id),
         fit_method: product.fit_method,
         reference_epoch: product.elements.reference_epoch,
@@ -533,6 +582,16 @@ async fn run_fit(
         residuals: product.residuals.clone(),
     };
 
+    if !persist {
+        push_log(
+            job_id,
+            "Public instance: the fit result is shown but not saved to the database.",
+        )
+        .await;
+        return Ok(result);
+    }
+
+    push_log(job_id, "Saving the fit result to the database...").await;
     let pool = crate::get_pool().await;
     store::insert_orbit_fits(
         pool,

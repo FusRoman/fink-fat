@@ -126,7 +126,7 @@ def _runner(machines: Machines, *failing: Role, schema: str = UP_TO_DATE) -> Fak
     runner = machines.runner()
     first = FakeRunner()
     for role in failing:
-        (check,) = health_checks(role)
+        check = health_checks(role)[0]  # the first failing is enough
         first.on(machines.ssh(role, *check.command), CommandResult(returncode=1), times=1)
     for role in Role:
         first.on(history_command(machines.config, role).argv, CommandResult())

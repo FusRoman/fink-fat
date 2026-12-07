@@ -31,10 +31,12 @@ static RECONCILED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new(
 /// (via the `OnceCell` guard — same lazy-init idiom as `crate::get_pool`),
 /// so a job left `running` by a crashed/restarted server can never
 /// permanently block new jobs via the partial unique index on
-/// `status = 'running'`. Called at the top of every bulk-Skybot endpoint
-/// ([`start_bulk_skybot_search`] and both fns in [`super::status`]) rather
-/// than once at process startup, since this app has no async startup hook
-/// to run it from.
+/// `status = 'running'`. Spawned at the admin instance's startup (see
+/// `main`), and awaited again at the top of the admin-only endpoints
+/// ([`start_bulk_skybot_search`],
+/// [`super::status::request_kill_skybot_bulk_job`]) so a request arriving
+/// before that first run finishes still waits for it. Never run by the
+/// public instance, whose database role cannot write.
 #[cfg(feature = "server")]
 pub(crate) async fn reconcile_stale_skybot_bulk_jobs() {
     RECONCILED
@@ -67,6 +69,7 @@ pub(crate) async fn reconcile_stale_skybot_bulk_jobs() {
 /// branch is eligible, or the database is unreachable.
 #[server]
 pub async fn start_bulk_skybot_search(radius_arcsec: f64) -> Result<(), ServerFnError> {
+    crate::access::require_admin()?;
     use crate::skybot_search::clamp_radius_arcsec;
 
     reconcile_stale_skybot_bulk_jobs().await;

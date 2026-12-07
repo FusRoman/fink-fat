@@ -65,6 +65,10 @@ tower-http = { version = "0.6", features = [
     "compression-gzip",
     "compression-zstd",
 ], optional = true }
+# Per-client request rate limit of the public instance (`rate_limit.rs`).
+tower_governor = { version = "0.8", default-features = false, features = [
+    "axum",
+], optional = true }
 # The homepage snapshot rebuilds in a detached task, so a failed rebuild has
 # no request to report itself through — it needs a log line.
 tracing = { workspace = true, optional = true }
@@ -120,6 +124,7 @@ server = [
     "dep:rayon",
     "dep:reqwest",
     "dep:tower-http",
+    "dep:tower_governor",
     "dep:tracing"
 ]
 

@@ -32,6 +32,8 @@ from finkfat_ops.deploy import (
     postgres_settings,
     prepare_command,
     read_files,
+    readonly_database_url,
+    readonly_role_sql,
     render_caddyfile,
     render_env,
     restarted_services,
@@ -41,7 +43,7 @@ from finkfat_ops.deploy import (
 from finkfat_ops.naming import Role
 from finkfat_ops.runner import CommandResult, FakeRunner
 
-SECRETS = ("pg-password-0123456789", "pgadmin-password-0123")
+SECRETS = ("pg-password-0123456789", "pgadmin-password-0123", "explorer-ro-password-0123")
 CONFIG = Path("/d/.state/ssh_config")
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 MEMINFO = "MemTotal:       32763204 kB\nMemFree:        1000 kB\n"
@@ -130,7 +132,10 @@ def test_each_role_only_gets_its_secrets(deploy_dir: Path) -> None:
     compute = role_env(Role.COMPUTE, deployment, "v1.0.0")
     explorer = role_env(Role.EXPLORER, deployment, "v1.0.0")
     assert SECRETS[1] not in str(db) and SECRETS[1] not in str(compute)
+    assert SECRETS[2] not in str(db) and SECRETS[2] not in str(compute)
     assert "PGADMIN_PASSWORD" in explorer
+    assert explorer["READONLY_DATABASE_URL"].startswith("postgres://fink_fat_explorer_ro:")
+    assert explorer["DATABASE_URL"].startswith("postgres://finkfat:")
     assert "FINK_FAT_KAFKA_PASSWORD" in compute and "FINK_FAT_KAFKA_PASSWORD" not in explorer
     assert compute["FFAT_TAG"] == explorer["FFAT_TAG"] == "v1.0.0"
     assert db["DB_BIND_IP"] == str(deployment.infra.roles.db.fixed_ip)
@@ -145,6 +150,26 @@ def test_database_url_encodes_the_password(deploy_dir: Path) -> None:
     )
     url = database_url(deployment.infra, secrets)
     assert url == "postgres://finkfat:a%2Fb%40c%3Ad%25e%2Bf%3Dg@10.42.0.20:5432/finkfat"
+
+
+def test_readonly_database_url_uses_the_readonly_role(deploy_dir: Path) -> None:
+    deployment = _deployment(deploy_dir)
+    url = readonly_database_url(deployment.infra, deployment.secrets)
+    assert url == f"postgres://fink_fat_explorer_ro:{SECRETS[2]}@10.42.0.20:5432/finkfat"
+
+
+def test_readonly_role_sql_is_idempotent_and_read_only() -> None:
+    sql = readonly_role_sql("it's-a-secret")
+    assert sql.startswith("\\set ON_ERROR_STOP on\n")
+    # Created only when missing, then always brought to the expected state.
+    assert "WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fink_fat_explorer_ro')" in sql
+    assert "\\gexec" in sql
+    assert "PASSWORD 'it''s-a-secret';" in sql  # quotes doubled: one SQL literal
+    assert "GRANT SELECT ON ALL TABLES IN SCHEMA public TO fink_fat_explorer_ro;" in sql
+    assert "FOR ROLE finkfat IN SCHEMA public GRANT SELECT ON TABLES" in sql
+    assert "default_transaction_read_only = on" in sql
+    for statement in ("INSERT", "UPDATE", "DELETE", "ALL PRIVILEGES", "SUPERUSER PASSWORD"):
+        assert f"GRANT {statement}" not in sql
 
 
 def test_env_values_are_literal() -> None:
@@ -251,7 +276,8 @@ def test_db_deployment_sequence(deploy_dir: Path) -> None:
         .on([*SSH, "ffat-db"], CommandResult())
     )
     findings = deploy_role(_context(deploy_dir, runner), Role.DB)
-    assert [f.level for f in findings] == [Level.OK]
+    assert [f.level for f in findings] == [Level.OK, Level.OK]
+    assert "fink_fat_explorer_ro" in findings[1].message
     scripts = [call.argv[-1] for call in runner.calls]
     assert scripts[0].startswith("sudo install -d")
     assert "chown" not in scripts[0]
@@ -261,7 +287,9 @@ def test_db_deployment_sequence(deploy_dir: Path) -> None:
     assert scripts[3].endswith("docker compose pull --quiet")
     assert scripts[4].endswith("docker compose up -d --remove-orphans")
     assert "pg_isready" in scripts[5]
-    assert scripts[6] == "cat > /opt/finkfat/deployed.json"
+    assert scripts[6].endswith("docker compose exec -T postgres psql -q -U finkfat -d finkfat")
+    assert SECRETS[2] in (runner.calls[6].stdin or "")  # the role's password, on stdin
+    assert scripts[7] == "cat > /opt/finkfat/deployed.json"
     upload = runner.calls[2]
     env = _unpack(upload.stdin or "")[".env"][0].decode()
     assert "PG_SHARED_BUFFERS='7998MB'" in env
@@ -295,9 +323,23 @@ def test_explorer_is_checked_from_outside(deploy_dir: Path) -> None:
         .on([*SSH, "ffat-explorer"], CommandResult())
     )
     findings = deploy_role(_context(deploy_dir, runner), Role.EXPLORER)
-    assert [f.level for f in findings] == [Level.OK, Level.ERROR]
-    assert "https://fink-fat.example.org/" in findings[1].message
-    assert "SSL certificate problem" in findings[1].message
+    assert [f.level for f in findings] == [Level.OK, Level.OK, Level.ERROR]
+    assert "admin explorer" in findings[1].message
+    assert "https://fink-fat.example.org/" in findings[2].message
+    assert "SSL certificate problem" in findings[2].message
+
+
+def test_unhealthy_db_gets_no_readonly_role(deploy_dir: Path) -> None:
+    (ready,) = health_checks(Role.DB)
+    runner = (
+        FakeRunner()
+        .on([*SSH, "ffat-db", "cat /proc/meminfo"], CommandResult(stdout=MEMINFO))
+        .on([*SSH, "ffat-db", *ready.command], CommandResult(returncode=1))
+        .on([*SSH, "ffat-db"], CommandResult())
+    )
+    findings = deploy_role(_context(deploy_dir, runner), Role.DB)
+    assert [f.level for f in findings] == [Level.ERROR]
+    assert not any("psql" in call.argv[-1] for call in runner.calls)
 
 
 def test_private_images_log_in_with_the_token_on_stdin(deploy_dir: Path) -> None:

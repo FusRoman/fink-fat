@@ -1,3 +1,4 @@
+pub mod access;
 pub mod ades;
 pub mod api;
 pub mod api_docs;
@@ -22,6 +23,8 @@ pub mod lsst_band;
 pub mod orbit3d;
 pub mod orbit_fit;
 pub mod orbit_fit_page;
+#[cfg(feature = "server")]
+pub mod rate_limit;
 pub mod skybot_search;
 pub mod submission_dashboard;
 pub mod submitter_config_form;
@@ -45,6 +48,7 @@ use std::sync::Mutex;
 #[cfg(feature = "server")]
 use tokio::sync::OnceCell;
 
+use crate::access::AdminOnly;
 use crate::api_docs::ApiDocsPage;
 use crate::bulk_cnd_page::BulkCndPage;
 use crate::bulk_orbit_fit_page::BulkOrbitFitPage;
@@ -315,6 +319,11 @@ mod route {
         #[route("/lineage/:lineage_id/fit")]
         OrbitFitPage { lineage_id: String },
 
+        #[route("/cross-match")]
+        CrossMatchDashboardPage {},
+
+        // Pages whose every action needs the admin instance.
+        #[layout(AdminOnly)]
         #[route("/bulk-fit")]
         BulkOrbitFitPage {},
 
@@ -324,12 +333,9 @@ mod route {
         #[route("/bulk-skybot")]
         BulkSkybotPage {},
 
-        #[route("/cross-match")]
-        CrossMatchDashboardPage {},
-
         #[route("/submission")]
         SubmissionDashboardPage {},
-
+        #[end_layout]
         #[route("/api-docs")]
         ApiDocsPage {},
     }
@@ -353,13 +359,31 @@ const RESPONSE_COMPRESSION_LEVEL: i32 = 4;
 /// The homepage snapshot starts building as soon as the server is up (see
 /// [`homepage::snapshot_refresh::start_background_refresh`]), so the first
 /// visitor does not wait for it.
+///
+/// The access level ([`access::init_from_env`]) is fixed before anything is
+/// served. The public instance puts every route under the per-client rate
+/// limit ([`rate_limit::limit`]); the admin instance instead reconciles the
+/// bulk Skybot jobs a previous process left running, a write the public
+/// instance's database role could not make.
 #[cfg(feature = "server")]
 fn main() {
     use tower_http::compression::{CompressionLayer, CompressionLevel};
 
     dioxus::serve(|| async move {
+        // Inside the callback, so the logger `dioxus::serve` sets up is
+        // already there to report an invalid value; later calls (dev
+        // hot-patches) keep the first level.
+        dotenvy::dotenv().ok();
+        let access = crate::access::init_from_env();
+        tracing::info!("explorer access level: {}", access.as_str());
         crate::homepage::snapshot_refresh::start_background_refresh();
-        let router = crate::homepage::series_route::register(dioxus::server::router(App)).layer(
+        let mut router = crate::homepage::series_route::register(dioxus::server::router(App));
+        if access.is_admin() {
+            tokio::spawn(crate::bulk_skybot::run::reconcile_stale_skybot_bulk_jobs());
+        } else {
+            router = crate::rate_limit::limit(router);
+        }
+        let router = router.layer(
             CompressionLayer::new().quality(CompressionLevel::Precise(RESPONSE_COMPRESSION_LEVEL)),
         );
         Ok(router)
@@ -380,8 +404,13 @@ fn main() {
 /// makes it a proper sticky footer: a page shorter than the viewport still
 /// pushes the footer to the bottom, while a taller page's own content
 /// scrolls normally with the footer following at the true end of the page.
+///
+/// It also fetches the instance's access level once and provides it to every
+/// page (see [`access::use_access_level`]).
 #[component]
 fn App() -> Element {
+    access::use_provide_access_level();
+
     rsx! {
         document::Stylesheet { href: asset!("/assets/main.css") }
         // The footer's tagline uses this geometric, sci-fi/space-observatory

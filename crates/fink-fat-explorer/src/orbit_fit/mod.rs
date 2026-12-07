@@ -41,6 +41,10 @@ pub struct OrbitFitResult {
     /// single-lineage fit started populating it once it began resolving an
     /// explicit branch — see `run::run_fit`).
     pub branch_id: Option<i64>,
+    /// Whether this result is stored in `orbit_fits`. Always `true` for a
+    /// result read back from the database; `false` for a fit run on the
+    /// public instance, which shows its result without saving it.
+    pub persisted: bool,
     /// [`FitMethod::IodOnly`] means the differential correction diverged and
     /// this is the preliminary Gauss orbit — the page warns about it rather
     /// than presenting it as a least-squares solution.

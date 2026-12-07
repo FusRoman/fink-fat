@@ -17,7 +17,7 @@ described in the [README](README.md); this document starts once `ff-ops init` is
 | --- | --- | --- |
 | db | `postgres` | `/srv/pgdata` (Cinder volume) |
 | compute | `stream` (`fink-fat stream`) | `/srv/finkfat` (Cinder volume): engine snapshot, night journal, archive, daily log files |
-| explorer | `app` (the explorer), `caddy` (HTTPS on 80/443), `pgadmin` (loopback port 5050) | Docker volumes: certificates (`caddy-data`), pgAdmin settings, downloaded ephemeris |
+| explorer | `app` (the public, read-only explorer), `app-admin` (the admin explorer, loopback port 8081), `caddy` (HTTPS on 80/443), `pgadmin` (loopback port 5050) | Docker volumes: certificates (`caddy-data`), pgAdmin settings, downloaded ephemeris (one volume per explorer instance) |
 
 Every container has `restart: unless-stopped`: it restarts after a crash and after a reboot
 of its VM, without ff-ops.
@@ -64,7 +64,7 @@ Each role gets only the variables its containers need:
 | --- | --- |
 | db | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `DB_BIND_IP`, `PG_*` (Postgres settings sized from the VM's memory) |
 | compute | `FFAT_REGISTRY`, `FFAT_TAG`, `FFAT_CONFIG`, `FINK_FAT_DATABASE_URL`, `FINK_FAT_KAFKA_PASSWORD` |
-| explorer | `FFAT_REGISTRY`, `FFAT_TAG`, `FFAT_CONFIG`, `FFAT_CADDYFILE`, `DATABASE_URL`, `PGADMIN_EMAIL`, `PGADMIN_PASSWORD` |
+| explorer | `FFAT_REGISTRY`, `FFAT_TAG`, `FFAT_CONFIG`, `FFAT_CADDYFILE`, `DATABASE_URL` (admin explorer), `READONLY_DATABASE_URL` (public explorer), `PGADMIN_EMAIL`, `PGADMIN_PASSWORD` |
 
 `FFAT_CONFIG` and `FFAT_CADDYFILE` are fingerprints of the mounted files, set as labels of the
 containers that read them. Docker Compose compares definitions, not the content of mounted
@@ -165,12 +165,35 @@ redeploying with nothing changed restarts nothing.
 
 | Role | Health check |
 | --- | --- |
-| db | `pg_isready` in the container, retried for up to two minutes (the first start runs `initdb`) |
+| db | `pg_isready` in the container, retried for up to two minutes (the first start runs `initdb`); then the read-only role of the public explorer is created or updated (see [The two explorer instances](#the-two-explorer-instances)) |
 | compute | the stream is still running, without any restart, 30 seconds after the start |
-| explorer | Caddy reaches the explorer, retried for up to two minutes; then `https://<explorer_domain>/` answers from the workstation with a valid certificate |
+| explorer | Caddy reaches the public explorer, and the admin explorer answers, each retried for up to two minutes; then `https://<explorer_domain>/` answers from the workstation with a valid certificate |
 
 The code is in [`finkfat_ops/deploy.py`](finkfat_ops/deploy.py) (its module docstring maps
 each step to its function); `--dry-run` prints every command without running it.
+
+## The two explorer instances
+
+The explorer VM runs the same explorer image twice. The `EXPLORER_ACCESS` variable of each
+container selects what it allows:
+
+| | `app` | `app-admin` |
+| --- | --- | --- |
+| `EXPLORER_ACCESS` | `public` | `admin` |
+| Reached by | anyone, through Caddy (80/443) | the operators, through `ff-ops tunnel admin` (`http://localhost:8081`) |
+| Postgres role | `fink_fat_explorer_ro`: connect and `SELECT` only, sessions read-only by default | `finkfat`, owner of the tables |
+| Database writes, calls to the MPC and SkyBot | refused (`403`), and their controls are hidden | allowed |
+| Orbit fit | runs, at most two at a time, and is shown without being saved | runs and is saved |
+| Request rate | limited per client address (`429` beyond) | not limited |
+
+An unset or unknown `EXPLORER_ACCESS` starts a public instance. Three independent locks keep
+the public one read-only: the hidden controls, the server-side check of every action that
+writes, and the Postgres role, which refuses a write even if a check is missing in the code.
+
+`ff-ops deploy db` creates the role `fink_fat_explorer_ro` once Postgres answers, and
+applies its password (`EXPLORER_RO_PASSWORD` of `secrets.env`) and its privileges again at
+every deployment of the db. Its privileges cover the tables the migrations create later.
+The db is deployed before the explorer, so the role exists when the public explorer starts.
 
 ## Procedures
 
@@ -405,6 +428,8 @@ own.
 | db: `postgres accepts connections` fails | wrong settings, full disk | `ff-ops logs db` |
 | compute: `stream running, no restart` fails | invalid `stream.yaml` or engine configuration, database unreachable | `ff-ops logs compute stream` |
 | explorer: HTTPS check fails | DNS record not pointing to the floating IP yet, port 80 closed | `ff-ops logs explorer caddy` |
+| db: `read-only role … not set up` | Postgres refused the script (its error is shown in the message) | `ff-ops logs db postgres`, then `ff-ops deploy db` |
+| public explorer: `permission denied` or `password authentication failed` in its logs | role created by an older ff-ops, or a password changed without redeploying the db | `ff-ops deploy db`, then `ff-ops deploy explorer` |
 | `status`: `⚠ drift` | `deploy/` changed since the last deployment | `ff-ops update <role>` |
 | `status`: `runs X, infra.yaml says Y` | deployed with `--tag`, or `infra.yaml` not deployed yet | align `infra.yaml`, then `ff-ops update` |
 | `status`: `Docker does not wait for the data volume at boot` | deployed by an older ff-ops | `ff-ops deploy <role>`: nothing is restarted |

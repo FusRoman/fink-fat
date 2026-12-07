@@ -163,6 +163,7 @@ docker run --rm -p 8081:8080 \
 | Variable             | Where it is set                    | Meaning                                                  |
 |----------------------|------------------------------------|----------------------------------------------------------|
 | `DATABASE_URL`       | `docker-compose.yml`               | PostgreSQL connection string (required)                  |
+| `EXPLORER_ACCESS`    | `docker-compose.yml` (`admin` by default there) | `public` (read-only: actions that write answer 403, their controls are hidden, orbit fits are not saved, per-client rate limit) or `admin` (everything). Unset or unknown means `public` |
 | `KALMAN_CONFIG_PATH` | image (`/app/config/engine_config.yaml`) | engine config used by the Kalman replay and the 3D view; mount point of `$ENGINE_CONFIG` |
 | `IP`                 | image (`0.0.0.0`)                  | listen address. The Dioxus server defaults to `127.0.0.1`, which is unreachable from outside the container |
 | `PORT`               | image (`8080`)                     | listen port inside the container                         |
@@ -513,8 +514,9 @@ also add it to the allowlist, or the build fails with "not found".
 
 ## Without Docker
 
-`DATABASE_URL` and `KALMAN_CONFIG_PATH` are read from `crates/fink-fat-explorer/.env`
-(gitignored); start from the template: `cp .env.example .env`.
+`DATABASE_URL`, `KALMAN_CONFIG_PATH` and `EXPLORER_ACCESS` are read from
+`crates/fink-fat-explorer/.env` (gitignored); start from the template:
+`cp .env.example .env`.
 
 ```bash
 cd crates/fink-fat-explorer

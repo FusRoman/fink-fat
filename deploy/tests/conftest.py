@@ -22,6 +22,7 @@ VALID_SECRETS_TEXT = """\
 # test secrets
 POSTGRES_PASSWORD=pg-password-0123456789
 PGADMIN_PASSWORD="pgadmin-password-0123"
+EXPLORER_RO_PASSWORD=explorer-ro-password-0123
 FINK_FAT_KAFKA_PASSWORD=
 """
 

@@ -278,16 +278,32 @@ def _detail(result: CommandResult) -> str:
 PGADMIN_PORT = 5050
 """Port of pgAdmin, published on the explorer's loopback and forwarded by the tunnel."""
 
+ADMIN_EXPLORER_PORT = 8081
+"""Port of the admin explorer, published on the explorer's loopback and forwarded by the
+tunnel."""
 
-def tunnel_command(config: Path, local_port: int = PGADMIN_PORT) -> Command:
-    """Forward ``localhost:<local_port>`` to pgAdmin on the explorer (pure).
+
+def tunnel_command(
+    config: Path, local_port: int = PGADMIN_PORT, remote_port: int = PGADMIN_PORT
+) -> Command:
+    """Forward ``localhost:<local_port>`` to a loopback port of the explorer VM (pure).
+
+    Parameters
+    ----------
+    config : Path
+        SSH configuration (``.state/ssh_config``).
+    local_port : int
+        Port opened on this machine.
+    remote_port : int
+        Port on the explorer's loopback: :data:`PGADMIN_PORT` or
+        :data:`ADMIN_EXPLORER_PORT`.
 
     Returns
     -------
     Command
-        ``ssh -N -L <port>:127.0.0.1:5050 ffat-explorer``, interactive: it runs until the
-        operator stops it (Ctrl-C).
+        ``ssh -N -L <local_port>:127.0.0.1:<remote_port> ffat-explorer``, interactive: it
+        runs until the operator stops it (Ctrl-C).
     """
-    forward = f"{local_port}:127.0.0.1:{PGADMIN_PORT}"
+    forward = f"{local_port}:127.0.0.1:{remote_port}"
     argv = ("ssh", "-F", str(config), "-N", "-L", forward, ssh_host_alias(Role.EXPLORER))
     return Command(argv=argv, timeout_s=None, interactive=True)

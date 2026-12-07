@@ -41,6 +41,7 @@ pub async fn start_cnd_search(
     time_separation_s: f64,
     angle_separation_arcsec: f64,
 ) -> Result<u64, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::{get_cnd_jobs, NEXT_CND_JOB_ID};
     use std::sync::atomic::Ordering;
 

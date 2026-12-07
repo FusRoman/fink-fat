@@ -10,6 +10,14 @@ use super::residuals_plot::ResidualsPlot;
 pub fn FitResult(lineage_id: String, result: OrbitFitResult) -> Element {
     rsx! {
         div { class: "flex flex-col gap-4",
+            if !result.persisted {
+                div { class: "alert alert-info",
+                    span {
+                        "Result not saved: this public explorer shows the fit but does not store it, "
+                        "so it is absent from the history below and from the lineage's orbit."
+                    }
+                }
+            }
             if result.fit_method == FitMethod::IodOnly {
                 div { class: "alert alert-warning",
                     span {

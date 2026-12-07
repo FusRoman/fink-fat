@@ -348,6 +348,9 @@ pub fn LineagePage(lineage_id: String) -> Element {
         });
     };
 
+    // ADES export submits to the MPC: admin instance only.
+    let is_admin = crate::access::use_access_level().is_admin();
+
     rsx! {
         div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
             div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
@@ -386,11 +389,13 @@ pub fn LineagePage(lineage_id: String) -> Element {
                                         }
                                     }
                                 }
-                                button {
-                                    class: "btn btn-sm btn-outline",
-                                    r#type: "button",
-                                    onclick: move |_| ades_modal_open.set(true),
-                                    "Export ADES"
+                                if is_admin {
+                                    button {
+                                        class: "btn btn-sm btn-outline",
+                                        r#type: "button",
+                                        onclick: move |_| ades_modal_open.set(true),
+                                        "Export ADES"
+                                    }
                                 }
                             }
                             match lineage_view() {
@@ -484,7 +489,7 @@ pub fn LineagePage(lineage_id: String) -> Element {
                 }
             }
 
-            if ades_modal_open() {
+            if is_admin && ades_modal_open() {
                 AdesExportModal {
                     key: "{lineage_id}",
                     lineage_designation: lineage_id.clone(),

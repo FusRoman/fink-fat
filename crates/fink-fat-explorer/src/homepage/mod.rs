@@ -164,6 +164,9 @@ pub fn Home() -> Element {
         });
     };
 
+    // The submission dashboard and the Tools menu only hold admin actions.
+    let is_admin = crate::access::use_access_level().is_admin();
+
     rsx! {
         div { class: "min-h-screen bg-base-200 flex flex-col",
             div { class: "navbar bg-base-100 shadow-sm px-6 gap-4 sticky top-0 z-20",
@@ -183,17 +186,21 @@ pub fn Home() -> Element {
                         class: "btn btn-sm btn-outline btn-accent gap-1",
                         "🔭 Cross-match"
                     }
-                    Link {
-                        to: crate::Route::SubmissionDashboardPage {},
-                        class: "btn btn-sm btn-outline btn-accent gap-1",
-                        "📡 Submission"
+                    if is_admin {
+                        Link {
+                            to: crate::Route::SubmissionDashboardPage {},
+                            class: "btn btn-sm btn-outline btn-accent gap-1",
+                            "📡 Submission"
+                        }
                     }
                     Link {
                         to: crate::Route::ApiDocsPage {},
                         class: "btn btn-sm btn-outline btn-accent gap-1",
                         "📖 API"
                     }
-                    ToolsMenu { refresh: refresh_ui(), on_refresh: request_refresh }
+                    if is_admin {
+                        ToolsMenu { refresh: refresh_ui(), on_refresh: request_refresh }
+                    }
                 }
             }
 

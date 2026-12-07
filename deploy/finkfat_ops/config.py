@@ -345,6 +345,8 @@ class Secrets(_Strict):
         Password of the Postgres user used by stream and explorer.
     PGADMIN_PASSWORD : SecretStr
         Password of the pgAdmin web UI.
+    EXPLORER_RO_PASSWORD : SecretStr
+        Password of the read-only Postgres role of the public explorer.
     FINK_FAT_KAFKA_PASSWORD : SecretStr | None
         SASL password of the Fink Kafka account, if it has one.
     GHCR_READ_TOKEN : SecretStr | None
@@ -353,6 +355,7 @@ class Secrets(_Strict):
 
     POSTGRES_PASSWORD: SecretStr = Field(min_length=12)
     PGADMIN_PASSWORD: SecretStr = Field(min_length=12)
+    EXPLORER_RO_PASSWORD: SecretStr = Field(min_length=12)
     FINK_FAT_KAFKA_PASSWORD: SecretStr | None = None
     GHCR_READ_TOKEN: SecretStr | None = None
 
