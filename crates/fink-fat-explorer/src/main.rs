@@ -20,11 +20,13 @@ mod help_popover;
 pub mod homepage;
 pub mod lineage_page;
 pub mod lsst_band;
+pub mod nights;
 pub mod orbit3d;
 pub mod orbit_fit;
 pub mod orbit_fit_page;
 #[cfg(feature = "server")]
 pub mod rate_limit;
+pub mod shell;
 pub mod skybot_search;
 pub mod submission_dashboard;
 pub mod submitter_config_form;
@@ -54,9 +56,11 @@ use crate::bulk_cnd_page::BulkCndPage;
 use crate::bulk_orbit_fit_page::BulkOrbitFitPage;
 use crate::bulk_skybot_page::BulkSkybotPage;
 use crate::cross_match_dashboard::CrossMatchDashboardPage;
-use crate::homepage::Home;
+use crate::homepage::{LineagesPage, Orbit3DPage, PopulationPage, PopulationShell};
 use crate::lineage_page::LineagePage;
+use crate::nights::page::NightsPage;
 use crate::orbit_fit_page::OrbitFitPage;
+use crate::shell::AppShell;
 use crate::submission_dashboard::SubmissionDashboardPage;
 
 /// Platform-agnostic async sleep, for the app's polling loops (orbit fit job
@@ -309,35 +313,53 @@ mod route {
     use super::*;
 
     #[derive(Clone, Debug, PartialEq, Routable)]
+    #[rustfmt::skip]
+    #[allow(clippy::enum_variant_names, reason = "each variant is named after its page component")]
     pub(crate) enum Route {
-        #[route("/")]
-        Home {},
+        // Every page sits under the navbar.
+        #[layout(AppShell)]
+            #[route("/?:night")]
+            NightsPage { night: Option<i64> },
 
-        #[route("/lineage/:lineage_id")]
-        LineagePage { lineage_id: String },
+            // The population views share their filters and data.
+            #[layout(PopulationShell)]
+                #[route("/population")]
+                PopulationPage {},
 
-        #[route("/lineage/:lineage_id/fit")]
-        OrbitFitPage { lineage_id: String },
+                #[route("/population/3d")]
+                Orbit3DPage {},
 
-        #[route("/cross-match")]
-        CrossMatchDashboardPage {},
+                #[route("/lineages?:search")]
+                LineagesPage { search: String },
+            #[end_layout]
 
-        // Pages whose every action needs the admin instance.
-        #[layout(AdminOnly)]
-        #[route("/bulk-fit")]
-        BulkOrbitFitPage {},
+            #[route("/lineage/:lineage_id")]
+            LineagePage { lineage_id: String },
 
-        #[route("/bulk-cnd")]
-        BulkCndPage {},
+            #[route("/lineage/:lineage_id/fit")]
+            OrbitFitPage { lineage_id: String },
 
-        #[route("/bulk-skybot")]
-        BulkSkybotPage {},
+            #[route("/cross-match")]
+            CrossMatchDashboardPage {},
 
-        #[route("/submission")]
-        SubmissionDashboardPage {},
-        #[end_layout]
-        #[route("/api-docs")]
-        ApiDocsPage {},
+            // Pages whose every action needs the admin instance.
+            #[layout(AdminOnly)]
+                #[route("/bulk-fit")]
+                BulkOrbitFitPage {},
+
+                #[route("/bulk-cnd")]
+                BulkCndPage {},
+
+                #[route("/bulk-skybot")]
+                BulkSkybotPage {},
+
+                #[route("/submission")]
+                SubmissionDashboardPage {},
+            #[end_layout]
+
+            #[route("/api-docs")]
+            ApiDocsPage {},
+        // `AppShell` closes here: an attribute cannot end an enum.
     }
 }
 

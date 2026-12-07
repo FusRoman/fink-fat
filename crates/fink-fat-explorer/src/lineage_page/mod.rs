@@ -352,12 +352,18 @@ pub fn LineagePage(lineage_id: String) -> Element {
     let is_admin = crate::access::use_access_level().is_admin();
 
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
-            div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
-                Link {
-                    to: crate::Route::Home {},
-                    class: "link link-hover text-sm",
-                    "← Back to lineages"
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
+            div { class: "breadcrumbs text-sm py-0",
+                ul {
+                    li {
+                        Link {
+                            to: crate::Route::LineagesPage {
+                                search: String::new(),
+                            },
+                            "Lineages"
+                        }
+                    }
+                    li { "{lineage_id}" }
                 }
             }
 

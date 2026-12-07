@@ -203,6 +203,8 @@ pub const PUBLIC_SERVER_FNS: &[&str] = &[
     "get_lineage_orbit3d",
     "get_lineage_summary",
     "get_lsst_snr_map",
+    "get_night_summary",
+    "get_nights_overview",
     "get_orbit_fit_history",
     "get_orbit_fit_job_status",
     "get_planets_3d",
@@ -210,6 +212,8 @@ pub const PUBLIC_SERVER_FNS: &[&str] = &[
     "get_skybot_job_status",
     "get_stats",
     "list_lineages",
+    "list_night_lineages",
+    "list_night_summaries",
     "replay_kalman_branch",
     "start_orbit_fit",
 ];
@@ -245,7 +249,7 @@ pub fn AdminOnly() -> Element {
         rsx! { Outlet::<crate::Route> {} }
     } else {
         rsx! {
-            div { class: "min-h-screen bg-base-200 flex items-center justify-center p-6",
+            div { class: "flex-1 bg-base-200 flex items-center justify-center p-6",
                 div { class: "card bg-base-100 shadow-sm max-w-md",
                     div { class: "card-body gap-3",
                         h2 { class: "card-title", "Admin only" }
@@ -253,9 +257,9 @@ pub fn AdminOnly() -> Element {
                             "This page runs actions that write to the database or call external services. It is only available on the admin instance of the explorer."
                         }
                         Link {
-                            to: crate::Route::Home {},
+                            to: crate::Route::NightsPage { night: None },
                             class: "btn btn-sm btn-outline self-start",
-                            "← Back to lineages"
+                            "← Back to home"
                         }
                     }
                 }

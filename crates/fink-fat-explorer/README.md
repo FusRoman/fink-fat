@@ -1,7 +1,8 @@
 # fink-fat-explorer
 
-Web explorer for fink-fat products: an (a, e) population map, 3D orbits, a
-lineage table, per-lineage pages, orbit fitting, cross-matching (Skybot/CND)
+Web explorer for fink-fat products: a calendar of the nights the streaming
+pipeline published, an (a, e) population map, 3D orbits, a lineage table,
+per-lineage pages, orbit fitting, cross-matching (Skybot/CND)
 and ADES/MPC submission. It is a Dioxus 0.7 fullstack app: an Axum server
 (SSR + server functions, backed by PostgreSQL) and a wasm client.
 
@@ -19,7 +20,9 @@ clients (see [Public API](#public-api)).
 
 | Route | Page |
 | --- | --- |
-| `/` | Homepage: statistics, (a, e) population plot, lineage table, 3D view. |
+| `/?night=<night_id>` | Homepage: calendar of the nights published by the streaming pipeline (colored by alerts received), with a panel per night (counters, lineages extended or seeded) and the latest nights. |
+| `/population`, `/population/3d` | Population views served by the in-RAM snapshot: (a, e) distribution, 3D orbits. |
+| `/lineages?search=<text>` | Lineage table, filtered by the same legend as the population views. |
 | `/lineage/:lineage_id` | A lineage: its branches, observations, Kalman metrics, ADES export. |
 | `/lineage/:lineage_id/fit` | Orbit fit of a lineage. |
 | `/bulk-fit`, `/bulk-cnd`, `/bulk-skybot` | Bulk jobs: orbit fits, CND and Skybot cross-matches. |

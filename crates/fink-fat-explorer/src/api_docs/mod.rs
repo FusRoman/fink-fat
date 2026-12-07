@@ -49,15 +49,7 @@ pub fn ApiDocsPage() -> Element {
     let mut category = use_signal(|| ApiCategory::Alerts);
 
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
-            div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
-                Link {
-                    to: crate::Route::Home {},
-                    class: "link link-hover text-sm",
-                    "← Back to home"
-                }
-            }
-
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
             div { class: "max-w-4xl w-full mx-auto flex flex-col gap-6",
                 section { class: "flex flex-col gap-2",
                     h1 { class: "text-3xl font-bold", "REST API" }
