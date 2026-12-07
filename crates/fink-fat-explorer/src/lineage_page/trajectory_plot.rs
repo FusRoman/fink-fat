@@ -417,6 +417,8 @@ pub fn TrajectoryPlot(
         }
     }));
 
+    let is_admin = crate::access::use_access_level().is_admin();
+
     rsx! {
         div { class: "card bg-base-100 shadow-sm flex-1",
             div { class: "card-body",
@@ -426,25 +428,30 @@ pub fn TrajectoryPlot(
                         TrajectoryPlotGlossary {}
                     }
                     div { class: "flex items-center gap-2",
-                        CrossMatchControls {
-                            skybot_radius_arcsec,
-                            skybot_running,
-                            skybot_processed,
-                            skybot_total,
-                            skybot_last_queried_at,
-                            skybot_delta_days,
-                            on_skybot_radius_change,
-                            on_skybot_search,
-                            cnd_time_separation_s,
-                            cnd_angle_separation_arcsec,
-                            cnd_running,
-                            cnd_processed,
-                            cnd_total,
-                            cnd_last_queried_at,
-                            cnd_delta_days,
-                            on_cnd_time_separation_change,
-                            on_cnd_angle_separation_change,
-                            on_cnd_search,
+                        // Launching a cross-match writes its result and calls
+                        // SkyBot / the MPC: admin instance only. The results
+                        // already stored stay visible to everyone (☰).
+                        if is_admin {
+                            CrossMatchControls {
+                                skybot_radius_arcsec,
+                                skybot_running,
+                                skybot_processed,
+                                skybot_total,
+                                skybot_last_queried_at,
+                                skybot_delta_days,
+                                on_skybot_radius_change,
+                                on_skybot_search,
+                                cnd_time_separation_s,
+                                cnd_angle_separation_arcsec,
+                                cnd_running,
+                                cnd_processed,
+                                cnd_total,
+                                cnd_last_queried_at,
+                                cnd_delta_days,
+                                on_cnd_time_separation_change,
+                                on_cnd_angle_separation_change,
+                                on_cnd_search,
+                            }
                         }
                         button {
                             class: "btn btn-sm btn-ghost btn-circle",

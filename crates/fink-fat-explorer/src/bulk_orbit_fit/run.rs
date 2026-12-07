@@ -15,6 +15,7 @@ const INSERT_CHUNK: usize = 2000;
 /// run at a time.
 #[server]
 pub async fn start_bulk_orbit_fit(params: OrbitFitParams) -> Result<u64, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::{get_bulk_orbit_fit_jobs, NEXT_BULK_ORBIT_FIT_JOB_ID};
     use std::sync::atomic::Ordering;
 

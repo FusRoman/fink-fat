@@ -216,6 +216,7 @@ pub async fn export_and_validate_ades(
     lineage_designation: String,
     header: AdesHeaderInput,
 ) -> Result<AdesExportResult, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::ades::model::{remove_singleton_nights, NightObservation};
     use crate::ades::schema_validation::check_local_schema_violations;
     use crate::ades::xml::{ades_document_to_xml, build_ades_document};
@@ -307,6 +308,7 @@ pub async fn export_and_validate_ades(
 pub async fn check_mpc_submission_status(
     submission_id: String,
 ) -> Result<McpVerdict, ServerFnError> {
+    crate::access::require_admin()?;
     let result = poll_mpc_submission_status(&submission_id).await;
     Ok(verdict_from_poll_result(submission_id, result))
 }

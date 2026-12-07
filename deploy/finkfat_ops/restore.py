@@ -399,7 +399,7 @@ def release_volume(restore: Restore, in_use: VolumeDetail) -> None:
     echo = restore.context.echo
     stops = (
         (Role.COMPUTE, ("stop", "stream")),
-        (Role.EXPLORER, ("stop", "app")),
+        (Role.EXPLORER, ("stop", "app", "app-admin")),
         (Role.DB, ("stop", "postgres")),
     )
     try:

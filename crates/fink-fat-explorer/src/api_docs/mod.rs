@@ -67,11 +67,17 @@ pub fn ApiDocsPage() -> Element {
                          the web interface. All routes live under "
                         code { "/api/v1" }
                         " on the same host and port as this site, return JSON and use standard \
-                         HTTP status codes. No authentication is required for now."
+                         HTTP status codes. It is a public, read-only API: no authentication is \
+                         required, and nothing it does changes the database."
                     }
                     p {
-                        "There is no rate limit yet, but the API shares its server with the web \
-                         interface: avoid tight loops over very large id lists."
+                        "Requests are rate-limited per client address, together with the web \
+                         interface on the same server: a short burst is fine, but a client that \
+                         keeps going too fast gets "
+                        code { "429 Too Many Requests" }
+                        " with a "
+                        code { "Retry-After" }
+                        " header. Prefer the batch route over a loop of single lookups."
                     }
                 }
 

@@ -2,29 +2,55 @@
 # `ff-ops deploy explorer` to /opt/finkfat/compose.yml, next to config/, the generated
 # Caddyfile and the .env ff-ops writes.
 name: finkfat
+
+# What the two explorer instances share: one image, one configuration. They differ only by
+# their access level (EXPLORER_ACCESS), their Postgres role and their cache volume.
+x-explorer: &explorer
+  image: ${FFAT_REGISTRY}/fink-fat-explorer:${FFAT_TAG}
+  restart: unless-stopped
+  # Fingerprint of config/: a changed configuration recreates the container.
+  labels:
+    finkfat.config: ${FFAT_CONFIG}
+
+# Same engine configuration as the compute (KALMAN_CONFIG_PATH points here). Long syntax,
+# so that a missing file fails instead of Docker creating an empty directory.
+x-engine-config: &engine-config
+  type: bind
+  source: ./config/engine_config.yaml
+  target: /app/config/engine_config.yaml
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
+  # Public explorer, read-only: its server functions that write answer 403, and its
+  # Postgres role (fink_fat_explorer_ro) can only read. Rate-limited per client.
   app:
-    image: ${FFAT_REGISTRY}/fink-fat-explorer:${FFAT_TAG}
-    restart: unless-stopped
-    # Fingerprint of config/: a changed configuration recreates the container.
-    labels:
-      finkfat.config: ${FFAT_CONFIG}
+    <<: *explorer
     environment:
-      DATABASE_URL: ${DATABASE_URL}
+      EXPLORER_ACCESS: public
+      DATABASE_URL: ${READONLY_DATABASE_URL}
     volumes:
-      # Same engine configuration as the compute (KALMAN_CONFIG_PATH points here). Long
-      # syntax, so that a missing file fails instead of Docker creating an empty directory.
-      - type: bind
-        source: ./config/engine_config.yaml
-        target: /app/config/engine_config.yaml
-        read_only: true
-        bind:
-          create_host_path: false
-      # Downloaded JPL ephemeris and MPC observatory list, kept across restarts.
+      - *engine-config
+      # Downloaded JPL ephemeris and MPC observatory list, kept across restarts. One volume
+      # per instance: both download at their first start, never into the same files.
       - explorer-cache:/home/explorer/.cache
     # Not published: only Caddy reaches it, on the compose network.
     expose:
       - "8080"
+
+  # Admin explorer: every action (saved orbit fits, cross-matches, ADES export, bulk jobs).
+  # Published on the loopback only, reached through `ff-ops tunnel admin`.
+  app-admin:
+    <<: *explorer
+    environment:
+      EXPLORER_ACCESS: admin
+      DATABASE_URL: ${DATABASE_URL}
+    volumes:
+      - *engine-config
+      - explorer-admin-cache:/home/explorer/.cache
+    ports:
+      - "127.0.0.1:8081:8080"
 
   caddy:
     image: caddy:2.11.9
@@ -58,6 +84,7 @@ services:
 
 volumes:
   explorer-cache:
+  explorer-admin-cache:
   caddy-data:
   caddy-config:
   pgadmin-data:

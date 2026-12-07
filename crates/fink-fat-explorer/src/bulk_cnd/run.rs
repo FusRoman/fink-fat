@@ -64,6 +64,7 @@ pub async fn start_bulk_cnd_check(
     time_separation_s: f64,
     angle_separation_arcsec: f64,
 ) -> Result<u64, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::cnd_search::{clamp_angle_separation_arcsec, clamp_time_separation_s};
     use crate::{get_bulk_cnd_jobs, NEXT_BULK_CND_JOB_ID};
     use std::sync::atomic::Ordering;

@@ -136,13 +136,25 @@ def test_secrets_never_leak_into_errors_or_repr() -> None:
     short = "tooshort"
     problems = _problems(parse_secrets, {"POSTGRES_PASSWORD": short, "PGADMIN_PASSWORD": short})
     assert "POSTGRES_PASSWORD" in problems and short not in problems
-    secrets = parse_secrets({"POSTGRES_PASSWORD": "a" * 20, "PGADMIN_PASSWORD": "b" * 20})
+    assert "EXPLORER_RO_PASSWORD" in problems
+    secrets = parse_secrets(
+        {
+            "POSTGRES_PASSWORD": "a" * 20,
+            "PGADMIN_PASSWORD": "b" * 20,
+            "EXPLORER_RO_PASSWORD": "c" * 20,
+        }
+    )
     assert "a" * 20 not in repr(secrets)
     assert secrets.FINK_FAT_KAFKA_PASSWORD is None
 
 
 def test_unknown_secret_keys_are_refused() -> None:
-    values = {"POSTGRES_PASSWORD": "a" * 20, "PGADMIN_PASSWORD": "b" * 20, "POSTGRES_PASWORD": "x"}
+    values = {
+        "POSTGRES_PASSWORD": "a" * 20,
+        "PGADMIN_PASSWORD": "b" * 20,
+        "EXPLORER_RO_PASSWORD": "c" * 20,
+        "POSTGRES_PASWORD": "x",
+    }
     assert "POSTGRES_PASWORD" in _problems(parse_secrets, values)
 
 

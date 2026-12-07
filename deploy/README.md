@@ -89,7 +89,7 @@ Three files are merged into one validated deployment:
 | --- | --- | --- |
 | `infra.yaml` | yes | Structure: environment name, OS image and its default SSH user, flavors, private network, fixed IPs, volume sizes, default image tag. Nothing personal. |
 | `infra.local.yaml` | **no** | Cloud profile (`clouds.yaml` entry), expected project name, source ranges allowed to SSH into the bastion, explorer domain, SSH private key, DNS servers of the private subnet. |
-| `secrets.env` | **no** | Postgres and pgAdmin passwords, Fink Kafka password, GHCR read token. |
+| `secrets.env` | **no** | Postgres passwords (owner role, read-only role of the public explorer), pgAdmin password, Fink Kafka password, GHCR read token. |
 
 The repository is public. A list of the ranges allowed to reach the bastion does not
 belong in it, so the SSH ranges live in `infra.local.yaml` like the secrets.
@@ -180,7 +180,7 @@ contact nothing (`infra render`, `--dry-run`).
 | `ff-ops images list [engine\|explorer]` | available | Tags published on GHCR, newest first (through `gh api`; needs `gh` logged in with `read:packages`). |
 | `ff-ops images build [targets] [--push]` | available | Troubleshooting only: build the images from this machine, tagged `sha-<commit>`; `--push` publishes them (needs `docker login ghcr.io` with a token allowed to write packages, and a clean working tree). |
 | `ff-ops logs <role> [service] [-f] [--tail N]` | available | Logs of a machine's containers (`docker compose logs`). |
-| `ff-ops tunnel pgadmin [--port]` | available | Forward pgAdmin (loopback of the explorer) to `http://localhost:5050` until Ctrl-C. |
+| `ff-ops tunnel pgadmin\|admin [--port]` | available | Forward a private UI of the explorer VM until Ctrl-C: pgAdmin to `http://localhost:5050`, or the admin explorer (every action that writes) to `http://localhost:8081`. |
 | `ff-ops db restore <snapshot>` | available | Take the database back to a snapshot: a new volume replaces the one in use (renamed, kept), then the version that suits the schema is started. Refused when rows were written since. |
 
 `--dry-run` is a global option: it prints every external command instead of running it.
@@ -397,6 +397,12 @@ since the old explorer briefly runs against the new schema.
 Only ports 80 and 443 of the explorer are open to the Internet. SSH is limited to the
 configured ranges and to key authentication. Postgres listens on the private network
 only.
+
+The explorer reached from the Internet is read-only: it connects to Postgres with a role
+that can only read, refuses every action that writes or calls the MPC and SkyBot, and
+limits the request rate per client. The actions that write run on a second explorer
+instance, reachable only through `ff-ops tunnel admin` (see
+[The two explorer instances](DEPLOYMENT.md#the-two-explorer-instances)).
 
 ## Tests and code quality
 

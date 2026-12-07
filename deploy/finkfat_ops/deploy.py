@@ -36,6 +36,7 @@ How one ``ff-ops deploy`` unfolds (``cli.deploy`` → :func:`deploy_role` per ro
           6. ssh: docker login — only with GHCR_READ_TOKEN           (login_command)
           7. ssh: docker compose pull, then up -d                    (compose_command)
           8. ssh: health checks of the role                          (health_checks)
+             db: + read-only role of the public explorer             (readonly_role_command)
              explorer: + HTTPS check from the workstation            (public_check_command)
           9. ssh: write deployed.json — only if no check failed     (record_command)
         a role in error stops the loop: the next roles are not touched
@@ -83,7 +84,10 @@ ENGINE_UID = 10001
 """UID of the ``finkfat`` user of the engine image (``dockerfile``), owner of the data volume."""
 
 POSTGRES_USER = "finkfat"
-"""Postgres role used by the stream and the explorer."""
+"""Postgres role used by the stream and the admin explorer; owner of every table."""
+
+READONLY_USER = "fink_fat_explorer_ro"
+"""Postgres role of the public explorer: it may connect and read, nothing else."""
 
 POSTGRES_DB = "finkfat"
 """Database of the production instance."""
@@ -330,14 +334,59 @@ def postgres_settings(memory_bytes: int) -> dict[str, str]:
     }
 
 
+def _postgres_url(infra: InfraConfig, user: str, password: str) -> str:
+    """Build a Postgres URL to the db machine (pure); the password is percent-encoded."""
+    host = infra.roles.db.fixed_ip
+    return f"postgres://{user}:{quote(password, safe='')}@{host}:{POSTGRES_PORT}/{POSTGRES_DB}"
+
+
 def database_url(infra: InfraConfig, secrets: Secrets) -> str:
-    """Build the Postgres URL used by the stream and the explorer (pure).
+    """Build the Postgres URL used by the stream and the admin explorer (pure).
 
     The password is percent-encoded, so any character is safe in it.
     """
-    password = quote(secrets.POSTGRES_PASSWORD.get_secret_value(), safe="")
-    host = infra.roles.db.fixed_ip
-    return f"postgres://{POSTGRES_USER}:{password}@{host}:{POSTGRES_PORT}/{POSTGRES_DB}"
+    return _postgres_url(infra, POSTGRES_USER, secrets.POSTGRES_PASSWORD.get_secret_value())
+
+
+def readonly_database_url(infra: InfraConfig, secrets: Secrets) -> str:
+    """Build the Postgres URL of the public explorer, as :data:`READONLY_USER` (pure)."""
+    return _postgres_url(infra, READONLY_USER, secrets.EXPLORER_RO_PASSWORD.get_secret_value())
+
+
+def readonly_role_sql(password: str) -> str:
+    """Write the psql script that sets up :data:`READONLY_USER` (pure).
+
+    Idempotent, so every ``ff-ops deploy db`` runs it: it creates the role if missing, then
+    (re)sets its password and privileges — a changed ``EXPLORER_RO_PASSWORD`` is applied
+    by the next deployment. The role may connect and read every table of the ``public``
+    schema, including the tables the migrations create later (default privileges of
+    :data:`POSTGRES_USER`, which runs them); its sessions are read-only by default.
+
+    Parameters
+    ----------
+    password : str
+        Password of the role; quoted here as an SQL literal.
+
+    Returns
+    -------
+    str
+        Script for ``psql``, meant to travel on its standard input (it holds the password).
+    """
+    literal = "'" + password.replace("'", "''") + "'"
+    role = READONLY_USER
+    return (
+        "\\set ON_ERROR_STOP on\n"
+        f"SELECT 'CREATE ROLE {role}' WHERE NOT EXISTS "
+        f"(SELECT 1 FROM pg_roles WHERE rolname = '{role}') \\gexec\n"
+        f"ALTER ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+        f"PASSWORD {literal};\n"
+        f"ALTER ROLE {role} SET default_transaction_read_only = on;\n"
+        f"GRANT CONNECT ON DATABASE {POSTGRES_DB} TO {role};\n"
+        f"GRANT USAGE ON SCHEMA public TO {role};\n"
+        f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role};\n"
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {POSTGRES_USER} IN SCHEMA public "
+        f"GRANT SELECT ON TABLES TO {role};\n"
+    )
 
 
 def role_env(
@@ -360,8 +409,9 @@ def role_env(
     -------
     dict[str, str]
         db: Postgres credentials, private bind address and settings; compute: database URL
-        and Kafka password; explorer: database URL and pgAdmin credentials. The compute and
-        the explorer also get the image registry and tag.
+        and Kafka password; explorer: database URLs (read-only for the public instance,
+        read-write for the admin one) and pgAdmin credentials. The compute and the explorer
+        also get the image registry and tag.
 
     Raises
     ------
@@ -390,6 +440,7 @@ def role_env(
     return {
         **images_env,
         "DATABASE_URL": database_url(infra, secrets),
+        "READONLY_DATABASE_URL": readonly_database_url(infra, secrets),
         "PGADMIN_EMAIL": PGADMIN_EMAIL,
         "PGADMIN_PASSWORD": secrets.PGADMIN_PASSWORD.get_secret_value(),
     }
@@ -749,6 +800,16 @@ def record_command(config: Path, role: Role, record: str) -> Command:
     return replace(_remote(config, role, f"cat > {REMOTE_DIR}/{RECORD_FILE}"), stdin=record)
 
 
+def readonly_role_command(config: Path, password: str) -> Command:
+    """Run :func:`readonly_role_sql` in the db's Postgres container (pure).
+
+    The script travels on stdin, never on the command line: it holds the password.
+    """
+    psql = f"psql -q -U {POSTGRES_USER} -d {POSTGRES_DB}"
+    script = f"{compose_script('exec', '-T', 'postgres')} {psql}"
+    return replace(_remote(config, Role.DB, script), stdin=readonly_role_sql(password))
+
+
 def login_command(config: Path, role: Role, registry: str, token: str) -> Command:
     """``docker login`` to the registry with a read-only token on stdin (pure)."""
     host = registry.split("/", 1)[0]  # ghcr.io/fusroman → ghcr.io
@@ -762,7 +823,8 @@ def health_checks(role: Role) -> list[RemoteCheck]:
 
     db: Postgres accepts connections (waited for up to two minutes). compute: the stream is
     still running, without restart, 30 seconds after the start. explorer: Caddy reaches the
-    explorer (waited for up to two minutes, the first start loads the ephemeris).
+    public explorer, and the admin explorer answers (each waited for up to two minutes, the
+    first start loads the ephemeris).
     """
     # Each check is one remote shell script; it passes when it exits with status 0
     # (ssh.evaluate_check). Its fix, shown on failure, is the role's logs.
@@ -789,12 +851,25 @@ def health_checks(role: Role) -> list[RemoteCheck]:
         return [
             RemoteCheck("stream running, no restart after 30 s", (stable,), logs, timeout_s=90.0)
         ]
+
     # Explorer: the app is not published on the VM, only Caddy reaches it on the compose
     # network. So the request is sent from inside the caddy container (its image has
     # wget), exactly the path a real visitor's request takes. Retried every 3 s, 40 times.
-    probe = f"{compose_script('exec', '-T', 'caddy')} wget -q -O /dev/null http://app:8080/"
-    wait = f"for _ in $(seq 40); do {probe} && exit 0; sleep 3; done; exit 1"
-    return [RemoteCheck("explorer answers behind Caddy", (wait,), logs, timeout_s=180.0)]
+    # The admin instance is published on the VM's loopback only; caddy reaches it on the
+    # compose network as well, so the same probe checks it without involving the host.
+    def wait_for(url: str) -> str:
+        probe = f"{compose_script('exec', '-T', 'caddy')} wget -q -O /dev/null {url}"
+        return f"for _ in $(seq 40); do {probe} && exit 0; sleep 3; done; exit 1"
+
+    return [
+        RemoteCheck("explorer answers behind Caddy", (wait_for("http://app:8080/"),), logs, 180.0),
+        RemoteCheck(
+            "admin explorer answers",
+            (wait_for("http://app-admin:8080/"),),
+            f"ff-ops logs {role} app-admin",
+            180.0,
+        ),
+    ]
 
 
 def public_check_command(domain: str) -> Command:
@@ -962,6 +1037,12 @@ def deploy_role(
     #    result to evaluate, not an exception.
     findings = role_findings(context, role)
 
+    # 8b. Db only, once Postgres answers: create or update the role the public explorer
+    #     connects with. Here and not in role_findings, which only checks: a deployment is
+    #     the one step allowed to change it.
+    if role == Role.DB and all(f.level == Level.OK for f in findings):
+        findings.append(_readonly_role(context))
+
     # 9. The record says "this tag and this configuration run here": written only if no
     #    check failed (warnings are accepted). ff-ops status compares it with deploy/.
     if all(f.level != Level.ERROR for f in findings):
@@ -983,6 +1064,21 @@ def role_findings(context: DeployContext, role: Role) -> list[Finding]:
     if role == Role.EXPLORER and all(f.level == Level.OK for f in findings):
         findings.append(_public_check(runner, context.deployment.local.explorer_domain))
     return findings
+
+
+def _readonly_role(context: DeployContext) -> Finding:
+    """Create or update the public explorer's read-only Postgres role (I/O)."""
+    password = context.deployment.secrets.EXPLORER_RO_PASSWORD.get_secret_value()
+    result = _run_check(context.runner, readonly_role_command(context.ssh_config, password))
+    if result.ok:
+        return Finding(Level.OK, f"read-only role {READONLY_USER} in place")
+    detail = (result.stderr or result.stdout).strip().splitlines()
+    reason = detail[-1] if detail else result.returncode
+    return Finding(
+        Level.ERROR,
+        f"read-only role {READONLY_USER} not set up ({reason})",
+        "ff-ops logs db postgres, then ff-ops deploy db again",
+    )
 
 
 def _public_check(runner: Runner, domain: str | None) -> Finding:

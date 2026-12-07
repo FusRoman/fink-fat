@@ -44,8 +44,8 @@ pub enum SkybotBulkJobStatus {
     Killed,
     /// The server process that ran this job exited (crash or restart)
     /// before it reached a terminal state — set by
-    /// [`run::reconcile_stale_skybot_bulk_jobs`] the next time any bulk
-    /// Skybot endpoint runs, not by the job itself.
+    /// [`run::reconcile_stale_skybot_bulk_jobs`] when the admin instance
+    /// next starts, not by the job itself.
     Interrupted,
 }
 

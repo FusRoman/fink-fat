@@ -605,6 +605,11 @@ def test_logs_and_tunnel_are_interactive(deploy_dir: Path) -> None:
     result = _run(deploy_dir, runner, "tunnel", "pgadmin")
     assert result.exit_code == 0 and "localhost:5050" in result.output
     assert "-L" in runner.calls[-1].argv and "5050:127.0.0.1:5050" in runner.calls[-1].argv
+    result = _run(deploy_dir, runner, "tunnel", "admin")
+    assert result.exit_code == 0 and "localhost:8081" in result.output
+    assert "8081:127.0.0.1:8081" in runner.calls[-1].argv and runner.calls[-1].interactive
+    result = _run(deploy_dir, runner, "tunnel", "admin", "--port", "9000")
+    assert "9000:127.0.0.1:8081" in runner.calls[-1].argv
 
 
 def test_status_reports_and_fails_on_errors(deploy_dir: Path) -> None:

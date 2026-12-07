@@ -55,6 +55,7 @@ pub async fn start_skybot_search(
     radius_arcsec: f64,
     lineage_designation: String,
 ) -> Result<u64, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::{get_skybot_jobs, NEXT_SKYBOT_JOB_ID};
     use std::sync::atomic::Ordering;
 

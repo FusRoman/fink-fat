@@ -35,6 +35,10 @@ fn to_view(row: super::persist::JobRow) -> Result<SkybotBulkJobView, ServerFnErr
 /// `crate::bulk_skybot`'s module doc comment), so this is accurate across
 /// page revisits and server restarts alike.
 ///
+/// Read-only, so the public instance may call it: a job left `running` by a
+/// crashed server is reconciled at the admin instance's startup (see
+/// [`super::run::reconcile_stale_skybot_bulk_jobs`]), not here.
+///
 /// # Return
 ///
 /// `Ok(None)` if no bulk Skybot job has ever been started.
@@ -45,7 +49,6 @@ fn to_view(row: super::persist::JobRow) -> Result<SkybotBulkJobView, ServerFnErr
 #[server]
 pub async fn get_current_skybot_bulk_job_status() -> Result<Option<SkybotBulkJobView>, ServerFnError>
 {
-    super::run::reconcile_stale_skybot_bulk_jobs().await;
     let pool = crate::get_pool().await;
     let row = super::persist::fetch_current_job(pool)
         .await
@@ -69,6 +72,7 @@ pub async fn get_current_skybot_bulk_job_status() -> Result<Option<SkybotBulkJob
 /// The query failing.
 #[server]
 pub async fn request_kill_skybot_bulk_job() -> Result<(), ServerFnError> {
+    crate::access::require_admin()?;
     super::run::reconcile_stale_skybot_bulk_jobs().await;
     let pool = crate::get_pool().await;
     super::persist::request_kill(pool)
