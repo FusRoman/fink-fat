@@ -1,6 +1,6 @@
 [workspace.package]
 edition = "2024"
-version = "1.1.0"
+version = "1.2.0"
 authors = ["Roman Le Montagner <roman.le-montagner@ijclab.in2p3.fr>"]
 categories = ["science"]
 keywords = ["astronomy", "asteroids", "tracking", "alerts"]
