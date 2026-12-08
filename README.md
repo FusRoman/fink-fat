@@ -95,7 +95,7 @@ Other notable paths:
 | [`tests/`](tests/) | CLI-level integration tests and small ZTF / LSST night samples. |
 | [`config/engine_config.yaml`](config/engine_config.yaml) | Reference engine configuration (the operating point retained by the ground-truth evaluation). |
 | [`dockerfile`](dockerfile), [`docker-compose.yml`](docker-compose.yml) | The `engine` and `explorer` images (see [Docker images](#docker-images)); for local work, Postgres, pgAdmin, the explorer (`dev` / `prod` profiles) and a test Kafka broker (`kafka` profile). |
-| [`Changelog.md`](Changelog.md) | Release notes. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes. |
 | [`deploy/`](deploy/README.md) | `ff-ops`: Python tool that manages the production instance on OpenStack (Heat stacks, VMs, Docker deployments, updates, migrations). |
 | [`katex-header.html`](katex-header.html) | KaTeX header so rustdoc renders the maths. |
 | [`assets/logo/`](assets/logo/README.md) | Fink-FAT logo: SVG files (light, dark, white) and their design notes. |
