@@ -12,8 +12,9 @@
 SET LOCAL lock_timeout = '1min';
 SET LOCAL statement_timeout = 0;
 
--- Secondary index of `observations`, dropped before `convert`'s full COPY
+-- Secondary indexes of `observations`, dropped before `convert`'s full COPY
 -- and rebuilt by bulk_load/restore_observations_indexes.sql right after. Never run by
 -- the streaming pipeline, which appends to a live table.
 
 DROP INDEX IF EXISTS idx_observations_object_id;
+DROP INDEX IF EXISTS idx_observations_night_id;

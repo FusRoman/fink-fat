@@ -1,15 +1,14 @@
 //! Homepage-specific rendering for [`QualityTier`]: the plot marker mapping.
 //! The tier enum itself, its `label`/`glyph`/`badge_class`, and the
-//! [`assign_quality_tier`] cascade now live in the shared
-//! [`fink_fat_ades::quality_tier`] crate (re-exported below under this
-//! module's original path, so every existing `crate::homepage::quality_tier`
-//! call site needed no changes) — shared with the `fink-fat submit` CLI's
-//! eligibility gate so the two can never disagree on what "eligible for MPC
-//! submission" means. See that crate's docs for the full cascade rationale.
+//! [`assign_quality_tier`] cascade live in the shared `fink-fat-types` crate
+//! (re-exported below under this module's path), shared with the
+//! `fink-fat submit` CLI's eligibility gate so the two can never disagree on
+//! what "eligible for MPC submission" means. See that crate's docs for the
+//! full cascade rationale.
 
-pub use fink_fat_ades::quality_tier::{
-    assign_quality_tier, FitMethod, LatestFit, QualityTier, MIN_NIGHTS_FOR_CONSTRAINT,
-    MIN_WELL_SAMPLED_NIGHTS,
+pub use fink_fat_types::quality_tier::{
+    assign_quality_tier, is_fit_eligible, FitMethod, LatestFit, QualityTier, MIN_BASELINE_DAYS,
+    MIN_NIGHTS_FOR_CONSTRAINT, MIN_OBSERVATIONS, MIN_WELL_SAMPLED_NIGHTS,
 };
 
 #[cfg(target_arch = "wasm32")]

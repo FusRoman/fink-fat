@@ -47,6 +47,8 @@ use crate::skybot_search::run::start_skybot_search;
 use crate::skybot_search::status::get_skybot_job_status;
 use crate::skybot_search::{JobStatus, SkybotHit, SkybotJobView, SkybotQueryPoint};
 use crate::sleep_ms;
+use crate::trash::data::{get_lineage_lifecycle, LineageLifecycle};
+use crate::trash::panel::{ArchivedLineageNotice, LifecyclePanel};
 
 /// Milliseconds between polls of a running Skybot search / CND check job —
 /// short enough that matches visibly trickle onto the plot as they arrive.
@@ -96,6 +98,18 @@ pub fn LineagePage(lineage_id: String) -> Element {
     let replay_resource = use_resource(use_reactive!(|(replay_lineage_id,)| {
         replay_kalman_branch(replay_lineage_id)
     }));
+
+    // Trash, reactivation or archive: reloaded when an admin queues a
+    // command from the lifecycle panel.
+    let lifecycle_lineage_id = lineage_id.clone();
+    let mut lifecycle_resource = use_resource(use_reactive!(|(lifecycle_lineage_id,)| {
+        get_lineage_lifecycle(lifecycle_lineage_id)
+    }));
+    let lifecycle: Option<LineageLifecycle> = match &*lifecycle_resource.read() {
+        Some(Ok(lifecycle)) => Some(*lifecycle),
+        _ => None,
+    };
+    let archived = matches!(lifecycle, Some(LineageLifecycle::Archived { .. }));
 
     let mut lineage_view = use_signal(|| LineageView::Trajectory);
     let mut x_axis_unit = use_signal(|| XAxisUnit::ObservationIndex);
@@ -348,144 +362,180 @@ pub fn LineagePage(lineage_id: String) -> Element {
         });
     };
 
+    // ADES export submits to the MPC: admin instance only.
+    let is_admin = crate::access::use_access_level().is_admin();
+
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
-            div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
-                Link {
-                    to: crate::Route::Home {},
-                    class: "link link-hover text-sm",
-                    "← Back to lineages"
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
+            div { class: "breadcrumbs text-sm py-0",
+                ul {
+                    li {
+                        Link {
+                            to: crate::Route::LineagesPage {
+                                search: String::new(),
+                            },
+                            "Lineages"
+                        }
+                    }
+                    li { "{lineage_id}" }
                 }
             }
 
-            match &*summary_resource.read() {
-                Some(Ok(summary)) => rsx! {
-                    div { class: "flex flex-col xl:flex-row gap-4 items-stretch",
-                        div { class: "xl:w-96 flex-none",
-                            IdentityCard { summary: summary.clone() }
-                        }
-                        div { class: "flex-1 flex flex-col gap-2",
-                            div { class: "flex flex-wrap items-center justify-between gap-2",
-                                div { class: "join",
-                                    for view in LineageView::ALL {
-                                        button {
-                                            key: "{view.label()}",
-                                            class: if lineage_view() == view { "join-item btn btn-sm btn-active" } else { "join-item btn btn-sm" },
-                                            onclick: move |_| lineage_view.set(view),
-                                            "{view.label()}"
+            if let Some(LineageLifecycle::Archived { command_id, night }) = lifecycle {
+                // No longer in the trajectory tables: nothing else to show.
+                ArchivedLineageNotice {
+                    lineage_designation: lineage_id.clone(),
+                    command_id,
+                    night,
+                }
+            }
+
+            if !archived {
+                match &*summary_resource.read() {
+                    Some(Ok(summary)) => rsx! {
+                        div { class: "flex flex-col xl:flex-row gap-4 items-stretch",
+                            div { class: "xl:w-96 flex-none",
+                                IdentityCard { summary: summary.clone(),
+                                    if let Some(lifecycle) = lifecycle {
+                                        LifecyclePanel {
+                                            key: "{lineage_id}",
+                                            lineage_designation: lineage_id.clone(),
+                                            lifecycle,
+                                            on_queued: move |_| lifecycle_resource.restart(),
                                         }
                                     }
                                 }
-                                div { class: "join",
-                                    for unit in XAxisUnit::ALL {
+                            }
+                            div { class: "flex-1 flex flex-col gap-2",
+                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                    div { class: "join",
+                                        for view in LineageView::ALL {
+                                            button {
+                                                key: "{view.label()}",
+                                                class: if lineage_view() == view { "join-item btn btn-sm btn-active" } else { "join-item btn btn-sm" },
+                                                onclick: move |_| lineage_view.set(view),
+                                                "{view.label()}"
+                                            }
+                                        }
+                                    }
+                                    div { class: "join",
+                                        for unit in XAxisUnit::ALL {
+                                            button {
+                                                key: "{unit.label()}",
+                                                class: if x_axis_unit() == unit { "join-item btn btn-sm btn-active" } else { "join-item btn btn-sm" },
+                                                onclick: move |_| x_axis_unit.set(unit),
+                                                "{unit.label()}"
+                                            }
+                                        }
+                                    }
+                                    if is_admin {
                                         button {
-                                            key: "{unit.label()}",
-                                            class: if x_axis_unit() == unit { "join-item btn btn-sm btn-active" } else { "join-item btn btn-sm" },
-                                            onclick: move |_| x_axis_unit.set(unit),
-                                            "{unit.label()}"
+                                            class: "btn btn-sm btn-outline",
+                                            r#type: "button",
+                                            onclick: move |_| ades_modal_open.set(true),
+                                            "Export ADES"
                                         }
                                     }
                                 }
-                                button {
-                                    class: "btn btn-sm btn-outline",
-                                    r#type: "button",
-                                    onclick: move |_| ades_modal_open.set(true),
-                                    "Export ADES"
+                                match lineage_view() {
+                                    LineageView::Trajectory => rsx! {
+                                        TrajectoryPlot {
+                                            observations: observations.clone(),
+                                            replay: replay.clone(),
+                                            x_axis_unit: x_axis_unit(),
+                                            skybot_hits: skybot_hits.clone(),
+                                            skybot_running,
+                                            skybot_processed,
+                                            skybot_total,
+                                            skybot_radius_arcsec: skybot_radius(),
+                                            skybot_last_queried_at: skybot_last_queried_at.clone(),
+                                            skybot_delta_days,
+                                            on_skybot_radius_change: move |v| skybot_radius.set(v),
+                                            on_skybot_search: launch_skybot,
+                                            cnd_hits: cnd_hits.clone(),
+                                            cnd_running,
+                                            cnd_processed,
+                                            cnd_total,
+                                            cnd_time_separation_s: cnd_time_separation_s(),
+                                            cnd_angle_separation_arcsec: cnd_angle_separation_arcsec(),
+                                            cnd_last_queried_at: cnd_last_queried_at.clone(),
+                                            cnd_delta_days,
+                                            on_cnd_time_separation_change: move |v| cnd_time_separation_s.set(v),
+                                            on_cnd_angle_separation_change: move |v| cnd_angle_separation_arcsec.set(v),
+                                            on_cnd_search: launch_cnd,
+                                            on_toggle_results_panel: move |_| cross_match_panel_open.set(!cross_match_panel_open()),
+                                        }
+                                    },
+                                    LineageView::LightCurve => rsx! {
+                                        LightCurvePlot { observations: observations.clone(), x_axis_unit: x_axis_unit() }
+                                    },
+                                    LineageView::ThreeD => rsx! {
+                                        LineageOrbit3DTab { lineage_id: lineage_id.clone() }
+                                    },
                                 }
                             }
-                            match lineage_view() {
-                                LineageView::Trajectory => rsx! {
-                                    TrajectoryPlot {
-                                        observations: observations.clone(),
-                                        replay: replay.clone(),
-                                        x_axis_unit: x_axis_unit(),
-                                        skybot_hits: skybot_hits.clone(),
-                                        skybot_running,
-                                        skybot_processed,
-                                        skybot_total,
-                                        skybot_radius_arcsec: skybot_radius(),
-                                        skybot_last_queried_at: skybot_last_queried_at.clone(),
-                                        skybot_delta_days,
-                                        on_skybot_radius_change: move |v| skybot_radius.set(v),
-                                        on_skybot_search: launch_skybot,
-                                        cnd_hits: cnd_hits.clone(),
-                                        cnd_running,
-                                        cnd_processed,
-                                        cnd_total,
-                                        cnd_time_separation_s: cnd_time_separation_s(),
-                                        cnd_angle_separation_arcsec: cnd_angle_separation_arcsec(),
-                                        cnd_last_queried_at: cnd_last_queried_at.clone(),
-                                        cnd_delta_days,
-                                        on_cnd_time_separation_change: move |v| cnd_time_separation_s.set(v),
-                                        on_cnd_angle_separation_change: move |v| cnd_angle_separation_arcsec.set(v),
-                                        on_cnd_search: launch_cnd,
-                                        on_toggle_results_panel: move |_| cross_match_panel_open.set(!cross_match_panel_open()),
-                                    }
-                                },
-                                LineageView::LightCurve => rsx! {
-                                    LightCurvePlot { observations: observations.clone(), x_axis_unit: x_axis_unit() }
-                                },
-                                LineageView::ThreeD => rsx! {
-                                    LineageOrbit3DTab { lineage_id: lineage_id.clone() }
-                                },
-                            }
                         }
-                    }
-                },
-                Some(Err(e)) => rsx! {
-                    div { class: "alert alert-error", "Failed to load lineage: {e}" }
-                },
-                None => rsx! {
-                    div { class: "flex justify-center py-12",
-                        span { class: "loading loading-spinner loading-lg" }
-                    }
-                },
+                    },
+                    Some(Err(e)) => rsx! {
+                        div { class: "alert alert-error", "Failed to load lineage: {e}" }
+                    },
+                    None => rsx! {
+                        div { class: "flex justify-center py-12",
+                            span { class: "loading loading-spinner loading-lg" }
+                        }
+                    },
+                }
+
+                match &*replay_resource.read() {
+                    Some(Ok(_)) => rsx! {
+                        if let Some(message) = &replay_truncated_at {
+                            div { class: "alert alert-warning", "Replay stopped early: {message}" }
+                        }
+                        PlotTabs { replay, hypotheses }
+                    },
+                    Some(Err(e)) => rsx! {
+                        div { class: "alert alert-error", "Failed to replay the Kalman filter: {e}" }
+                    },
+                    None => rsx! {
+                        div { class: "flex justify-center py-6",
+                            span { class: "loading loading-spinner" }
+                        }
+                    },
+                }
+
+                match &*observations_resource.read() {
+                    Some(Ok(_)) => rsx! {
+                        AlertCarousel { observations: observations.clone() }
+                        ObservationsTable { observations }
+                    },
+                    Some(Err(e)) => rsx! {
+                        div { class: "alert alert-error", "Failed to load observations: {e}" }
+                    },
+                    None => rsx! {
+                        div { class: "flex justify-center py-6",
+                            span { class: "loading loading-spinner" }
+                        }
+                    },
+                }
             }
 
-            match &*replay_resource.read() {
-                Some(Ok(_)) => rsx! {
-                    if let Some(message) = &replay_truncated_at {
-                        div { class: "alert alert-warning", "Replay stopped early: {message}" }
-                    }
-                    PlotTabs { replay, hypotheses }
-                },
-                Some(Err(e)) => rsx! {
-                    div { class: "alert alert-error", "Failed to replay the Kalman filter: {e}" }
-                },
-                None => rsx! {
-                    div { class: "flex justify-center py-6",
-                        span { class: "loading loading-spinner" }
-                    }
-                },
+            // Overlays are mounted only while open, so each opening starts
+            // from fresh hooks (see `AdesExportModal`).
+            if cross_match_panel_open() {
+                CrossMatchPanel {
+                    skybot_hits,
+                    cnd_hits,
+                    on_close: move |_| cross_match_panel_open.set(false),
+                }
             }
 
-            match &*observations_resource.read() {
-                Some(Ok(_)) => rsx! {
-                    AlertCarousel { observations: observations.clone() }
-                    ObservationsTable { observations }
-                },
-                Some(Err(e)) => rsx! {
-                    div { class: "alert alert-error", "Failed to load observations: {e}" }
-                },
-                None => rsx! {
-                    div { class: "flex justify-center py-6",
-                        span { class: "loading loading-spinner" }
-                    }
-                },
-            }
-
-            CrossMatchPanel {
-                skybot_hits,
-                cnd_hits,
-                open: cross_match_panel_open(),
-                on_close: move |_| cross_match_panel_open.set(false),
-            }
-
-            AdesExportModal {
-                lineage_designation: lineage_id.clone(),
-                mpc_codes: mpc_codes.clone(),
-                open: ades_modal_open(),
-                on_close: move |_| ades_modal_open.set(false),
+            if is_admin && ades_modal_open() {
+                AdesExportModal {
+                    key: "{lineage_id}",
+                    lineage_designation: lineage_id.clone(),
+                    mpc_codes: mpc_codes.clone(),
+                    on_close: move |_| ades_modal_open.set(false),
+                }
             }
         }
     }

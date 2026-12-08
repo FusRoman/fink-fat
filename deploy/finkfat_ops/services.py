@@ -1,8 +1,8 @@
 """Clean stop and start of the services of a machine, around an operation on its VM.
 
 The stream of the compute writes to the database: it stops before Postgres and starts after
-it, as for a migration (:func:`stopped_first`). Postgres must exit cleanly, since its
-UNLOGGED tables only survive a clean shutdown; the stream flushes its SQL outbox within its
+it, as for a migration (:func:`stopped_first`). Postgres exits cleanly, after a checkpoint,
+so its next start needs no crash recovery; the stream flushes its SQL outbox within its
 grace period. The containers are ``restart: unless-stopped``: stopped this way, they stay
 stopped across a reboot until :func:`start_services`.
 

@@ -29,7 +29,10 @@
 //! observations into distinct exposure epochs (§ [`visit`] — LSST cadence
 //! means a night is hundreds of epochs, not one), the per-visit branch/
 //! score/prune step for *existing* lineages (§ [`orchestrate`]), seeding
-//! *brand-new* lineages from unclaimed observations (§ [`discovery`]), and
+//! *brand-new* lineages from unclaimed observations (§ [`discovery`]), the
+//! lineage classes and the trash of stale protected lineages (§
+//! [`lifecycle`]), the best branch of a lineage (§ [`best_branch`]), the
+//! report of each night (§ [`night_report`]), and
 //! [`BranchCollection`] (§ [`collection`]), the single entry point that ties
 //! both into fink-fat's night-after-night loop.
 //!
@@ -49,6 +52,7 @@
 //! probability, and candidate search over hand-built `SearchRegion` values.
 
 pub mod archive;
+pub mod best_branch;
 pub mod branch;
 pub mod branch_id;
 pub mod candidate_filters;
@@ -56,21 +60,28 @@ pub mod candidate_search;
 pub mod collection;
 pub mod detection_probability;
 pub mod discovery;
+pub mod lifecycle;
 pub mod llr_score;
 pub mod merge;
+pub mod night_report;
 pub mod night_session;
 pub mod orchestrate;
 pub mod pruning;
+pub mod run_id;
 pub mod visit;
 
-pub use archive::{
-    ARCHIVE_LOG_FILENAME, ArchivedTrajectory, read_archived_log, write_archived_batch,
-};
+pub use archive::{ARCHIVE_LOG_FILENAME, ArchivedTrajectory};
 pub use branch::{Branch, BranchSnapshot};
 pub use branch_id::BranchId;
 pub use collection::{
     BranchCollection, BranchCollectionSnapshot, SNAPSHOT_FILENAME, SNAPSHOT_HEADER_LEN,
-    SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotFormat, decode_snapshot, parse_snapshot_header,
-    read_snapshot_file, snapshot_header, write_snapshot_file,
+    SNAPSHOT_MAGIC, SNAPSHOT_VERSION, decode_snapshot, encode_snapshot_into,
 };
+pub use lifecycle::{
+    AdminAction, AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, LineageClass,
+    TrashedLineage,
+};
+pub use night_report::{AlertCounts, LineageNightUpdate, NightReport};
 pub use night_session::{IdCounters, NightRefused, NightSession, VisitOutcome};
+pub use pruning::StaleReason;
+pub use run_id::RunId;

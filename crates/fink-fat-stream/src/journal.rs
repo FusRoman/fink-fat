@@ -18,6 +18,8 @@
 //!
 //! * [`JournalEntry::Alert`] for every alert accepted into the night (raw
 //!   record, arrival time included);
+//! * [`JournalEntry::Rejected`] for every other received alert — rejected,
+//!   duplicate or late — with only its `diaSourceId` and why;
 //! * [`JournalEntry::VisitEmitted`] each time a visit is handed to the
 //!   tracker — written *after* that visit's alerts, *before* any alert that
 //!   arrived after the visit was emitted.
@@ -43,14 +45,26 @@
 //! not whenever the restarted clock would have. Alerts arriving after a
 //! marker for their visit become leftovers again, as they were live.
 //!
-//! Only accepted alerts are journaled — rejected, duplicate or late ones
-//! would be rejected again — and only the open night: the journal is
-//! emptied when the night closes.
+//! Only accepted alerts are replayed: a [`JournalEntry::Rejected`] entry
+//! only counts. The journal holds what the driver received since the last
+//! close — the open night, preceded by the alerts rejected while no night
+//! was open — and is emptied when the night closes.
+//!
+//! # Counters
+//!
+//! The journal is also the record of the night's alert counts
+//! ([`NightCounters`](crate::night_counters::NightCounters)): every received
+//! alert leaves exactly one entry, so the counts rebuilt from the journal
+//! after a crash are those of the interrupted run. An alert the source
+//! redelivers after the restart (journaled, but not acknowledged before the
+//! crash) is recognised by its `diaSourceId` and dropped without a second
+//! count.
 //!
 //! # Durability
 //!
 //! Entries are written as [`framed_log`](fink_fat_engine::framed_log)
-//! frames, one per call to [`NightJournal::append`] (one per source batch).
+//! frames through a [`framed_file::Appender`], one per call to
+//! [`NightJournal::append`] (one per source batch).
 //! The driver [`syncs`](NightJournal::sync) the journal **before
 //! acknowledging** the batch to the source: an acknowledged alert is always
 //! on disk, and whatever a crash loses was never acknowledged, so the
@@ -64,18 +78,46 @@
 //! Once the night is closed and its snapshot written, the journal is
 //! [`truncated`](NightJournal::truncate).
 
-use std::{
-    fs::{File, OpenOptions},
-    io::{BufWriter, Write},
-};
-
 use camino::Utf8Path;
-use fink_fat_engine::framed_log::{read_frames, write_frame};
+use fink_fat_io::framed_file;
 
-use crate::{error::Result, record::AlertRecord};
+use crate::{error::Result, ingest::Rejection, log_format::check_legacy_logs, record::AlertRecord};
 
-/// Filename of the journal under the engine's `storage_path`.
-pub const JOURNAL_FILENAME: &str = "night_journal.rkyvlog";
+/// Filename of the journal under the engine's `storage_path`. The `v3`
+/// is the format version (see [`crate::log_format`]): v2 added
+/// [`AlertRecord::dia_object_id`], v3 [`JournalEntry::Rejected`].
+pub const JOURNAL_FILENAME: &str = "night_journal.v3.rkyvlog";
+
+/// Filenames of the journal in older formats, checked by
+/// [`NightJournal::open`].
+pub const LEGACY_JOURNAL_FILENAMES: &[&str] =
+    &["night_journal.rkyvlog", "night_journal.v2.rkyvlog"];
+
+/// Why a received alert was not accepted into the night, as journaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub enum RejectReason {
+    /// [`Rejection::NoDiaObject`].
+    NoDiaObject,
+    /// [`Rejection::Cut`].
+    Cut,
+    /// [`Rejection::Unconvertible`].
+    Unconvertible,
+    /// [`Rejection::Duplicate`].
+    Duplicate,
+    /// The alert belongs to a night already closed.
+    Late,
+}
+
+impl From<&Rejection> for RejectReason {
+    fn from(rejection: &Rejection) -> Self {
+        match rejection {
+            Rejection::NoDiaObject => Self::NoDiaObject,
+            Rejection::Cut(_) => Self::Cut,
+            Rejection::Unconvertible(_) => Self::Unconvertible,
+            Rejection::Duplicate => Self::Duplicate,
+        }
+    }
+}
 
 /// One step of the open night, as recorded in the journal (see the
 /// [module doc](self#content)).
@@ -85,6 +127,13 @@ pub enum JournalEntry {
     /// belongs to the open night and was not a duplicate. Stored raw, so the
     /// replay re-ingests it under the current configuration.
     Alert(AlertRecord),
+    /// A received alert that was not accepted. Counted, never replayed.
+    Rejected {
+        /// The alert's `diaSourceId`.
+        dia_source_id: i64,
+        /// Why it was not accepted.
+        reason: RejectReason,
+    },
     /// The visit was handed to the tracker at this point of the alert
     /// sequence, with every alert of it journaled before this entry (and
     /// not already handed back as a leftover).
@@ -94,6 +143,18 @@ pub enum JournalEntry {
     },
 }
 
+impl JournalEntry {
+    /// The `diaSourceId` of the received alert this entry records; `None`
+    /// for a visit marker.
+    pub fn dia_source_id(&self) -> Option<i64> {
+        match self {
+            Self::Alert(record) => Some(record.dia_source_id),
+            Self::Rejected { dia_source_id, .. } => Some(*dia_source_id),
+            Self::VisitEmitted { .. } => None,
+        }
+    }
+}
+
 /// Writer of the open night's journal.
 ///
 /// Reading only happens once, at [`Self::open`]; afterwards the journal is
@@ -101,21 +162,21 @@ pub enum JournalEntry {
 /// [`Self::truncate`] (night closed).
 #[derive(Debug)]
 pub struct NightJournal {
-    /// The journal file, opened in append mode: every write lands at its
-    /// current end, including after a truncation.
-    writer: BufWriter<File>,
+    /// The journal file, one frame per source batch.
+    log: framed_file::Appender<Vec<JournalEntry>>,
 }
 
 impl NightJournal {
     /// Open (or create) the journal at `path` and read back its entries.
     ///
     /// # Steps
-    /// 1. Read every complete frame ([`read_frames`]); a missing file is an
-    ///    empty journal.
-    /// 2. Open the file in append mode (creating it if needed).
-    /// 3. If the file ends with a torn frame (the process died mid-write),
-    ///    truncate it to the end of the last complete frame and fsync, so
-    ///    the next frames append right after valid data.
+    /// 0. Refuse a non-empty journal of an older format next to `path`
+    ///    (an empty one is removed), see [`check_legacy_logs`].
+    /// 1. Open the file in append mode, creating it if needed
+    ///    ([`framed_file::Appender::open`]), and read every complete frame.
+    /// 2. If the file ends with a torn frame (the process died mid-write),
+    ///    it is truncated to the end of the last complete frame and fsynced,
+    ///    so the next frames append right after valid data.
     ///
     /// # Arguments
     /// * `path` – Journal file, usually
@@ -126,27 +187,13 @@ impl NightJournal {
     /// order (empty for a new journal or one truncated at the last close).
     ///
     /// # Errors
-    /// I/O errors, or a complete frame that fails `rkyv` validation (a
-    /// corrupt file, as opposed to a torn tail).
+    /// [`StreamError::LegacyLog`](crate::StreamError::LegacyLog), I/O
+    /// errors, or a complete frame that fails `rkyv` validation (a corrupt
+    /// file, as opposed to a torn tail).
     pub fn open(path: &Utf8Path) -> Result<(Self, Vec<JournalEntry>)> {
-        let read = read_frames::<Vec<JournalEntry>>(path)?;
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
-        if read.torn_tail {
-            tracing::warn!(
-                %path,
-                valid_len = read.valid_len,
-                "night journal ends with a torn frame, truncated"
-            );
-            file.set_len(read.valid_len)?;
-            file.sync_all()?;
-        }
-        let entries = read.frames.into_iter().flatten().collect();
-        Ok((
-            Self {
-                writer: BufWriter::new(file),
-            },
-            entries,
-        ))
+        check_legacy_logs(path, LEGACY_JOURNAL_FILENAMES)?;
+        let (log, frames) = framed_file::Appender::open(path)?;
+        Ok((Self { log }, frames.into_iter().flatten().collect()))
     }
 
     /// Append `entries` as one frame.
@@ -163,7 +210,7 @@ impl NightJournal {
     /// Serialization or I/O error.
     pub fn append(&mut self, entries: Vec<JournalEntry>) -> Result<()> {
         if !entries.is_empty() {
-            write_frame(&mut self.writer, &entries)?;
+            self.log.append(&entries)?;
         }
         Ok(())
     }
@@ -172,32 +219,22 @@ impl NightJournal {
     /// durable on return. The driver calls it once per batch, right before
     /// acknowledging the batch to the source.
     ///
-    /// `sync_data` (not `sync_all`): only the content and length matter, not
-    /// the file's timestamps.
-    ///
     /// # Errors
     /// I/O error.
     pub fn sync(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_data()?;
-        Ok(())
+        Ok(self.log.sync()?)
     }
 
     /// Empty the journal durably, because the night it described is closed
     /// and persisted in the snapshot.
     ///
-    /// Buffered entries are flushed first (then truncated with the rest),
-    /// so none lands *after* the truncation. Because the file is in append
-    /// mode, the next [`Self::append`] writes at offset 0.
+    /// See [`framed_file::Appender::truncate`]: the next [`Self::append`]
+    /// writes at offset 0.
     ///
     /// # Errors
     /// I/O error.
     pub fn truncate(&mut self) -> Result<()> {
-        self.writer.flush()?;
-        let file = self.writer.get_ref();
-        file.set_len(0)?;
-        file.sync_all()?;
-        Ok(())
+        Ok(self.log.truncate()?)
     }
 }
 
@@ -215,6 +252,10 @@ mod tests {
     fn entries() -> Vec<JournalEntry> {
         vec![
             JournalEntry::Alert(sample_record()),
+            JournalEntry::Rejected {
+                dia_source_id: 99,
+                reason: RejectReason::Late,
+            },
             JournalEntry::VisitEmitted {
                 visit: sample_record().visit,
             },
@@ -240,8 +281,8 @@ mod tests {
         drop(journal);
 
         let (_, replayed) = NightJournal::open(&path).unwrap();
-        assert_eq!(replayed.len(), 3);
-        assert_eq!(replayed[2], entries()[0]);
+        assert_eq!(replayed.len(), 4);
+        assert_eq!(replayed[3], entries()[0]);
     }
 
     #[test]
@@ -256,7 +297,7 @@ mod tests {
 
         // Simulate a crash in the middle of the second frame.
         let len = std::fs::metadata(&path).unwrap().len();
-        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(len - 5).unwrap();
         drop(file);
 
@@ -267,7 +308,7 @@ mod tests {
         drop(journal);
 
         let (_, replayed) = NightJournal::open(&path).unwrap();
-        assert_eq!(replayed.len(), 4, "appends land after the cut");
+        assert_eq!(replayed.len(), 6, "appends land after the cut");
     }
 
     #[test]
@@ -283,5 +324,62 @@ mod tests {
 
         let (_, replayed) = NightJournal::open(&path).unwrap();
         assert_eq!(replayed, entries()[1..].to_vec());
+    }
+
+    /// The journal keeps both identifiers of every alert across a restart:
+    /// the replay re-ingests them, so a lost `diaObjectId` would publish a
+    /// wrong `object_id` (or let an out-of-scope alert in).
+    #[test]
+    fn both_identifiers_survive_a_reopening() {
+        let dir = TempDir::new().unwrap();
+        let path = journal_path(&dir);
+        let without_object = AlertRecord {
+            dia_source_id: 5_678,
+            dia_object_id: None,
+            ..sample_record()
+        };
+        let (mut journal, _) = NightJournal::open(&path).unwrap();
+        journal
+            .append(vec![
+                JournalEntry::Alert(sample_record()),
+                JournalEntry::Alert(without_object.clone()),
+            ])
+            .unwrap();
+        journal.sync().unwrap();
+        drop(journal);
+
+        let (_, replayed) = NightJournal::open(&path).unwrap();
+        let alerts: Vec<(i64, Option<i64>)> = replayed
+            .iter()
+            .map(|entry| match entry {
+                JournalEntry::Alert(record) => (record.dia_source_id, record.dia_object_id),
+                _ => panic!("only alerts were written"),
+            })
+            .collect();
+        assert_eq!(alerts, vec![(1_234, Some(1_200)), (5_678, None)]);
+    }
+
+    #[test]
+    fn every_received_alert_entry_names_its_source() {
+        let ids: Vec<Option<i64>> = entries().iter().map(JournalEntry::dia_source_id).collect();
+        assert_eq!(ids, [Some(1_234), Some(99), None]);
+    }
+
+    #[test]
+    fn a_journal_of_the_previous_format_blocks_the_opening_unless_empty() {
+        let dir = TempDir::new().unwrap();
+        let path = journal_path(&dir);
+        let legacy = dir.path().join(LEGACY_JOURNAL_FILENAMES[1]);
+
+        std::fs::write(&legacy, b"").unwrap();
+        assert!(NightJournal::open(&path).is_ok());
+        assert!(!legacy.exists(), "an empty legacy journal is removed");
+
+        std::fs::write(&legacy, b"frames of an acknowledged night").unwrap();
+        assert!(matches!(
+            NightJournal::open(&path),
+            Err(crate::StreamError::LegacyLog { .. })
+        ));
+        assert!(legacy.exists(), "a legacy journal with content is kept");
     }
 }

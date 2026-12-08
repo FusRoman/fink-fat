@@ -2,7 +2,7 @@
 
 ## Description
 
-One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. Replaced as a whole by every load (convert, or the streaming pipeline's nightly swap).
+One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. A branch_id is never reused and its row never changes, except its two ancestor columns: the streaming pipeline's nightly delta deletes the branches the tracker replaced and inserts the new ones (convert, and `fink-fat db resync`, rewrite the table as a whole).
 
 ## Columns
 
@@ -64,7 +64,7 @@ erDiagram
 "public.orbit_fits" }o--o| "public.branches" : "by value, no FK"
 "public.orbit_fit_failures" }o--|| "public.branches" : "by value, no FK"
 "public.cnd_queries" }o--o| "public.branches" : "by value, no FK"
-"public.skybot_obs_status" }o--|| "public.branches" : "by value, no FK"
+"public.skybot_obs_status" }o--o| "public.branches" : "by value, no FK"
 "public.mpc_submissions" }o--o| "public.branches" : "by value, no FK"
 
 "public.branches" {
@@ -125,7 +125,7 @@ erDiagram
 "public.orbit_fits" {
   bigint id "Identifier of the fit."
   text lineage_designation "Lineage fitted (branches.lineage_designation, by value)."
-  bigint branch_id "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed."
+  bigint branch_id "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone fitted_at "When the fit was stored."
   bigint__ observation_ids "Observations submitted to the fit (observations.id), before outlier rejection."
   integer n_observations_used "Observations kept by the fit after outlier rejection."
@@ -156,7 +156,7 @@ erDiagram
 "public.cnd_queries" {
   bigint id "Identifier of the check."
   text lineage_designation "Lineage checked (branches.lineage_designation, by value)."
-  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows."
+  bigint branch_id "Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone queried_at "When the check ran."
   double_precision time_separation_s "Time tolerance of the near-duplicate search, seconds."
   double_precision angle_separation_arcsec "Angular tolerance of the near-duplicate search, arcsec."
@@ -165,7 +165,7 @@ erDiagram
 "public.skybot_obs_status" {
   bigint obs_id "Observation checked (observations.id, by value). Primary key."
   text lineage_designation "Lineage the observation was checked for."
-  bigint branch_id "Branch the observation was checked for."
+  bigint branch_id "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone checked_at "When it was last checked."
   double_precision radius_arcsec "Search radius, arcsec."
   jsonb hits "Known objects found, as a JSON array of SkybotHit ([] when none)."
@@ -173,7 +173,7 @@ erDiagram
 "public.mpc_submissions" {
   bigint id "Identifier of the attempt."
   text lineage_designation "Lineage submitted (branches.lineage_designation, by value)."
-  bigint branch_id "Branch submitted (branches.branch_id, by value)."
+  bigint branch_id "Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   text trk_sub "Tracklet identifier (ADES trkSub) sent to the MPC."
   text endpoint "test (submit_xml_test) or production (submit_xml)."
   text submission_id "Acknowledgement id returned by the MPC; NULL if the POST failed."

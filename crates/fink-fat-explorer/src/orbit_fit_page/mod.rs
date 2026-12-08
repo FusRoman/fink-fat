@@ -12,7 +12,8 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 
-use crate::fit_pipeline::params::{OrbitFitParams, MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
+use crate::fit_pipeline::params::OrbitFitParams;
+use crate::homepage::quality_tier::{MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
 use crate::lineage_page::observations_table::{get_lineage_observations, ObservationRow};
 use crate::orbit_fit::latest::{get_latest_fit_params, get_latest_orbit_fit_result};
 use crate::orbit_fit::run::start_orbit_fit;
@@ -216,7 +217,7 @@ pub fn OrbitFitPage(lineage_id: String) -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
             div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
                 Link {
                     to: crate::Route::LineagePage {

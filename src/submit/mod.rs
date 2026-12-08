@@ -10,9 +10,8 @@
 //!    observation-id overlap against every prior submission (catches the
 //!    same observations resurfacing under a renamed/merged lineage).
 //! 1. **Eligibility check** — the lineage's best branch must be at
-//!    [`fink_fat_ades::quality_tier::QualityTier::WellSampledDiscovery`] or
-//!    [`fink_fat_ades::quality_tier::QualityTier::Discovery`] (see
-//!    [`QualityTier::is_submission_eligible`](fink_fat_ades::quality_tier::QualityTier::is_submission_eligible)).
+//!    [`QualityTier::WellSampledDiscovery`] or [`QualityTier::Discovery`]
+//!    (see [`QualityTier::is_submission_eligible`]).
 //! 2. **Build + validate the ADES document** — `--dry-run` stops here,
 //!    before anything leaves the process.
 //! 3. **Submit to MPC** — `--endpoint test` (the default) hits
@@ -36,27 +35,31 @@
 pub mod error;
 pub mod logging;
 
-use std::collections::{HashMap, HashSet};
-
 use camino::{Utf8Path, Utf8PathBuf};
 use fink_fat_engine::engine_config::log_level::LogLevel;
 use postgres::{Client, NoTls};
 use tracing::{error, info, warn};
 
+use fink_fat_types::quality_tier::{
+    FitMethod, LatestFit, QualityTier, assign_quality_tier, is_fit_eligible,
+};
+
 use fink_fat_ades::{
     model::{
-        AdesHeaderInput, FETCH_BRANCH_OBSERVATIONS_QUERY, NightObservation, ObservationRow,
-        RESOLVE_BEST_BRANCH_QUERY, check_submission_recommendations, normalize_trk_sub,
-        remove_singleton_nights,
+        AdesHeaderInput, NightObservation, ObservationRow, check_submission_recommendations,
+        normalize_trk_sub, remove_singleton_nights,
     },
     mpc_submission::{McpSubmissionRequest, SubmitEndpoint, parse_mpc_submission_response},
-    quality_tier::{
-        CROSS_MATCH_LINEAGES_QUERY, ELIGIBLE_BRANCH_QUERY, FitMethod,
-        LATEST_ORBIT_FIT_FAILURE_QUERY, LATEST_ORBIT_FIT_QUERY, LatestFit, MIN_BASELINE_DAYS,
-        MIN_OBSERVATIONS, QualityTier, WELL_SAMPLED_NIGHTS_QUERY, assign_quality_tier,
-    },
     schema_validation::check_local_schema_violations,
+    survey::Survey,
     xml::{ades_document_to_xml, build_ades_document},
+};
+use fink_fat_sql::queries::{
+    branch::{FETCH_BRANCH_OBSERVATIONS_QUERY, RESOLVE_BEST_BRANCH_QUERY},
+    quality_tier::{
+        BRANCH_LATEST_FIT_FAILURE_QUERY, BRANCH_LATEST_ORBIT_FIT_QUERY, BRANCH_TIER_FACTS_QUERY,
+        LINEAGE_HAS_CROSS_MATCH_QUERY,
+    },
 };
 
 use crate::submit::error::SubmitError;
@@ -339,90 +342,50 @@ pub fn format_outcome_line(
     }
 }
 
-/// Everything [`assign_quality_tier`] needs about every branch, fetched once
-/// per `fink-fat submit` run (not once per lineage) — mirrors
-/// `fink-fat-explorer::homepage::snapshot::QualityIndex`, built from the
-/// same shared queries.
-struct QualityIndex {
-    eligible: HashSet<i64>,
-    latest_fit: HashMap<i64, LatestFit>,
-    latest_failure_at: HashMap<i64, chrono::DateTime<chrono::Utc>>,
-    well_sampled_nights: HashMap<i64, i64>,
-    cross_match: HashSet<String>,
-}
+/// The quality tier of one branch, read with the shared single-branch
+/// queries of [`fink_fat_sql::queries::quality_tier`] and placed on the cascade by
+/// [`assign_quality_tier`] — the same inputs the explorer's lineage page and
+/// homepage badges use.
+///
+/// # Arguments
+/// * `client` — the Postgres client.
+/// * `branch_id` — the lineage's best branch.
+/// * `lineage_designation` — its lineage, for the cross-match lookup.
+///
+/// # Return
+/// The branch's [`QualityTier`].
+///
+/// # Errors
+/// [`SubmitError::Database`] if a query fails, including when the branch no
+/// longer exists.
+fn branch_quality_tier(
+    client: &mut Client,
+    branch_id: i64,
+    lineage_designation: &str,
+) -> Result<QualityTier, SubmitError> {
+    let facts = client.query_one(BRANCH_TIER_FACTS_QUERY, &[&branch_id])?;
+    let latest_fit = client
+        .query_opt(BRANCH_LATEST_ORBIT_FIT_QUERY, &[&branch_id])?
+        .map(|row| LatestFit {
+            fit_method: FitMethod::from_column(row.get("fit_method")),
+            num_measurements: row.get("num_measurements"),
+            fitted_at: row.get("fitted_at"),
+        });
+    let latest_failure_at = client
+        .query_opt(BRANCH_LATEST_FIT_FAILURE_QUERY, &[&branch_id])?
+        .map(|row| row.get("attempted_at"));
+    let has_cross_match: bool = client
+        .query_one(LINEAGE_HAS_CROSS_MATCH_QUERY, &[&lineage_designation])?
+        .get(0);
 
-impl QualityIndex {
-    fn tier_for(&self, branch_id: i64, lineage_designation: &str, n_nights: i64) -> QualityTier {
-        assign_quality_tier(
-            self.eligible.contains(&branch_id),
-            self.latest_fit.get(&branch_id),
-            self.latest_failure_at.get(&branch_id).copied(),
-            n_nights,
-            self.well_sampled_nights
-                .get(&branch_id)
-                .copied()
-                .unwrap_or(0),
-            self.cross_match.contains(lineage_designation),
-        )
-    }
-}
-
-fn build_quality_index(client: &mut Client) -> Result<QualityIndex, SubmitError> {
-    let eligible: HashSet<i64> = client
-        .query(
-            ELIGIBLE_BRANCH_QUERY,
-            &[&MIN_OBSERVATIONS, &MIN_BASELINE_DAYS],
-        )?
-        .iter()
-        .map(|row| row.get::<_, i64>(0))
-        .collect();
-
-    let latest_fit: HashMap<i64, LatestFit> = client
-        .query(LATEST_ORBIT_FIT_QUERY, &[])?
-        .iter()
-        .map(|row| {
-            let fit_method: String = row.get("fit_method");
-            (
-                row.get::<_, i64>("branch_id"),
-                LatestFit {
-                    fit_method: FitMethod::from_column(&fit_method),
-                    num_measurements: row.get("num_measurements"),
-                    fitted_at: row.get("fitted_at"),
-                },
-            )
-        })
-        .collect();
-
-    let latest_failure_at: HashMap<i64, chrono::DateTime<chrono::Utc>> = client
-        .query(LATEST_ORBIT_FIT_FAILURE_QUERY, &[])?
-        .iter()
-        .map(|row| (row.get::<_, i64>("branch_id"), row.get("attempted_at")))
-        .collect();
-
-    let well_sampled_nights: HashMap<i64, i64> = client
-        .query(WELL_SAMPLED_NIGHTS_QUERY, &[])?
-        .iter()
-        .map(|row| {
-            (
-                row.get::<_, i64>("branch_id"),
-                row.get::<_, i64>("well_sampled_nights"),
-            )
-        })
-        .collect();
-
-    let cross_match: HashSet<String> = client
-        .query(CROSS_MATCH_LINEAGES_QUERY, &[])?
-        .iter()
-        .map(|row| row.get::<_, String>(0))
-        .collect();
-
-    Ok(QualityIndex {
-        eligible,
-        latest_fit,
+    Ok(assign_quality_tier(
+        is_fit_eligible(facts.get("n_observations"), facts.get("arc_length_days")),
+        latest_fit.as_ref(),
         latest_failure_at,
-        well_sampled_nights,
-        cross_match,
-    })
+        facts.get("n_nights"),
+        facts.get("well_sampled_nights"),
+        has_cross_match,
+    ))
 }
 
 fn resolve_best_branch(
@@ -434,37 +397,32 @@ fn resolve_best_branch(
         .map(|row| row.get::<_, i64>(0)))
 }
 
-fn fetch_n_nights(client: &mut Client, branch_id: i64) -> Result<i64, SubmitError> {
-    let row = client.query_one(
-        "SELECT n_nights FROM branches WHERE branch_id = $1",
-        &[&branch_id],
-    )?;
-    Ok(row.get(0))
-}
-
 fn fetch_branch_observations(
     client: &mut Client,
     branch_id: i64,
 ) -> Result<Vec<ObservationRow>, SubmitError> {
-    Ok(client
+    client
         .query(FETCH_BRANCH_OBSERVATIONS_QUERY, &[&branch_id])?
         .iter()
-        .map(|row| ObservationRow {
-            id: row.get("id"),
-            object_id: row.get("object_id"),
-            position: row.get("position"),
-            mjd_tt: row.get("mjd_tt"),
-            ra: row.get("ra"),
-            ra_err: row.get("ra_err"),
-            dec: row.get("dec"),
-            dec_err: row.get("dec_err"),
-            magnitude: row.get("magnitude"),
-            mag_err: row.get("mag_err"),
-            filter: row.get("filter"),
-            mpc_code_obs: row.get("mpc_code_obs"),
-            night_id: row.get("night_id"),
+        .map(|row| {
+            Ok(ObservationRow {
+                id: row.get("id"),
+                object_id: row.get("object_id"),
+                position: row.get("position"),
+                mjd_tt: row.get("mjd_tt"),
+                ra: row.get("ra"),
+                ra_err: row.get("ra_err"),
+                dec: row.get("dec"),
+                dec_err: row.get("dec_err"),
+                magnitude: row.get("magnitude"),
+                mag_err: row.get("mag_err"),
+                filter: row.get("filter"),
+                mpc_code_obs: row.get("mpc_code_obs"),
+                survey: row.get::<_, &str>("survey").parse::<Survey>()?,
+                night_id: row.get("night_id"),
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// One prior submission that makes the current lineage/observation set
@@ -589,13 +547,12 @@ fn submit_to_mpc(
 /// failure (Postgres unreachable, etc.) surfaces as `Err`.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
-    skip(client, http_client, quality_index, submitter_config),
+    skip(client, http_client, submitter_config),
     fields(lineage = %lineage_designation)
 )]
 fn process_lineage(
     client: &mut Client,
     http_client: &reqwest::blocking::Client,
-    quality_index: &QualityIndex,
     lineage_designation: &str,
     submitter_config: &SubmitterConfig,
     endpoint: SubmitEndpoint,
@@ -632,8 +589,7 @@ fn process_lineage(
         });
     }
 
-    let n_nights = fetch_n_nights(client, branch_id)?;
-    let tier = quality_index.tier_for(branch_id, lineage_designation, n_nights);
+    let tier = branch_quality_tier(client, branch_id, lineage_designation)?;
     if !force && !tier.is_submission_eligible() {
         info!(?tier, "not eligible for submission, skipping");
         return Ok(LineageOutcome::Ineligible { tier });
@@ -744,8 +700,6 @@ pub fn submit(args: SubmitArgs) -> Result<(), Box<dyn std::error::Error>> {
     // persistent tables (`mpc_submissions` included) to this binary's schema.
     fink_fat_sql::schema::migrate(&mut client)?;
 
-    println!("Building eligibility index...");
-    let quality_index = build_quality_index(&mut client)?;
     let http_client = reqwest::blocking::Client::new();
 
     println!(
@@ -764,7 +718,6 @@ pub fn submit(args: SubmitArgs) -> Result<(), Box<dyn std::error::Error>> {
         let result = process_lineage(
             &mut client,
             &http_client,
-            &quality_index,
             lineage_designation,
             &submitter_config,
             args.endpoint,
@@ -844,7 +797,7 @@ mod tests {
     // below via `collect_lineage_designations`-style pure-function coverage
     // where possible; the read/parse/validate glue itself needs a real file
     // and isn't unit tested here (matches other file-loading code in this
-    // codebase, e.g. `EngineConfig::load_engine_config_validated`).
+    // codebase, e.g. `fink_fat_io::config::load_engine_config`).
 
     fn night_obs(id: i64, night_id: i64) -> NightObservation {
         NightObservation {
@@ -861,7 +814,8 @@ mod tests {
                 magnitude: 19.0,
                 mag_err: 0.1,
                 filter: 2,
-                mpc_code_obs: "I41".to_string(),
+                mpc_code_obs: Survey::Ztf.mpc_code().to_string(),
+                survey: Survey::Ztf,
                 night_id,
             },
         }

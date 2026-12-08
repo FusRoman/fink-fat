@@ -14,14 +14,16 @@ use dioxus::prelude::*;
 
 use crate::help_popover::HelpPopover;
 use crate::homepage::family::DynamicalFamily;
+use crate::homepage::lineage_class::ClassReferenceList;
 use crate::homepage::quality_tier::QualityTier;
 
 /// A short description of the plot, shown above the glossary.
 pub(super) const PLOT_DESCRIPTION: &str = "Every point is one lineage's best-fit orbit: x is its \
     semi-major axis (AU, log scale), y its eccentricity. Color marks its dynamical family, and the \
     marker's shape/opacity marks its orbit-fit quality tier — see the legends below the view \
-    switch to toggle either on or off. Hover a point for its exact values, and click a point to \
-    open that lineage's page.";
+    switch to toggle either on or off. Only protected lineages are shown by default; the class \
+    legend turns young lineages and seeds on. Hover a point for its exact values, and click a \
+    point to open that lineage's page.";
 
 /// Core plot-reading concepts, shown before the family/tier reference lists.
 pub(super) const CONCEPTS: &[(&str, &str)] = &[
@@ -194,7 +196,7 @@ pub(super) const FAMILY_GROUPS: &[(&str, &[FamilyEntry])] = &[
 ];
 
 /// [`QualityTier`] reference, condensed from the tier's own doc comments in
-/// `fink_fat_ades::quality_tier`. Ordered best to worst, same as
+/// `fink_fat_types::quality_tier`. Ordered best to worst, same as
 /// [`QualityTier::ALL`].
 pub(super) const TIER_ENTRIES: &[(QualityTier, &str)] = &[
     (
@@ -264,6 +266,8 @@ pub fn PopulationPlotGlossary() -> Element {
             FamilyReferenceList {}
             div { class: "font-semibold mb-2 mt-3", "Quality tiers" }
             TierReferenceList {}
+            div { class: "font-semibold mb-2 mt-3", "Lineage classes" }
+            ClassReferenceList {}
         }
     }
 }

@@ -11,6 +11,8 @@ use dioxus::prelude::*;
 #[cfg(feature = "server")]
 use hifitime::Epoch;
 
+use crate::homepage::lineage_class::LineageClass;
+use crate::homepage::scope::PopulationScope;
 #[cfg(feature = "server")]
 use crate::orbit3d::geometry;
 use crate::orbit3d::types::{Body3D, HomepageObjects3D, LineageOrbit3D};
@@ -76,15 +78,31 @@ pub async fn get_planets_3d() -> Result<Vec<Body3D>, ServerFnError> {
 /// position it on; it is left out and counted in
 /// [`HomepageObjects3D::n_excluded`], so the plot can say why its total is
 /// lower than the (a, e) plot's.
+///
+/// # Arguments
+/// * `hidden_classes` — lineage classes left out entirely (neither plotted
+///   nor counted as excluded); the homepage hides seeds and young lineages
+///   by default.
+/// * `scope` — every lineage, or only those of the latest night; the others
+///   are left out like a hidden class.
 #[server]
-pub async fn get_homepage_orbit3d() -> Result<Option<HomepageObjects3D>, ServerFnError> {
+pub async fn get_homepage_orbit3d(
+    hidden_classes: Vec<LineageClass>,
+    scope: PopulationScope,
+) -> Result<Option<HomepageObjects3D>, ServerFnError> {
     let Some(snapshot) = crate::homepage::snapshot::snapshot() else {
         return Ok(None);
     };
 
     let now = now_mjd_tt();
-    let points: Vec<ObjectPoint3D> = snapshot
+    let shown: Vec<_> = snapshot
         .lineages
+        .iter()
+        .filter(|entry| {
+            !hidden_classes.contains(&entry.class) && scope.keeps(entry.in_latest_night)
+        })
+        .collect();
+    let points: Vec<ObjectPoint3D> = shown
         .iter()
         .filter_map(|entry| {
             let branch = &snapshot.branches[entry.best as usize];
@@ -99,7 +117,7 @@ pub async fn get_homepage_orbit3d() -> Result<Option<HomepageObjects3D>, ServerF
         .collect();
 
     Ok(Some(HomepageObjects3D {
-        n_excluded: snapshot.lineages.len() - points.len(),
+        n_excluded: shown.len() - points.len(),
         points,
     }))
 }
@@ -504,6 +522,9 @@ mod tests {
             semi_major_axis: 0.0,
             eccentricity: 0.0,
             quality_tier: QualityTier::NotFitted,
+            class: LineageClass::Protected,
+            in_latest_night: false,
+            trashed: false,
             ra,
             dec,
             ra_dot,

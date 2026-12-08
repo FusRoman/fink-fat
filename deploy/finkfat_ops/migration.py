@@ -5,7 +5,7 @@ not know. It is therefore applied on its own, before the new version is deployed
 restore point:
 
 1. stop the stream, which flushes its SQL outbox;
-2. stop Postgres cleanly (its UNLOGGED tables only survive a clean shutdown);
+2. stop Postgres cleanly (a checkpointed data directory: the snapshot needs no crash recovery);
 3. take a Cinder snapshot of the database volume, and wait until it is usable;
 4. start Postgres;
 5. ``fink-fat db migrate`` with the new image: all or nothing, in one transaction.

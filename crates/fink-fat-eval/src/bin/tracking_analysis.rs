@@ -17,9 +17,7 @@ use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 
 use fink_fat_engine::{
-    engine_config::EngineConfig,
-    spacetime_bucket::healpix_binner::HealpixBinner,
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
+    spacetime_bucket::healpix_binner::HealpixBinner, topocentric_kf::branching::BranchCollection,
 };
 use fink_fat_eval::{
     cli::{Cli, load_data},
@@ -58,6 +56,7 @@ use fink_fat_eval::{
         seeding_gate_diagnosis::{count_by_failure, diagnose_never_touched_gating},
     },
 };
+use fink_fat_io::{archive, snapshot};
 use photom::{NightId, observation_dataset::ObsId, observation_dataset::observation::Observation};
 
 /// Directory the JSON report and plots are written to, relative to the
@@ -171,8 +170,9 @@ fn main() -> Result<()> {
         bail!("--n-nights requires --start-night");
     }
 
-    let engine_config = EngineConfig::load_engine_config_validated(&cli.common.config)?;
-    let kalman_ctx = engine_config.build_context();
+    let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
+    let kalman_ctx =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
     let spatial_binner = HealpixBinner::new(engine_config.healpix_depth);
 
     let ground_truth = ObsTrajLookup::build(&obs_dataset);
@@ -497,18 +497,18 @@ fn write_object_outcome_plots(
 /// point-in-time audit of a real run, without re-running the simulation.
 fn run_snapshot_analysis(cli: &TrackingAnalysisCli) -> Result<()> {
     let obs_dataset = load_data(&cli.common.alerts, None);
-    let engine_config = EngineConfig::load_engine_config_validated(&cli.common.config)?;
-    let kalman_ctx = engine_config.build_context();
+    let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
+    let kalman_ctx =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
     let snapshot_path = engine_config.snapshot_path();
-    let mut collection =
-        BranchCollection::load_snapshot_from_disk(&snapshot_path, &kalman_ctx, &engine_config)?;
+    let mut collection = snapshot::load(&snapshot_path, &kalman_ctx, &engine_config)?;
     println!("Loaded snapshot from {snapshot_path}");
 
     // Archived trajectories no longer live in the snapshot (see
     // `BranchCollection::archived`'s doc) — load the full run's archive from
     // its own append-only log instead.
-    collection.archived = read_archived_log(&engine_config.archive_log_path())?;
+    collection.archived = archive::read_log(&engine_config.archive_log_path())?;
     println!("Loaded {} archived trajectories", collection.archived.len());
 
     let ground_truth = ObsTrajLookup::build(&obs_dataset);

@@ -1,7 +1,8 @@
 # fink-fat-explorer
 
-Web explorer for fink-fat products: an (a, e) population map, 3D orbits, a
-lineage table, per-lineage pages, orbit fitting, cross-matching (Skybot/CND)
+Web explorer for fink-fat products: a calendar of the nights the streaming
+pipeline published, an (a, e) population map, 3D orbits, a lineage table,
+per-lineage pages, orbit fitting, cross-matching (Skybot/CND)
 and ADES/MPC submission. It is a Dioxus 0.7 fullstack app: an Axum server
 (SSR + server functions, backed by PostgreSQL) and a wasm client.
 
@@ -19,13 +20,22 @@ clients (see [Public API](#public-api)).
 
 | Route | Page |
 | --- | --- |
-| `/` | Homepage: statistics, (a, e) population plot, lineage table, 3D view. |
-| `/lineage/:lineage_id` | A lineage: its branches, observations, Kalman metrics, ADES export. |
+| `/?night=<night_id>` | Homepage: calendar of the nights published by the streaming pipeline (colored by alerts received), with a panel per night (counters, lineages extended or seeded) and the latest nights. |
+| `/population`, `/population/3d` | Population views served by the in-RAM snapshot: (a, e) distribution, 3D orbits. |
+| `/lineages?search=<text>` | Lineage table, filtered by the same legend as the population views, and by status (active or in the trash). |
+| `/trash` | The protected lineages the tracker moved out of tracking. On the admin instance: select lineages to reactivate or archive them, and the history of these commands. |
+| `/lineage/:lineage_id` | A lineage: its lifecycle (class, trash, reactivation; admin actions on the admin instance), branches, observations, Kalman metrics, ADES export. An archived lineage shows when it was archived. |
 | `/lineage/:lineage_id/fit` | Orbit fit of a lineage. |
 | `/bulk-fit`, `/bulk-cnd`, `/bulk-skybot` | Bulk jobs: orbit fits, CND and Skybot cross-matches. |
 | `/cross-match` | Cross-match dashboard. |
 | `/submission` | MPC submission dashboard, and the submitter-config generator. |
 | `/api-docs` | Documentation of the public API, with code samples. |
+
+The explorer never changes the tracker's state itself. Reactivating or
+archiving a trashed lineage queues a command in `lineage_admin_commands`; the
+streaming pipeline applies it when it opens the next night, and that night's
+sync publishes the result and the command's outcome. Until then the command
+is shown as pending.
 
 ## Public API
 
@@ -163,6 +173,7 @@ docker run --rm -p 8081:8080 \
 | Variable             | Where it is set                    | Meaning                                                  |
 |----------------------|------------------------------------|----------------------------------------------------------|
 | `DATABASE_URL`       | `docker-compose.yml`               | PostgreSQL connection string (required)                  |
+| `EXPLORER_ACCESS`    | `docker-compose.yml` (`admin` by default there) | `public` (read-only: actions that write answer 403, their controls are hidden, orbit fits are not saved, per-client rate limit) or `admin` (everything). Unset or unknown means `public` |
 | `KALMAN_CONFIG_PATH` | image (`/app/config/engine_config.yaml`) | engine config used by the Kalman replay and the 3D view; mount point of `$ENGINE_CONFIG` |
 | `IP`                 | image (`0.0.0.0`)                  | listen address. The Dioxus server defaults to `127.0.0.1`, which is unreachable from outside the container |
 | `PORT`               | image (`8080`)                     | listen port inside the container                         |
@@ -305,10 +316,7 @@ To confirm the schema is the expected one, list the tables with `\dt+` (see
   statistics (and the hypothesis count in the navbar, read from them) are
   right as soon as it commits.
 
-- The trajectory tables and `archived_trajectories` are `UNLOGGED`:
-  PostgreSQL empties them after an unclean shutdown (crash recovery). If they
-  come back empty after a restart of `db`, re-run the convert (or let the
-  stream resynchronise). `observations` is WAL-logged and survives.
+- Every table is WAL-logged and survives a crash of `db`.
 
 ## Homepage snapshot and Refresh
 
@@ -319,14 +327,14 @@ from an in-RAM snapshot of the database, so no user interaction runs SQL.
   along with the 3D view's planet ephemerides. Until the first build lands,
   the homepage shows "Building the population index...".
 - **Rebuilt when the data changes.** Every minute the server reads a cheap
-  fingerprint of the database: the physical file of `branches` and
-  `branch_best_state` (a convert's `TRUNCATE` always changes it) and the write
-  counters of `orbit_fits`, `orbit_fit_failures`, `cnd_queries` and
+  fingerprint of the database: `fink_fat_sync_state.sync_generation`
+  (incremented by every nightly sync of the stream and every convert) and the
+  write counters of `orbit_fits`, `orbit_fit_failures`, `cnd_queries` and
   `skybot_obs_status`. It only rebuilds when the fingerprint differs from the
   one the served snapshot was built from. The previous snapshot stays served
   during a rebuild, and after a failed one.
 - **Cheap to build.** It reads `branches` and `branch_best_state`, both
-  prepared by `fink-fat convert`, plus a handful of small queries run
+  prepared by the writers (the stream's nightly sync, `fink-fat convert`), plus a handful of small queries run
   concurrently. The server log reports each build:
   `homepage snapshot vN built in X s`.
 
@@ -383,8 +391,8 @@ container or the host.
 ### Tables
 
 Loaded by `fink-fat convert` (emptied with `TRUNCATE ... CASCADE`, then
-refilled on every run) or kept up to date by `fink-fat stream`. All are
-`UNLOGGED` except `observations`, the only store of past alerts:
+refilled on every run) or kept up to date by `fink-fat stream` (the
+trajectory tables by a delta at every night close). All are WAL-logged:
 
 | Table                   | Content                                                              |
 |-------------------------|----------------------------------------------------------------------|
@@ -516,8 +524,9 @@ also add it to the allowlist, or the build fails with "not found".
 
 ## Without Docker
 
-`DATABASE_URL` and `KALMAN_CONFIG_PATH` are read from `crates/fink-fat-explorer/.env`
-(gitignored); start from the template: `cp .env.example .env`.
+`DATABASE_URL`, `KALMAN_CONFIG_PATH` and `EXPLORER_ACCESS` are read from
+`crates/fink-fat-explorer/.env` (gitignored); start from the template:
+`cp .env.example .env`.
 
 ```bash
 cd crates/fink-fat-explorer

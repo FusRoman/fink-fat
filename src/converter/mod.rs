@@ -1,8 +1,5 @@
 use camino::Utf8PathBuf;
-use fink_fat_engine::{
-    engine_config::EngineConfig,
-    topocentric_kf::branching::{BranchCollection, read_archived_log},
-};
+use fink_fat_io::{archive, snapshot};
 
 use crate::{
     converter::{
@@ -22,21 +19,21 @@ pub fn convert(
     database_url: Option<String>,
     path_observation: Option<Utf8PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let engine_config = EngineConfig::load_engine_config_validated(config_path)?;
+    let engine_config = fink_fat_io::config::load_engine_config(&config_path)?;
     let snapshot_path = engine_config.snapshot_path();
 
-    let kalman_context = engine_config.build_context();
+    let kalman_context =
+        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
 
-    let mut collection = if snapshot_path.exists() {
-        BranchCollection::load_snapshot_from_disk(&snapshot_path, &kalman_context, &engine_config)?
-    } else {
-        return Err(FinkFatError::NoSnapshot)?;
-    };
+    if !snapshot_path.exists() {
+        return Err(FinkFatError::NoSnapshot.into());
+    }
+    let mut collection = snapshot::load(&snapshot_path, &kalman_context, &engine_config)?;
 
     // Archived trajectories no longer live in the snapshot (see
     // `BranchCollection::archived`'s doc) — load the full run's archive from
     // its own append-only log instead.
-    collection.archived = read_archived_log(&engine_config.archive_log_path())?;
+    collection.archived = archive::read_log(&engine_config.archive_log_path())?;
 
     println!("Number of branch: {}", collection.branches.len());
     println!(
@@ -59,7 +56,12 @@ pub fn convert(
                 )
             })?;
             let observation_rows = read_observation_rows(&path_observation)?;
-            fink_fat_sql::write_bulk_tables(&collection, &observation_rows, &database_url)?;
+            fink_fat_sql::write_bulk_tables(
+                &collection,
+                &engine_config.lifecycle,
+                &observation_rows,
+                &database_url,
+            )?;
         }
     }
 

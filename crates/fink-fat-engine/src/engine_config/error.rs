@@ -4,9 +4,10 @@
 //!
 //! The configuration system has three stages:
 //!
-//! 1) **Loading / merging** configuration sources (YAML file, environment
-//!    overrides, Rust defaults) using the `config` crate — see
-//!    [`crate::engine_config::EngineConfig::load_engine_config_validated`].
+//! 1) **Parsing / merging** configuration sources (YAML text, environment
+//!    overrides given as pairs) using the `config` crate — see
+//!    [`crate::engine_config::EngineConfig::from_yaml_and_env`]. Reading the
+//!    file and the process environment is `fink_fat_io::config`'s job.
 //! 2) **Deserialization** into strongly-typed Rust structs (e.g. `PairConfig`,
 //!    `TripletConfig`, `KFBankConfig`).
 //! 3) **Validation** of numeric ranges and cross-field invariants — see
@@ -14,7 +15,7 @@
 //!
 //! The error in this module is designed to preserve enough context so the
 //! caller can decide whether the failure is:
-//! - an I/O / parsing problem (cannot load the config),
+//! - a parsing problem (invalid YAML, override of the wrong type),
 //! - a schema mismatch (unsupported version),
 //! - a user mistake (invalid value, wrong unit string, unknown field),
 //! - or a higher-level invariant violation detected by explicit validation.
@@ -26,7 +27,7 @@
 //! [`ConfigError`] is the high-level error enum returned by the configuration
 //! loader / validator. It groups failures by their origin:
 //!
-//! - Loader failures from the `config` crate (`ConfigRs`): missing file, invalid YAML,
+//! - Loader failures from the `config` crate (`ConfigRs`): invalid YAML,
 //!   environment override parsing errors, type mismatches during
 //!   deserialization (this is also where `deny_unknown_fields` violations and
 //!   `engine_config::units` unit-parsing failures surface, since both happen
@@ -176,11 +177,10 @@ impl std::error::Error for ValidationErrors {}
 ///   configuration tree (see [`ValidationErrors`]).
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    /// Error produced by the `config` crate while loading configuration sources.
+    /// Error produced by the `config` crate while merging configuration sources.
     ///
     /// This includes (non-exhaustive):
-    /// - missing or unreadable configuration file,
-    /// - YAML/TOML/JSON syntax errors,
+    /// - YAML syntax errors,
     /// - environment override parse errors,
     /// - type mismatch during deserialization.
     #[error("config loader error: {0}")]

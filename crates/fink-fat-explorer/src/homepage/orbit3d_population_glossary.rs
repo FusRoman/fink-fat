@@ -10,6 +10,7 @@
 use dioxus::prelude::*;
 
 use crate::help_popover::HelpPopover;
+use crate::homepage::lineage_class::ClassReferenceList;
 use crate::homepage::population_plot_glossary::FamilyReferenceList;
 
 /// A short description of the view, shown above the glossary.
@@ -23,8 +24,9 @@ pub(super) const PLOT_DESCRIPTION: &str = "Current heliocentric positions — at
     colored by dynamical family (the same colors as the (a, e) plot, but without its \
     quality-tier marker distinction). The Sun sits at the origin; the planets and a few tracked \
     perturbers are drawn both as their current position and their full orbital ellipse, for \
-    scale. Unlike the (a, e) plot, this view has no per-point click-through to the lineage page \
-    yet.";
+    scale. Only protected lineages are shown by default; the class legend turns young lineages \
+    and seeds on. Unlike the (a, e) plot, this view has no per-point click-through to the \
+    lineage page yet.";
 
 /// Core view-reading concepts, shown before the family reference list.
 pub(super) const CONCEPTS: &[(&str, &str)] = &[
@@ -72,6 +74,8 @@ pub fn Orbit3DPopulationGlossary() -> Element {
             }
             div { class: "font-semibold mb-2 mt-3", "Dynamical families" }
             FamilyReferenceList {}
+            div { class: "font-semibold mb-2 mt-3", "Lineage classes" }
+            ClassReferenceList {}
         }
     }
 }

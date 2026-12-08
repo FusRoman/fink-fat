@@ -13,7 +13,11 @@ license-file.workspace = true
 
 [dependencies]
 fink-fat-engine = { workspace = true }
+# `survey::Survey`, a column of `ObservationRow`.
+fink-fat-ades = { workspace = true, features = ["rkyv"] }
 postgres = { workspace = true }
+# `fink_fat_sync_state.run_id`.
+uuid = { workspace = true }
 refinery = { workspace = true }
 nalgebra = { workspace = true }
 outfit = { workspace = true }
@@ -23,3 +27,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # `ObservationRow` is journaled by the streaming pipeline's SQL outbox.
 rkyv = { workspace = true, features = ["pointer_width_64"] }
+
+[dev-dependencies]
+# Property test of the delta computation (`src/delta.rs`).
+proptest = "1.9.0"

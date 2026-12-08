@@ -8,12 +8,14 @@
 //! which is both unreadable (an opaque tangle at this population size) and
 //! far more data to ship than one point per lineage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dioxus::prelude::*;
 
 use crate::homepage::family::DynamicalFamily;
+use crate::homepage::lineage_class::LineageClass;
 use crate::homepage::orbit3d_population_glossary::Orbit3DPopulationGlossary;
+use crate::homepage::scope::PopulationScope;
 use crate::orbit3d::plot3d::{planet_traces, Scatter3dPlot, Trace3D, TraceSource, TraceStyle};
 use crate::orbit3d::server_fns::{get_homepage_orbit3d, get_planets_3d};
 use crate::orbit3d::types::ObjectPoint3D;
@@ -78,9 +80,28 @@ fn objects_status_text(n_plotted: usize, n_excluded: usize) -> String {
     }
 }
 
+/// The homepage's 3D view.
+///
+/// # Arguments
+/// * `hidden_classes` — lineage classes the legend turned off; filtered on
+///   the server, so hidden classes are not shipped at all.
+/// * `scope` — every lineage, or only those of the latest night; filtered
+///   on the server too.
+/// * `refresh_token` — bumped after a snapshot rebuild lands; refetches the
+///   objects against the new snapshot.
 #[component]
-pub fn Orbit3DPlot() -> Element {
-    let mut objects = use_resource(move || async move { get_homepage_orbit3d().await });
+pub fn Orbit3DPlot(
+    hidden_classes: Signal<HashSet<LineageClass>>,
+    scope: Signal<PopulationScope>,
+    refresh_token: Signal<u64>,
+) -> Element {
+    let mut objects = use_resource(move || async move {
+        let _ = refresh_token();
+        // Sorted for a stable request shape.
+        let mut hidden: Vec<LineageClass> = hidden_classes().into_iter().collect();
+        hidden.sort();
+        get_homepage_orbit3d(hidden, scope()).await
+    });
     let planets = use_resource(move || async move { get_planets_3d().await });
 
     // `Ok(None)` means the homepage snapshot is still building — poll for

@@ -200,12 +200,9 @@ pub fn SubmissionDashboardPage() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
-            div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
-                div { class: "flex-1",
-                    Link { to: crate::Route::Home {}, class: "link link-hover text-sm", "← Back to home" }
-                }
-                div { class: "flex-none", PrepareSubmissionMenu { candidates: candidates.clone() } }
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
+            div { class: "flex justify-end",
+                PrepareSubmissionMenu { candidates: candidates.clone() }
             }
 
             div { class: "stats shadow bg-base-100",
@@ -415,13 +412,15 @@ pub fn SubmissionDashboardPage() -> Element {
             }
         }
 
-        AdesXmlModal {
-            id: xml_modal_row().map(|(id, _)| id).unwrap_or_default(),
-            file_name: xml_modal_row()
-                .map(|(_, designation)| ades_file_name(&designation))
-                .unwrap_or_default(),
-            open: xml_modal_row().is_some(),
-            on_close: move |_| xml_modal_row.set(None),
+        // Mounted only while open, and keyed by the row: opening another
+        // row remounts it with fresh hooks (see `AdesXmlModal`).
+        if let Some((id, designation)) = xml_modal_row() {
+            AdesXmlModal {
+                key: "{id}",
+                id,
+                file_name: ades_file_name(&designation),
+                on_close: move |_| xml_modal_row.set(None),
+            }
         }
     }
 }

@@ -1,12 +1,17 @@
-//! Plain HTTP GET route serving the (a, e) plot's series payload.
+//! Plain HTTP GET route serving the (a, e) plot's series payload, one
+//! lineage class of one population scope at a time.
 //!
 //! Server functions are `POST` requests, which browsers never cache: the
 //! former `query_orbital_elements` re-downloaded the whole population on every
 //! visit. This route serves the snapshot's pre-encoded
-//! [`Snapshot::series_payload`](crate::homepage::snapshot::Snapshot::series_payload)
-//! with a content-derived `ETag` and `Cache-Control: no-cache`, so the browser
-//! keeps the payload and only revalidates it: an unchanged snapshot answers
-//! `304 Not Modified` with an empty body.
+//! [`Snapshot::series`](crate::homepage::snapshot::Snapshot::series) payload
+//! of the requested class with a content-derived `ETag` and
+//! `Cache-Control: no-cache`, so the browser keeps the payload and only
+//! revalidates it: an unchanged snapshot answers `304 Not Modified` with an
+//! empty body. Splitting by class lets the client skip the classes it hides
+//! (seeds and young lineages by default), which are most of the population;
+//! splitting by [`PopulationScope`] keeps the "latest night" view as small
+//! as the night itself.
 //!
 //! Server-only, like [`crate::homepage::snapshot`]. The client side lives in
 //! `homepage::dynamic_pop_plot::use_population_series`.
@@ -14,6 +19,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use dioxus::server::axum::{
+    extract::Path,
     http::{
         header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
         HeaderMap, HeaderValue, StatusCode,
@@ -23,6 +29,8 @@ use dioxus::server::axum::{
     Router,
 };
 
+use crate::homepage::lineage_class::LineageClass;
+use crate::homepage::scope::PopulationScope;
 use crate::homepage::series_wire::POPULATION_SERIES_PATH;
 
 /// Adds the population series route to the app's router.
@@ -31,22 +39,43 @@ use crate::homepage::series_wire::POPULATION_SERIES_PATH;
 /// * `router` — the Dioxus fullstack router.
 ///
 /// # Return
-/// `router` with `GET` [`POPULATION_SERIES_PATH`] registered.
+/// `router` with `GET` [`POPULATION_SERIES_PATH`]`/{scope}/{class}`
+/// registered.
 pub fn register(router: Router) -> Router {
-    router.route(POPULATION_SERIES_PATH, get(population_series))
+    router.route(
+        &format!("{POPULATION_SERIES_PATH}/{{scope}}/{{class}}"),
+        get(population_series),
+    )
 }
 
-/// Serves the current snapshot's series payload.
+/// Serves the current snapshot's series payload of one lineage class within
+/// one population scope.
+///
+/// # Arguments
+/// * `scope` — the scope, spelled as [`PopulationScope::as_path_segment`].
+/// * `class` — the class, spelled as [`LineageClass::as_column`].
+/// * `headers` — the request headers, for `If-None-Match`.
 ///
 /// # Return
+/// * `404 Not Found` for an unknown scope or class;
 /// * `503 Service Unavailable` while the first snapshot is still building —
 ///   the client polls until it is ready;
 /// * `304 Not Modified` if `If-None-Match` already names the current payload;
 /// * `200 OK` with the binary payload otherwise.
-async fn population_series(headers: HeaderMap) -> Response {
+async fn population_series(
+    Path((scope, class)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let (Some(scope), Some(class)) = (
+        PopulationScope::from_path_segment(&scope),
+        LineageClass::from_column(&class),
+    ) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let Some(snap) = crate::homepage::snapshot::snapshot() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let series = snap.series(scope, class);
 
     // `no-cache` means "store, but revalidate before every use": the payload
     // changes whenever a rebuild lands, under the same URL.
@@ -54,14 +83,14 @@ async fn population_series(headers: HeaderMap) -> Response {
     cache_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     // `etag_for` only ever yields ASCII, so this always succeeds; without a
     // tag the payload is simply re-downloaded on every visit.
-    if let Ok(etag) = HeaderValue::from_str(&snap.series_etag) {
+    if let Ok(etag) = HeaderValue::from_str(&series.etag) {
         cache_headers.insert(ETAG, etag);
     }
 
     let revalidated = headers
         .get(IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| if_none_match_hits(value, &snap.series_etag));
+        .is_some_and(|value| if_none_match_hits(value, &series.etag));
     if revalidated {
         return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
     }
@@ -72,7 +101,7 @@ async fn population_series(headers: HeaderMap) -> Response {
             CONTENT_TYPE,
             HeaderValue::from_static("application/octet-stream"),
         )],
-        snap.series_payload.clone(),
+        series.payload.clone(),
     )
         .into_response()
 }

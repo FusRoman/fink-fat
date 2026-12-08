@@ -6,20 +6,19 @@ One row per observation ever checked by Skybot (bulk sweep or per-lineage search
 
 ## Columns
 
-| Name                | Type                     | Default | Nullable | Children | Parents                                       | Comment                                                           |
-| ------------------- | ------------------------ | ------- | -------- | -------- | --------------------------------------------- | ----------------------------------------------------------------- |
-| obs_id              | bigint                   |         | false    |          | [public.observations](public.observations.md) | Observation checked (observations.id, by value). Primary key.     |
-| lineage_designation | text                     |         | false    |          |                                               | Lineage the observation was checked for.                          |
-| branch_id           | bigint                   |         | false    |          | [public.branches](public.branches.md)         | Branch the observation was checked for.                           |
-| checked_at          | timestamp with time zone |         | false    |          |                                               | When it was last checked.                                         |
-| radius_arcsec       | double precision         |         | false    |          |                                               | Search radius, arcsec.                                            |
-| hits                | jsonb                    |         | false    |          |                                               | Known objects found, as a JSON array of SkybotHit ([] when none). |
+| Name                | Type                     | Default | Nullable | Children | Parents                                       | Comment                                                                                                                                                 |
+| ------------------- | ------------------------ | ------- | -------- | -------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| obs_id              | bigint                   |         | false    |          | [public.observations](public.observations.md) | Observation checked (observations.id, by value). Primary key.                                                                                           |
+| lineage_designation | text                     |         | false    |          |                                               | Lineage the observation was checked for.                                                                                                                |
+| branch_id           | bigint                   |         | true     |          | [public.branches](public.branches.md)         | Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`). |
+| checked_at          | timestamp with time zone |         | false    |          |                                               | When it was last checked.                                                                                                                               |
+| radius_arcsec       | double precision         |         | false    |          |                                               | Search radius, arcsec.                                                                                                                                  |
+| hits                | jsonb                    |         | false    |          |                                               | Known objects found, as a JSON array of SkybotHit ([] when none).                                                                                       |
 
 ## Constraints
 
 | Name                                           | Type        | Definition                   |
 | ---------------------------------------------- | ----------- | ---------------------------- |
-| skybot_obs_status_branch_id_not_null           | n           | NOT NULL branch_id           |
 | skybot_obs_status_checked_at_not_null          | n           | NOT NULL checked_at          |
 | skybot_obs_status_hits_not_null                | n           | NOT NULL hits                |
 | skybot_obs_status_lineage_designation_not_null | n           | NOT NULL lineage_designation |
@@ -41,20 +40,20 @@ One row per observation ever checked by Skybot (bulk sweep or per-lineage search
 erDiagram
 
 "public.skybot_obs_status" |o--|| "public.observations" : "by value, no FK"
-"public.skybot_obs_status" }o--|| "public.branches" : "by value, no FK"
+"public.skybot_obs_status" }o--o| "public.branches" : "by value, no FK"
 
 "public.skybot_obs_status" {
   bigint obs_id "Observation checked (observations.id, by value). Primary key."
   text lineage_designation "Lineage the observation was checked for."
-  bigint branch_id "Branch the observation was checked for."
+  bigint branch_id "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
   timestamp_with_time_zone checked_at "When it was last checked."
   double_precision radius_arcsec "Search radius, arcsec."
   jsonb hits "Known objects found, as a JSON array of SkybotHit ([] when none)."
 }
 "public.observations" {
-  bigint id "Alert identifier: ZTF candid or LSST diaSourceId. Primary key; referenced by branch_observations.obs_id."
+  bigint id "Source identifier: ZTF candid or LSST diaSourceId. fink-fat's processing key: primary key, referenced by branch_observations.obs_id."
   bigint night_id "Observing night of the alert. Batch input: relative night index of the input parquet; streaming: MJD of the Rubin dayObs. Do not mix both in one database."
-  text object_id "Survey object identifier: ZTF objectId; for LSST, the diaSourceId as text (no persistent per-object id for unknown moving objects)."
+  text object_id "Object identifier Fink indexes its alerts by: ZTF objectId or LSST diaObjectId (as text). The bridge to Fink only (portal links, cutouts, reverse search), never a processing key."
   double_precision magnitude "Apparent magnitude (AB for LSST)."
   double_precision mag_err "1-σ magnitude uncertainty."
   smallint filter "Numeric filter code (LSST: u g r i z y = 0 … 5; ZTF: 1 = g, 2 = r, 3 = i)."
@@ -64,6 +63,7 @@ erDiagram
   double_precision dec "Declination, rad (ICRF)."
   double_precision dec_err "1-σ declination error, rad."
   double_precision mjd_tt "Exposure mid-point, MJD TT."
+  text survey "Survey of the alert: ZTF or LSST. Set by the writer: the streaming pipeline from its configuration, fink-fat convert from mpc_code_obs."
 }
 "public.branches" {
   bigint branch_id "Stable identifier of the branch, never reused (engine id counters are persisted)."

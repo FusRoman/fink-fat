@@ -1,0 +1,24 @@
+[package]
+name = "fink-fat-types"
+description = "Domain types shared across fink-fat crates, including the wasm client of fink-fat-explorer: lineage class, lineage trash vocabulary and orbit-fit quality tier."
+readme = "README.md"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+
+# Every dependency must compile for `wasm32-unknown-unknown`: the explorer's
+# client build uses this crate.
+[dependencies]
+serde = { workspace = true }
+chrono = { workspace = true }
+# Only for the engine's snapshot, which persists `StaleReason` and
+# `CommandOutcome`.
+rkyv = { workspace = true, features = ["pointer_width_64"], optional = true }
+
+[features]
+rkyv = ["dep:rkyv"]

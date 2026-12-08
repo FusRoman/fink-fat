@@ -11,7 +11,7 @@
           "name": "id",
           "type": "bigint",
           "nullable": false,
-          "comment": "Alert identifier: ZTF candid or LSST diaSourceId. Primary key; referenced by branch_observations.obs_id."
+          "comment": "Source identifier: ZTF candid or LSST diaSourceId. fink-fat's processing key: primary key, referenced by branch_observations.obs_id."
         },
         {
           "name": "night_id",
@@ -23,7 +23,7 @@
           "name": "object_id",
           "type": "text",
           "nullable": false,
-          "comment": "Survey object identifier: ZTF objectId; for LSST, the diaSourceId as text (no persistent per-object id for unknown moving objects)."
+          "comment": "Object identifier Fink indexes its alerts by: ZTF objectId or LSST diaObjectId (as text). The bridge to Fink only (portal links, cutouts, reverse search), never a processing key."
         },
         {
           "name": "magnitude",
@@ -78,6 +78,12 @@
           "type": "double precision",
           "nullable": false,
           "comment": "Exposure mid-point, MJD TT."
+        },
+        {
+          "name": "survey",
+          "type": "text",
+          "nullable": false,
+          "comment": "Survey of the alert: ZTF or LSST. Set by the writer: the streaming pipeline from its configuration, fink-fat convert from mpc_code_obs."
         }
       ],
       "indexes": [
@@ -95,6 +101,14 @@
           "table": "public.observations",
           "columns": [
             "object_id"
+          ]
+        },
+        {
+          "name": "idx_observations_night_id",
+          "def": "CREATE INDEX idx_observations_night_id ON public.observations USING btree (night_id)",
+          "table": "public.observations",
+          "columns": [
+            "night_id"
           ]
         }
       ],
@@ -217,6 +231,26 @@
           "referenced_table": "",
           "columns": [
             "ra"
+          ]
+        },
+        {
+          "name": "observations_survey_check",
+          "type": "CHECK",
+          "def": "CHECK ((survey = ANY (ARRAY['ZTF'::text, 'LSST'::text])))",
+          "table": "public.observations",
+          "referenced_table": "",
+          "columns": [
+            "survey"
+          ]
+        },
+        {
+          "name": "observations_survey_not_null",
+          "type": "n",
+          "def": "NOT NULL survey",
+          "table": "public.observations",
+          "referenced_table": "",
+          "columns": [
+            "survey"
           ]
         },
         {
@@ -687,7 +721,7 @@
     {
       "name": "public.fink_fat_sync_state",
       "type": "BASE TABLE",
-      "comment": "Single-row record of the last nightly swap of the trajectory tables by the streaming pipeline. Empty when no sync ever completed, or after a Postgres crash (UNLOGGED, like the trajectory tables), which makes the pipeline sync again.",
+      "comment": "Single-row record of the last write of the trajectory tables: a nightly sync of the streaming pipeline (delta or full rewrite), or a convert. Empty until the first one, or until a `fink-fat db resync` requests one.",
       "columns": [
         {
           "name": "singleton",
@@ -699,15 +733,75 @@
         {
           "name": "last_synced_night",
           "type": "bigint",
-          "nullable": false,
-          "comment": "Last night (MJD of its dayObs) whose trajectories were swapped in."
+          "nullable": true,
+          "comment": "Last night (MJD of its dayObs) whose trajectories were synced; NULL after a convert, which has no notion of a synced night."
         },
         {
           "name": "synced_at",
           "type": "timestamp with time zone",
           "nullable": false,
           "default": "now()",
-          "comment": "When that swap committed."
+          "comment": "When that write committed."
+        },
+        {
+          "name": "sync_generation",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Incremented by every write of the trajectory tables, in the same transaction: readers compare it to notice new data."
+        },
+        {
+          "name": "resync_requested",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Set by `fink-fat db resync`: the next sync of the streaming pipeline rewrites every row of the trajectory tables instead of applying a delta, then clears it."
+        },
+        {
+          "name": "n_branches",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Rows of `branches` after that write."
+        },
+        {
+          "name": "n_lineages",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Distinct lineages among those branches."
+        },
+        {
+          "name": "n_archived",
+          "type": "bigint",
+          "nullable": false,
+          "default": "0",
+          "comment": "Rows of `archived_trajectories` after that write."
+        },
+        {
+          "name": "run_id",
+          "type": "uuid",
+          "nullable": true,
+          "comment": "Tracking run (random UUID drawn when the engine started from an empty storage) whose branches the trajectory tables hold. NULL until a run writes them, or after a convert of a snapshot older than run ids: the next sync then adopts its run."
+        },
+        {
+          "name": "next_branch_id",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Next branch id the engine would hand out after that write. A sync from the same run with a lower value comes from an older snapshot, and is refused."
+        },
+        {
+          "name": "next_lineage_id",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Next lineage id the engine would hand out after that write (see next_branch_id)."
+        },
+        {
+          "name": "reset_requested",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Set by `fink-fat db adopt-run`: if the next sync comes from another run (or an older snapshot), it resets the engine tables to that run instead of refusing; cleared by every write."
         }
       ],
       "indexes": [
@@ -722,13 +816,53 @@
       ],
       "constraints": [
         {
-          "name": "fink_fat_sync_state_last_synced_night_not_null",
+          "name": "fink_fat_sync_state_n_archived_not_null",
           "type": "n",
-          "def": "NOT NULL last_synced_night",
+          "def": "NOT NULL n_archived",
           "table": "public.fink_fat_sync_state",
           "referenced_table": "",
           "columns": [
-            "last_synced_night"
+            "n_archived"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_n_branches_not_null",
+          "type": "n",
+          "def": "NOT NULL n_branches",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "n_branches"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_n_lineages_not_null",
+          "type": "n",
+          "def": "NOT NULL n_lineages",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "n_lineages"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_reset_requested_not_null",
+          "type": "n",
+          "def": "NOT NULL reset_requested",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "reset_requested"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_resync_requested_not_null",
+          "type": "n",
+          "def": "NOT NULL resync_requested",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "resync_requested"
           ]
         },
         {
@@ -749,6 +883,16 @@
           "referenced_table": "",
           "columns": [
             "singleton"
+          ]
+        },
+        {
+          "name": "fink_fat_sync_state_sync_generation_not_null",
+          "type": "n",
+          "def": "NOT NULL sync_generation",
+          "table": "public.fink_fat_sync_state",
+          "referenced_table": "",
+          "columns": [
+            "sync_generation"
           ]
         },
         {
@@ -794,7 +938,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed."
+          "comment": "Branch fitted (branches.branch_id, by value); NULL for rows written before per-branch fits existed, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "fitted_at",
@@ -1294,7 +1438,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch checked (branches.branch_id, by value); NULL for older rows."
+          "comment": "Branch checked (branches.branch_id, by value); NULL for older rows, or once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "queried_at",
@@ -1640,8 +1784,8 @@
         {
           "name": "branch_id",
           "type": "bigint",
-          "nullable": false,
-          "comment": "Branch the observation was checked for."
+          "nullable": true,
+          "comment": "Branch the observation was checked for (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "checked_at",
@@ -1689,16 +1833,6 @@
         }
       ],
       "constraints": [
-        {
-          "name": "skybot_obs_status_branch_id_not_null",
-          "type": "n",
-          "def": "NOT NULL branch_id",
-          "table": "public.skybot_obs_status",
-          "referenced_table": "",
-          "columns": [
-            "branch_id"
-          ]
-        },
         {
           "name": "skybot_obs_status_checked_at_not_null",
           "type": "n",
@@ -1782,7 +1916,7 @@
           "name": "branch_id",
           "type": "bigint",
           "nullable": true,
-          "comment": "Branch submitted (branches.branch_id, by value)."
+          "comment": "Branch submitted (branches.branch_id, by value); NULL once the engine tables were reset to another run (`fink-fat db adopt-run`)."
         },
         {
           "name": "trk_sub",
@@ -2016,7 +2150,7 @@
     {
       "name": "public.branches",
       "type": "BASE TABLE",
-      "comment": "One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. Replaced as a whole by every load (convert, or the streaming pipeline's nightly swap).",
+      "comment": "One row per live branch of the multi-hypothesis tracker: one candidate association history of one tracked object (its lineage), with its score and precomputed observation statistics. A branch_id is never reused and its row never changes, except its two ancestor columns: the streaming pipeline's nightly delta deletes the branches the tracker replaced and inserts the new ones (convert, and `fink-fat db resync`, rewrite the table as a whole).",
       "columns": [
         {
           "name": "branch_id",
@@ -3305,6 +3439,1073 @@
           ]
         }
       ]
+    },
+    {
+      "name": "public.lineage_status",
+      "type": "BASE TABLE",
+      "comment": "Lifecycle of every lineage present in the trajectory tables (branches.lineage_designation): its class and whether it is tracked or in the trash. Mirrors the engine; written by every sync of the streaming pipeline and by every convert, never by hand (see lineage_admin_commands).",
+      "columns": [
+        {
+          "name": "lineage_designation",
+          "type": "text",
+          "nullable": false,
+          "comment": "Lineage (branches.lineage_designation, by value)."
+        },
+        {
+          "name": "lineage_id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Engine id of the lineage (branches.lineage_id); unique within a tracking run only."
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "comment": "active: tracked by the engine. trashed: stale and protected, out of tracking until an admin deletes (archives) or reactivates it; its branches stay in the trajectory tables."
+        },
+        {
+          "name": "class",
+          "type": "text",
+          "nullable": false,
+          "comment": "seed: never extended since its founding pair. protected: at least the configured real updates and nights (engine configuration, lifecycle section); a stale protected lineage goes to the trash instead of being dropped. young: everything else. Seeds and young lineages are archived or discarded by the engine when stale."
+        },
+        {
+          "name": "trashed_at_night",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Night (MJD of its dayObs) the lineage went to the trash; NULL when active, or when the night was advanced without a name."
+        },
+        {
+          "name": "trash_reason",
+          "type": "text",
+          "nullable": true,
+          "comment": "Why the engine judged it stale: stale_low_llr (coasted max_lineage_lifetime_nights with its score at or below stale_llr_floor), stale_hard_age (coasted hard_stale_nights). NULL when active."
+        },
+        {
+          "name": "reactivated",
+          "type": "boolean",
+          "nullable": false,
+          "default": "false",
+          "comment": "Whether an admin ever reactivated the lineage out of the trash."
+        },
+        {
+          "name": "reactivated_at_night",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Night (MJD of its dayObs) of the last reactivation; its staleness age counts from there. NULL when never reactivated, or when the night was advanced without a name."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "lineage_status_pkey",
+          "def": "CREATE UNIQUE INDEX lineage_status_pkey ON public.lineage_status USING btree (lineage_designation)",
+          "table": "public.lineage_status",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_status_trashed",
+          "def": "CREATE INDEX idx_lineage_status_trashed ON public.lineage_status USING btree (trashed_at_night, lineage_designation) WHERE (status = 'trashed'::text)",
+          "table": "public.lineage_status",
+          "columns": [
+            "trashed_at_night",
+            "lineage_designation"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "lineage_status_check",
+          "type": "CHECK",
+          "def": "CHECK (((status = 'trashed'::text) = (trash_reason IS NOT NULL)))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status",
+            "trash_reason"
+          ]
+        },
+        {
+          "name": "lineage_status_check1",
+          "type": "CHECK",
+          "def": "CHECK (((status = 'trashed'::text) OR (trashed_at_night IS NULL)))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status",
+            "trashed_at_night"
+          ]
+        },
+        {
+          "name": "lineage_status_check2",
+          "type": "CHECK",
+          "def": "CHECK ((reactivated OR (reactivated_at_night IS NULL)))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "reactivated",
+            "reactivated_at_night"
+          ]
+        },
+        {
+          "name": "lineage_status_class_check",
+          "type": "CHECK",
+          "def": "CHECK ((class = ANY (ARRAY['seed'::text, 'young'::text, 'protected'::text])))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "class"
+          ]
+        },
+        {
+          "name": "lineage_status_class_not_null",
+          "type": "n",
+          "def": "NOT NULL class",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "class"
+          ]
+        },
+        {
+          "name": "lineage_status_lineage_designation_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_designation",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "lineage_status_lineage_id_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_id",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "lineage_id"
+          ]
+        },
+        {
+          "name": "lineage_status_reactivated_not_null",
+          "type": "n",
+          "def": "NOT NULL reactivated",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "reactivated"
+          ]
+        },
+        {
+          "name": "lineage_status_status_check",
+          "type": "CHECK",
+          "def": "CHECK ((status = ANY (ARRAY['active'::text, 'trashed'::text])))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "lineage_status_status_not_null",
+          "type": "n",
+          "def": "NOT NULL status",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "lineage_status_trash_reason_check",
+          "type": "CHECK",
+          "def": "CHECK ((trash_reason = ANY (ARRAY['stale_low_llr'::text, 'stale_hard_age'::text])))",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "trash_reason"
+          ]
+        },
+        {
+          "name": "lineage_status_pkey",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (lineage_designation)",
+          "table": "public.lineage_status",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "public.lineage_admin_commands",
+      "type": "BASE TABLE",
+      "comment": "Queue of admin commands on trashed lineages. Inserted by an admin; read by the streaming pipeline when it opens a night (pending: outcome NULL, in id order), applied by the engine, and completed by the sync that publishes the night, in the same transaction. A command is applied once: the engine also remembers the commands it applied until a sync recorded them.",
+      "columns": [
+        {
+          "name": "id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Command identifier, assigned by the database: commands are applied in id order."
+        },
+        {
+          "name": "lineage_designation",
+          "type": "text",
+          "nullable": false,
+          "comment": "Lineage targeted (lineage_status.lineage_designation, by value)."
+        },
+        {
+          "name": "action",
+          "type": "text",
+          "nullable": false,
+          "comment": "delete: archive the trashed lineage (archived_trajectories) and drop it from the trash and the trajectory tables. reactivate: track it again, its staleness age counted from the reactivation; it goes back to the trash if it goes stale again."
+        },
+        {
+          "name": "requested_at",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "default": "now()",
+          "comment": "When the command was queued."
+        },
+        {
+          "name": "outcome",
+          "type": "text",
+          "nullable": true,
+          "comment": "What applying it did: deleted, reactivated, or not_in_trash (no trashed lineage with this designation: unknown, tracked, or already taken out by an earlier command). NULL while pending."
+        },
+        {
+          "name": "applied_at_night",
+          "type": "bigint",
+          "nullable": true,
+          "comment": "Night (MJD of its dayObs) at whose opening the engine applied it; NULL while pending, or when the night was advanced without a name."
+        },
+        {
+          "name": "recorded_at",
+          "type": "timestamp with time zone",
+          "nullable": true,
+          "comment": "When its outcome was written; NULL while pending."
+        },
+        {
+          "name": "note",
+          "type": "text",
+          "nullable": true,
+          "comment": "Free text written by the admin who queued the command (why it was queued); NULL when none. At most 500 characters."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "lineage_admin_commands_pkey",
+          "def": "CREATE UNIQUE INDEX lineage_admin_commands_pkey ON public.lineage_admin_commands USING btree (id)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "idx_lineage_admin_commands_pending",
+          "def": "CREATE INDEX idx_lineage_admin_commands_pending ON public.lineage_admin_commands USING btree (id) WHERE (outcome IS NULL)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "idx_lineage_admin_commands_lineage",
+          "def": "CREATE INDEX idx_lineage_admin_commands_lineage ON public.lineage_admin_commands USING btree (lineage_designation, id)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "lineage_designation",
+            "id"
+          ]
+        },
+        {
+          "name": "idx_lineage_admin_commands_one_pending",
+          "def": "CREATE UNIQUE INDEX idx_lineage_admin_commands_one_pending ON public.lineage_admin_commands USING btree (lineage_designation) WHERE (outcome IS NULL)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "lineage_designation"
+          ],
+          "comment": "At most one pending command (outcome NULL) per lineage; the explorer queues with ON CONFLICT DO NOTHING on this index."
+        }
+      ],
+      "constraints": [
+        {
+          "name": "lineage_admin_commands_action_check",
+          "type": "CHECK",
+          "def": "CHECK ((action = ANY (ARRAY['delete'::text, 'reactivate'::text])))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "action"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_action_not_null",
+          "type": "n",
+          "def": "NOT NULL action",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "action"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_check",
+          "type": "CHECK",
+          "def": "CHECK (((outcome IS NULL) = (recorded_at IS NULL)))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "outcome",
+            "recorded_at"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_check1",
+          "type": "CHECK",
+          "def": "CHECK (((outcome IS NOT NULL) OR (applied_at_night IS NULL)))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "outcome",
+            "applied_at_night"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_id_not_null",
+          "type": "n",
+          "def": "NOT NULL id",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "id"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_lineage_designation_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_designation",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_note_check",
+          "type": "CHECK",
+          "def": "CHECK (((note IS NULL) OR (char_length(note) \u003c= 500)))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "note"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_outcome_check",
+          "type": "CHECK",
+          "def": "CHECK ((outcome = ANY (ARRAY['deleted'::text, 'reactivated'::text, 'not_in_trash'::text])))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "outcome"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_requested_at_not_null",
+          "type": "n",
+          "def": "NOT NULL requested_at",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "requested_at"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_pkey",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (id)",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "id"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "public.night_summary",
+      "type": "BASE TABLE",
+      "comment": "One row per night published by the streaming pipeline: what happened during it. Written once, by the sync that publishes the night (in its transaction); a row already there is never overwritten. Nights tracked in batch (fink-fat track) have no row.",
+      "columns": [
+        {
+          "name": "night_id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "The night (MJD of its dayObs), as observations.night_id."
+        },
+        {
+          "name": "n_received",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Alerts received while the night was open, plus those rejected while no night was open just before it. The sum of the six fates below. An alert redelivered by the source after a restart of the pipeline is counted once."
+        },
+        {
+          "name": "n_accepted",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Alerts accepted into the night (the night's rows of observations)."
+        },
+        {
+          "name": "n_rejected_no_object",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Alerts without a diaObjectId (associated with a known solar-system object), out of scope."
+        },
+        {
+          "name": "n_rejected_cut",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Alerts failing a quality cut (stream configuration)."
+        },
+        {
+          "name": "n_rejected_unconvertible",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Alerts that could not be converted into an observation (bad flux, coordinates, band...)."
+        },
+        {
+          "name": "n_rejected_duplicate",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Alerts with a diaSourceId already accepted during the night."
+        },
+        {
+          "name": "n_late",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Alerts of a night already closed, received while this one was open."
+        },
+        {
+          "name": "n_visits",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Visits advanced by the engine during the night."
+        },
+        {
+          "name": "n_lineages_updated",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Lineages that existed before the night and were extended by one of its observations (night_lineage_updates rows with is_new false)."
+        },
+        {
+          "name": "n_new_lineages",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Lineages seeded by the night's discovery (night_lineage_updates rows with is_new true)."
+        },
+        {
+          "name": "n_trashed",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Protected lineages moved to the trash when the night closed (lineage_status)."
+        },
+        {
+          "name": "n_reactivated",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Trashed lineages reactivated by an admin command when the night opened (lineage_admin_commands)."
+        },
+        {
+          "name": "synced_at",
+          "type": "timestamp with time zone",
+          "nullable": false,
+          "comment": "When the row was written."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "night_summary_pkey",
+          "def": "CREATE UNIQUE INDEX night_summary_pkey ON public.night_summary USING btree (night_id)",
+          "table": "public.night_summary",
+          "columns": [
+            "night_id"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "night_summary_check",
+          "type": "CHECK",
+          "def": "CHECK ((n_received = (((((n_accepted + n_rejected_no_object) + n_rejected_cut) + n_rejected_unconvertible) + n_rejected_duplicate) + n_late)))",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_received",
+            "n_accepted",
+            "n_rejected_no_object",
+            "n_rejected_cut",
+            "n_rejected_unconvertible",
+            "n_rejected_duplicate",
+            "n_late"
+          ]
+        },
+        {
+          "name": "night_summary_n_accepted_not_null",
+          "type": "n",
+          "def": "NOT NULL n_accepted",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_accepted"
+          ]
+        },
+        {
+          "name": "night_summary_n_late_not_null",
+          "type": "n",
+          "def": "NOT NULL n_late",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_late"
+          ]
+        },
+        {
+          "name": "night_summary_n_lineages_updated_not_null",
+          "type": "n",
+          "def": "NOT NULL n_lineages_updated",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_lineages_updated"
+          ]
+        },
+        {
+          "name": "night_summary_n_new_lineages_not_null",
+          "type": "n",
+          "def": "NOT NULL n_new_lineages",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_new_lineages"
+          ]
+        },
+        {
+          "name": "night_summary_n_reactivated_not_null",
+          "type": "n",
+          "def": "NOT NULL n_reactivated",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_reactivated"
+          ]
+        },
+        {
+          "name": "night_summary_n_received_not_null",
+          "type": "n",
+          "def": "NOT NULL n_received",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_received"
+          ]
+        },
+        {
+          "name": "night_summary_n_rejected_cut_not_null",
+          "type": "n",
+          "def": "NOT NULL n_rejected_cut",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_rejected_cut"
+          ]
+        },
+        {
+          "name": "night_summary_n_rejected_duplicate_not_null",
+          "type": "n",
+          "def": "NOT NULL n_rejected_duplicate",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_rejected_duplicate"
+          ]
+        },
+        {
+          "name": "night_summary_n_rejected_no_object_not_null",
+          "type": "n",
+          "def": "NOT NULL n_rejected_no_object",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_rejected_no_object"
+          ]
+        },
+        {
+          "name": "night_summary_n_rejected_unconvertible_not_null",
+          "type": "n",
+          "def": "NOT NULL n_rejected_unconvertible",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_rejected_unconvertible"
+          ]
+        },
+        {
+          "name": "night_summary_n_trashed_not_null",
+          "type": "n",
+          "def": "NOT NULL n_trashed",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_trashed"
+          ]
+        },
+        {
+          "name": "night_summary_n_visits_not_null",
+          "type": "n",
+          "def": "NOT NULL n_visits",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "n_visits"
+          ]
+        },
+        {
+          "name": "night_summary_night_id_not_null",
+          "type": "n",
+          "def": "NOT NULL night_id",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "night_id"
+          ]
+        },
+        {
+          "name": "night_summary_synced_at_not_null",
+          "type": "n",
+          "def": "NOT NULL synced_at",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "synced_at"
+          ]
+        },
+        {
+          "name": "night_summary_pkey",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (night_id)",
+          "table": "public.night_summary",
+          "referenced_table": "",
+          "columns": [
+            "night_id"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "public.night_lineage_updates",
+      "type": "BASE TABLE",
+      "comment": "The lineages a night extended or seeded, one row per (night, lineage), written with the night's night_summary row. Only lineages still tracked when the night closed: a branch extended then pruned the same night leaves no row.",
+      "columns": [
+        {
+          "name": "night_id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "The night (night_summary.night_id, MJD of its dayObs)."
+        },
+        {
+          "name": "lineage_id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Engine id of the lineage (branches.lineage_id); unique within a tracking run only."
+        },
+        {
+          "name": "lineage_designation",
+          "type": "text",
+          "nullable": false,
+          "comment": "Lineage (branches.lineage_designation, by value: the lineage may since have been archived)."
+        },
+        {
+          "name": "is_new",
+          "type": "boolean",
+          "nullable": false,
+          "comment": "true: seeded by the night's discovery. false: existed before and extended by an observation of the night."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "night_lineage_updates_pkey",
+          "def": "CREATE UNIQUE INDEX night_lineage_updates_pkey ON public.night_lineage_updates USING btree (night_id, lineage_id)",
+          "table": "public.night_lineage_updates",
+          "columns": [
+            "night_id",
+            "lineage_id"
+          ]
+        },
+        {
+          "name": "idx_night_lineage_updates_lineage",
+          "def": "CREATE INDEX idx_night_lineage_updates_lineage ON public.night_lineage_updates USING btree (lineage_designation, night_id)",
+          "table": "public.night_lineage_updates",
+          "columns": [
+            "lineage_designation",
+            "night_id"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "night_lineage_updates_is_new_not_null",
+          "type": "n",
+          "def": "NOT NULL is_new",
+          "table": "public.night_lineage_updates",
+          "referenced_table": "",
+          "columns": [
+            "is_new"
+          ]
+        },
+        {
+          "name": "night_lineage_updates_lineage_designation_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_designation",
+          "table": "public.night_lineage_updates",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "night_lineage_updates_lineage_id_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_id",
+          "table": "public.night_lineage_updates",
+          "referenced_table": "",
+          "columns": [
+            "lineage_id"
+          ]
+        },
+        {
+          "name": "night_lineage_updates_night_id_not_null",
+          "type": "n",
+          "def": "NOT NULL night_id",
+          "table": "public.night_lineage_updates",
+          "referenced_table": "",
+          "columns": [
+            "night_id"
+          ]
+        },
+        {
+          "name": "night_lineage_updates_night_id_fkey",
+          "type": "FOREIGN KEY",
+          "def": "FOREIGN KEY (night_id) REFERENCES night_summary(night_id) ON DELETE CASCADE",
+          "table": "public.night_lineage_updates",
+          "referenced_table": "public.night_summary",
+          "columns": [
+            "night_id"
+          ],
+          "referenced_columns": [
+            "night_id"
+          ]
+        },
+        {
+          "name": "night_lineage_updates_pkey",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (night_id, lineage_id)",
+          "table": "public.night_lineage_updates",
+          "referenced_table": "",
+          "columns": [
+            "night_id",
+            "lineage_id"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "public.lineage_overview",
+      "type": "BASE TABLE",
+      "comment": "One row per lineage of the trajectory tables (active or trashed): its best branch and the figures the lineage lists sort on, with its lifecycle. Derived from branches and lineage_status, recomputed in the transaction of every sync of the streaming pipeline and of every convert (a row is only rewritten when it changes); never written by hand.",
+      "columns": [
+        {
+          "name": "lineage_designation",
+          "type": "text",
+          "nullable": false,
+          "comment": "Lineage (branches.lineage_designation)."
+        },
+        {
+          "name": "lineage_id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "Engine id of the lineage (lineage_status.lineage_id); unique within a tracking run only."
+        },
+        {
+          "name": "best_branch_id",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "The lineage's best branch (branches.branch_id): the first by fink_fat_ranked_llr(cumulative_llr) DESC, branch_id ASC."
+        },
+        {
+          "name": "cumulative_llr",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "The best branch's fink_fat_ranked_llr(cumulative_llr): its score, 0 when not finite."
+        },
+        {
+          "name": "n_real_updates",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "The best branch's branches.n_real_updates."
+        },
+        {
+          "name": "arc_length_days",
+          "type": "double precision",
+          "nullable": false,
+          "comment": "The best branch's branches.arc_length_days."
+        },
+        {
+          "name": "n_nights",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "The best branch's branches.n_nights."
+        },
+        {
+          "name": "median_inter_night_dt_days",
+          "type": "double precision",
+          "nullable": true,
+          "comment": "The best branch's branches.median_inter_night_dt_days; NULL with fewer than two nights."
+        },
+        {
+          "name": "n_observations",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "The best branch's branches.n_observations."
+        },
+        {
+          "name": "well_sampled_nights",
+          "type": "bigint",
+          "nullable": false,
+          "comment": "The best branch's branches.well_sampled_nights."
+        },
+        {
+          "name": "class",
+          "type": "text",
+          "nullable": false,
+          "comment": "lineage_status.class."
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "nullable": false,
+          "comment": "lineage_status.status."
+        }
+      ],
+      "indexes": [
+        {
+          "name": "lineage_overview_pkey",
+          "def": "CREATE UNIQUE INDEX lineage_overview_pkey ON public.lineage_overview USING btree (lineage_designation)",
+          "table": "public.lineage_overview",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_overview_lineage_id",
+          "def": "CREATE INDEX idx_lineage_overview_lineage_id ON public.lineage_overview USING btree (lineage_id, lineage_designation)",
+          "table": "public.lineage_overview",
+          "columns": [
+            "lineage_id",
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_overview_cumulative_llr",
+          "def": "CREATE INDEX idx_lineage_overview_cumulative_llr ON public.lineage_overview USING btree (cumulative_llr, lineage_designation)",
+          "table": "public.lineage_overview",
+          "columns": [
+            "cumulative_llr",
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_overview_n_real_updates",
+          "def": "CREATE INDEX idx_lineage_overview_n_real_updates ON public.lineage_overview USING btree (n_real_updates, lineage_designation)",
+          "table": "public.lineage_overview",
+          "columns": [
+            "n_real_updates",
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_overview_arc_length_days",
+          "def": "CREATE INDEX idx_lineage_overview_arc_length_days ON public.lineage_overview USING btree (arc_length_days, lineage_designation)",
+          "table": "public.lineage_overview",
+          "columns": [
+            "arc_length_days",
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_overview_n_nights",
+          "def": "CREATE INDEX idx_lineage_overview_n_nights ON public.lineage_overview USING btree (n_nights, lineage_designation)",
+          "table": "public.lineage_overview",
+          "columns": [
+            "n_nights",
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "idx_lineage_overview_median_inter_night_dt_days",
+          "def": "CREATE INDEX idx_lineage_overview_median_inter_night_dt_days ON public.lineage_overview USING btree (median_inter_night_dt_days, lineage_designation)",
+          "table": "public.lineage_overview",
+          "columns": [
+            "median_inter_night_dt_days",
+            "lineage_designation"
+          ]
+        }
+      ],
+      "constraints": [
+        {
+          "name": "lineage_overview_arc_length_days_not_null",
+          "type": "n",
+          "def": "NOT NULL arc_length_days",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "arc_length_days"
+          ]
+        },
+        {
+          "name": "lineage_overview_best_branch_id_not_null",
+          "type": "n",
+          "def": "NOT NULL best_branch_id",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "best_branch_id"
+          ]
+        },
+        {
+          "name": "lineage_overview_class_check",
+          "type": "CHECK",
+          "def": "CHECK ((class = ANY (ARRAY['seed'::text, 'young'::text, 'protected'::text])))",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "class"
+          ]
+        },
+        {
+          "name": "lineage_overview_class_not_null",
+          "type": "n",
+          "def": "NOT NULL class",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "class"
+          ]
+        },
+        {
+          "name": "lineage_overview_cumulative_llr_not_null",
+          "type": "n",
+          "def": "NOT NULL cumulative_llr",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "cumulative_llr"
+          ]
+        },
+        {
+          "name": "lineage_overview_lineage_designation_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_designation",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        },
+        {
+          "name": "lineage_overview_lineage_id_not_null",
+          "type": "n",
+          "def": "NOT NULL lineage_id",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "lineage_id"
+          ]
+        },
+        {
+          "name": "lineage_overview_n_nights_not_null",
+          "type": "n",
+          "def": "NOT NULL n_nights",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "n_nights"
+          ]
+        },
+        {
+          "name": "lineage_overview_n_observations_not_null",
+          "type": "n",
+          "def": "NOT NULL n_observations",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "n_observations"
+          ]
+        },
+        {
+          "name": "lineage_overview_n_real_updates_not_null",
+          "type": "n",
+          "def": "NOT NULL n_real_updates",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "n_real_updates"
+          ]
+        },
+        {
+          "name": "lineage_overview_status_check",
+          "type": "CHECK",
+          "def": "CHECK ((status = ANY (ARRAY['active'::text, 'trashed'::text])))",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "lineage_overview_status_not_null",
+          "type": "n",
+          "def": "NOT NULL status",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "status"
+          ]
+        },
+        {
+          "name": "lineage_overview_well_sampled_nights_not_null",
+          "type": "n",
+          "def": "NOT NULL well_sampled_nights",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "well_sampled_nights"
+          ]
+        },
+        {
+          "name": "lineage_overview_pkey",
+          "type": "PRIMARY KEY",
+          "def": "PRIMARY KEY (lineage_designation)",
+          "table": "public.lineage_overview",
+          "referenced_table": "",
+          "columns": [
+            "lineage_designation"
+          ]
+        }
+      ]
     }
   ],
   "relations": [
@@ -3387,6 +4588,19 @@
       "def": "FOREIGN KEY (branch_id) REFERENCES branches(branch_id)"
     },
     {
+      "table": "public.night_lineage_updates",
+      "columns": [
+        "night_id"
+      ],
+      "cardinality": "zero_or_more",
+      "parent_table": "public.night_summary",
+      "parent_columns": [
+        "night_id"
+      ],
+      "parent_cardinality": "exactly_one",
+      "def": "FOREIGN KEY (night_id) REFERENCES night_summary(night_id) ON DELETE CASCADE"
+    },
+    {
       "table": "public.orbit_fits",
       "columns": [
         "branch_id"
@@ -3438,7 +4652,7 @@
       "parent_columns": [
         "branch_id"
       ],
-      "parent_cardinality": "exactly_one",
+      "parent_cardinality": "zero_or_one",
       "def": "by value, no FK",
       "virtual": true
     },
@@ -3471,9 +4685,17 @@
       "virtual": true
     }
   ],
+  "functions": [
+    {
+      "name": "public.fink_fat_ranked_llr",
+      "return_type": "float8",
+      "arguments": "llr double precision",
+      "type": "FUNCTION"
+    }
+  ],
   "driver": {
     "name": "postgres",
-    "database_version": "PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+    "database_version": "PostgreSQL 19.0 (Debian 19.0-2.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
     "meta": {
       "current_schema": "public",
       "search_paths": [

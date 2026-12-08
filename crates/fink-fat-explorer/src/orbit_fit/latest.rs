@@ -110,6 +110,7 @@ pub async fn get_latest_orbit_fit_result(
     };
 
     Ok(Some(OrbitFitResult {
+        persisted: true,
         branch_id: row.branch_id,
         fit_method: FitMethod::from_column(&row.fit_method),
         reference_epoch: row.reference_epoch,

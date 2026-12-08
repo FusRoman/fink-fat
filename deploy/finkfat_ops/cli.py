@@ -104,6 +104,14 @@ class TunnelTarget(StrEnum):
     """Private web UIs reachable through ``ff-ops tunnel``."""
 
     PGADMIN = "pgadmin"
+    ADMIN = "admin"
+
+    @property
+    def remote_port(self) -> int:
+        """Port of the UI on the explorer's loopback."""
+        if self is TunnelTarget.ADMIN:
+            return ssh_ops.ADMIN_EXPLORER_PORT
+        return ssh_ops.PGADMIN_PORT
 
 
 @dataclass
@@ -1953,30 +1961,40 @@ def logs(
 def tunnel(
     ctx: typer.Context,
     target: Annotated[
-        TunnelTarget, typer.Argument(help="Service to reach (pgadmin).")
+        TunnelTarget, typer.Argument(help="Service to reach: pgadmin or admin (explorer).")
     ] = TunnelTarget.PGADMIN,
-    port: Annotated[int, typer.Option(help="Local port.")] = ssh_ops.PGADMIN_PORT,
+    port: Annotated[
+        int | None, typer.Option(help="Local port (default: the service's own port).")
+    ] = None,
 ) -> None:
     """Forward a private web UI to this machine, until Ctrl-C.
 
-    pgAdmin then answers on http://localhost:5050 (login: the e-mail shown, the
+    pgadmin: pgAdmin answers on http://localhost:5050 (login: the e-mail shown, the
     PGADMIN_PASSWORD of secrets.env). Its Postgres server is the db's private address.
 
-    Example: ff-ops tunnel pgadmin
+    admin: the admin explorer answers on http://localhost:8081, with the actions the
+    public explorer hides (orbit fits saved, cross-matches, ADES export, bulk jobs).
+
+    Examples: ff-ops tunnel pgadmin    ·    ff-ops tunnel admin
     """
     app_ctx: AppContext = ctx.obj
+    local_port = port or target.remote_port
     with _fail_nicely():
         deployment = load_deployment(app_ctx.paths)
         config = _ssh_config(app_ctx, refresh=False)
-        db = deployment.infra.roles.db.fixed_ip
-        console.print(
-            f"{target} on http://localhost:{port} — login {deploy_ops.PGADMIN_EMAIL}; "
-            f"server {db}:{deploy_ops.POSTGRES_PORT}, user {deploy_ops.POSTGRES_USER}. "
-            "Ctrl-C to stop."
-        )
-        # ssh -N -L: no remote command, only the port forwarding, until Ctrl-C. pgAdmin
-        # listens on the explorer's loopback (127.0.0.1:5050), never on a public port.
-        app_ctx.runner.run(ssh_ops.tunnel_command(config, port), check=False)
+        if target is TunnelTarget.ADMIN:
+            detail = "admin explorer"
+        else:
+            db = deployment.infra.roles.db.fixed_ip
+            detail = (
+                f"login {deploy_ops.PGADMIN_EMAIL}; "
+                f"server {db}:{deploy_ops.POSTGRES_PORT}, user {deploy_ops.POSTGRES_USER}"
+            )
+        console.print(f"{target} on http://localhost:{local_port} — {detail}. Ctrl-C to stop.")
+        # ssh -N -L: no remote command, only the port forwarding, until Ctrl-C. pgAdmin and
+        # the admin explorer listen on the explorer's loopback, never on a public port.
+        command = ssh_ops.tunnel_command(config, local_port, target.remote_port)
+        app_ctx.runner.run(command, check=False)
 
 
 # ------------------------------------------------------------------------------ status

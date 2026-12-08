@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use super::query::SubmissionQuery;
 
 /// One lineage ready to hand to `fink-fat submit`: eligible
-/// ([`fink_fat_ades::quality_tier::QualityTier::is_submission_eligible`])
+/// ([`fink_fat_types::QualityTier::is_submission_eligible`])
 /// and not already present in `mpc_submissions`.
 ///
 /// This is a **preview**, not the authoritative gate: `fink-fat submit`'s
@@ -44,6 +44,7 @@ pub struct SubmissionCandidate {
 /// The `mpc_submissions` query failing, as a `ServerFnError`.
 #[server]
 pub async fn get_submission_candidates() -> Result<Vec<SubmissionCandidate>, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::get_pool;
     use crate::homepage::snapshot;
     use std::collections::HashSet;
@@ -194,6 +195,7 @@ async fn fetch_submission_row(
 /// The query failing, or no row with that id existing, as a `ServerFnError`.
 #[server]
 pub async fn get_submission_xml(id: i64) -> Result<String, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::get_pool;
 
     let pool = get_pool().await;
@@ -235,6 +237,7 @@ pub struct SubmissionPage {
 /// Any of the `mpc_submissions` queries failing, as a `ServerFnError`.
 #[server]
 pub async fn list_submissions(query: SubmissionQuery) -> Result<SubmissionPage, ServerFnError> {
+    crate::access::require_admin()?;
     use super::query::{build_where_clause, clamp_page, order_by_clause, SUBMISSIONS_PAGE_SIZE};
     use crate::get_pool;
 
@@ -383,6 +386,7 @@ async fn fetch_wamo_detail(submission_id: &str) -> Result<serde_json::Value, Ser
 /// `ServerFnError`.
 #[server]
 pub async fn refresh_submission_status(id: i64) -> Result<SubmissionRow, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::{get_http_client, get_pool};
     use fink_fat_ades::mpc_submission::{parse_submission_status_page, MPC_SUBMISSION_STATUS_URL};
     use fink_fat_ades::submission_status_api::{

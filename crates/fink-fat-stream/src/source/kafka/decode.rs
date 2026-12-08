@@ -22,7 +22,7 @@ use apache_avro::{Schema, reader::datum::GenericDatumReader, types::Value};
 use thiserror::Error;
 
 use crate::{
-    record::{AlertRecord, mjd_tai_to_utc},
+    record::{AlertRecord, dia_object_id_from_raw, mjd_tai_to_utc},
     source::kafka::AlertLayout,
 };
 
@@ -190,9 +190,19 @@ pub fn decode_alert(
         .or(ingest_mjd)
         .unwrap_or_else(|| mjd_tai_to_utc(midpoint_mjd_tai) + latency);
 
+    // Nullable by schema, and `0` when the source has no `DiaObject`: both
+    // become `None`, rejected later by ingestion, not here (a decoding
+    // failure is logged as a damaged message).
+    let dia_object_id = match get(&fields.dia_object_id) {
+        Ok((value, path)) => Some(as_i64(value, &path)?),
+        Err(DecodeError::NullField(_)) => None,
+        Err(error) => return Err(error),
+    };
+
     let (band, band_path) = get(&fields.band)?;
     Ok(AlertRecord {
         dia_source_id: long(&fields.dia_source_id)?,
+        dia_object_id: dia_object_id_from_raw(dia_object_id),
         visit: long(&fields.visit)?,
         midpoint_mjd_tai,
         ra_deg: double(&fields.ra)?,
@@ -291,6 +301,7 @@ mod tests {
           "type": "record", "name": "diaSource", "namespace": "topLevelRecord",
           "fields": [
             {"name": "diaSourceId", "type": ["long", "null"]},
+            {"name": "diaObjectId", "type": ["long", "null"]},
             {"name": "visit", "type": ["long", "null"]},
             {"name": "midpointMjdTai", "type": ["double", "null"]},
             {"name": "ra", "type": ["double", "null"]},
@@ -314,8 +325,14 @@ mod tests {
 
     /// An alert of [`SCHEMA`], with `visit` replaced by `visit`.
     fn alert(visit: Value, ingest: Value) -> Value {
+        alert_with_object(visit, ingest, some(40_i64))
+    }
+
+    /// [`alert`] with `diaObjectId` replaced by `dia_object_id`.
+    fn alert_with_object(visit: Value, ingest: Value, dia_object_id: Value) -> Value {
         let source = Value::Record(vec![
             ("diaSourceId".into(), some(42_i64)),
+            ("diaObjectId".into(), dia_object_id),
             ("visit".into(), visit),
             ("midpointMjdTai".into(), some(61_356.05_f64)),
             ("ra".into(), some(10.5_f64)),
@@ -355,6 +372,7 @@ mod tests {
         let payload = encode(alert(some(2_026_111_100_106_i64), some(61_356.06_f64)));
         let record = decode(&payload, Some(61_356.07)).unwrap();
         assert_eq!(record.dia_source_id, 42);
+        assert_eq!(record.dia_object_id, Some(40));
         assert_eq!(record.visit, 2_026_111_100_106);
         assert_eq!(record.midpoint_mjd_tai, 61_356.05);
         assert_eq!((record.ra_deg, record.dec_deg), (10.5, -20.25));
@@ -385,6 +403,14 @@ mod tests {
             matches!(&err, DecodeError::NullField(path) if path == "diaSource.visit"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_null_or_zero_dia_object_id_decodes_to_none() {
+        for raw in [null(), some(0_i64)] {
+            let payload = encode(alert_with_object(some(2_026_111_100_106_i64), null(), raw));
+            assert_eq!(decode(&payload, None).unwrap().dia_object_id, None);
+        }
     }
 
     #[test]

@@ -49,15 +49,7 @@ pub fn ApiDocsPage() -> Element {
     let mut category = use_signal(|| ApiCategory::Alerts);
 
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
-            div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
-                Link {
-                    to: crate::Route::Home {},
-                    class: "link link-hover text-sm",
-                    "← Back to home"
-                }
-            }
-
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
             div { class: "max-w-4xl w-full mx-auto flex flex-col gap-6",
                 section { class: "flex flex-col gap-2",
                     h1 { class: "text-3xl font-bold", "REST API" }
@@ -67,11 +59,17 @@ pub fn ApiDocsPage() -> Element {
                          the web interface. All routes live under "
                         code { "/api/v1" }
                         " on the same host and port as this site, return JSON and use standard \
-                         HTTP status codes. No authentication is required for now."
+                         HTTP status codes. It is a public, read-only API: no authentication is \
+                         required, and nothing it does changes the database."
                     }
                     p {
-                        "There is no rate limit yet, but the API shares its server with the web \
-                         interface: avoid tight loops over very large id lists."
+                        "Requests are rate-limited per client address, together with the web \
+                         interface on the same server: a short burst is fine, but a client that \
+                         keeps going too fast gets "
+                        code { "429 Too Many Requests" }
+                        " with a "
+                        code { "Retry-After" }
+                        " header. Prefer the batch route over a loop of single lookups."
                     }
                 }
 
@@ -80,9 +78,11 @@ pub fn ApiDocsPage() -> Element {
                     ul { class: "list-disc pl-6 flex flex-col gap-1",
                         li {
                             b { "Alert" }
-                            " — a single detection. Its identifier is the "
+                            " — a single detection. Alerts are looked up by their "
                             code { "object_id" }
-                            " of the observation — for LSST, the DIA source id (e.g. 313699504971841537)."
+                            ": the object identifier Fink indexes them by — ZTF's objectId, \
+                             LSST's diaObjectId. One object_id can cover several alerts (for \
+                             LSST, usually the alerts of one night)."
                         }
                         li {
                             b { "Lineage" }

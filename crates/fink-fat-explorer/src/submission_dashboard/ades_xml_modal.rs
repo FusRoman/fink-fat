@@ -1,6 +1,7 @@
 //! Modal for inspecting one submission's stored ADES XML — the exact
 //! document that was sent to MPC (`mpc_submissions.xml`). Reuses
-//! `lineage_page::ades_export_modal`'s modal shell/mount convention,
+//! `lineage_page::ades_export_modal`'s modal shell and mount convention
+//! (mounted only while open, keyed by what it shows),
 //! [`crate::clipboard::CopyButton`] and `submission_dashboard::prepare_menu`'s
 //! download closure rather than inventing new mechanics for either.
 //!
@@ -207,23 +208,22 @@ fn xml_span_class(kind: XmlSpanKind) -> &'static str {
 }
 
 /// Modal showing one submission's full ADES XML, with copy/download
-/// actions. **Always mounted** by its parent with `open` as a plain `bool`
-/// prop — the same convention `lineage_page::ades_export_modal::AdesExportModal`
-/// already uses in production, not to be "improved" here: the component
-/// returns `rsx! {}` before declaring any hooks when `!open`, and the parent
-/// flips its own signal back via `on_close`.
+/// actions.
+///
+/// The parent mounts it **only while it is open**, keyed by `id`
+/// (`AdesXmlModal { key: "{id}", .. }`), and unmounts it on `on_close`.
+/// Every opening therefore starts from fresh hooks. The XML is fetched by a
+/// `use_resource` that captures `id` as a plain value: a component kept
+/// mounted across openings would keep serving the first row's XML (a
+/// resource only re-runs when a signal it reads changes), whatever row was
+/// clicked next.
 ///
 /// # Arguments
 /// * `id` — the `mpc_submissions.id` row to show.
 /// * `file_name` — the download filename (see [`ades_file_name`]).
-/// * `open` — whether the modal is visible.
 /// * `on_close` — called when the user dismisses the modal.
 #[component]
-pub fn AdesXmlModal(id: i64, file_name: String, open: bool, on_close: EventHandler<()>) -> Element {
-    if !open {
-        return rsx! {};
-    }
-
+pub fn AdesXmlModal(id: i64, file_name: String, on_close: EventHandler<()>) -> Element {
     let xml_resource = use_resource(move || get_submission_xml(id));
 
     let download_xml = {

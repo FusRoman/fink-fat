@@ -79,9 +79,11 @@ A few principles guide the design:
 | Crate | Path | Role |
 | --- | --- | --- |
 | `fink-fat` | [`src/`](src/) | Main CLI: `track`, `stream`, `convert`, `submit`. |
-| `fink-fat-engine` | [`crates/fink-fat-engine/`](crates/fink-fat-engine/README.md) | Core library: configuration, seeding, space-time bucketing, topocentric Kalman filters, branching / MHT, archive, snapshot. |
-| `fink-fat-ades` | [`crates/fink-fat-ades/`](crates/fink-fat-ades/README.md) | Pure ADES / MPC logic: document building, local `submit.xsd` validation, submission and status API parsing, quality tiers. |
-| `fink-fat-sql` | [`crates/fink-fat-sql/`](crates/fink-fat-sql/README.md) | Postgres sink: table schema (`sql/`), row shapes and `COPY` loaders shared by `convert` and the streaming pipeline. |
+| `fink-fat-engine` | [`crates/fink-fat-engine/`](crates/fink-fat-engine/README.md) | Pure core library (no I/O): configuration schema, seeding, space-time bucketing, topocentric Kalman filters, branching / MHT, archive, snapshot encoding. |
+| `fink-fat-io` | [`crates/fink-fat-io/`](crates/fink-fat-io/README.md) | I/O of the engine: memory-mapped reads and atomic writes of the snapshot, append-only framed logs with torn-tail repair, archive of closed trajectories, configuration file and environment overrides, JPL ephemeris and UT1 download and cache, log files. |
+| `fink-fat-ades` | [`crates/fink-fat-ades/`](crates/fink-fat-ades/README.md) | Pure ADES / MPC logic: document building, local `submit.xsd` validation, submission and status API parsing. |
+| `fink-fat-types` | [`crates/fink-fat-types/`](crates/fink-fat-types/README.md) | Domain types shared by several crates and by the explorer's wasm client (no I/O): lineage class, orbit-fit quality tier. |
+| `fink-fat-sql` | [`crates/fink-fat-sql/`](crates/fink-fat-sql/README.md) | Postgres sink: table schema (`sql/`), row shapes and `COPY` loaders shared by `convert` and the streaming pipeline, read-side query text shared by `submit` and the explorer. |
 | `fink-fat-stream` | [`crates/fink-fat-stream/`](crates/fink-fat-stream/README.md) | Streaming driver library behind `fink-fat stream`: advances the engine visit by visit as Rubin alerts arrive from Fink's Kafka stream or a replayed Parquet dump (visit assembly, night clock, crash-safe night journal, Postgres outbox). |
 | `fink-fat-eval` | [`crates/fink-fat-eval/`](crates/fink-fat-eval/README.md) | Evaluation binaries run against labelled datasets (tracking recall/purity, seeding, KF calibration, MOT contamination). |
 | `fink-fat-explorer` | [`crates/fink-fat-explorer/`](crates/fink-fat-explorer/README.md) | Dioxus fullstack web app on Postgres: population maps, 3D orbits, lineage pages, orbit fitting, cross-matching, MPC submission dashboard. |
@@ -93,7 +95,7 @@ Other notable paths:
 | [`tests/`](tests/) | CLI-level integration tests and small ZTF / LSST night samples. |
 | [`config/engine_config.yaml`](config/engine_config.yaml) | Reference engine configuration (the operating point retained by the ground-truth evaluation). |
 | [`dockerfile`](dockerfile), [`docker-compose.yml`](docker-compose.yml) | The `engine` and `explorer` images (see [Docker images](#docker-images)); for local work, Postgres, pgAdmin, the explorer (`dev` / `prod` profiles) and a test Kafka broker (`kafka` profile). |
-| [`Changelog.md`](Changelog.md) | Release notes. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release notes. |
 | [`deploy/`](deploy/README.md) | `ff-ops`: Python tool that manages the production instance on OpenStack (Heat stacks, VMs, Docker deployments, updates, migrations). |
 | [`katex-header.html`](katex-header.html) | KaTeX header so rustdoc renders the maths. |
 | [`assets/logo/`](assets/logo/README.md) | Fink-FAT logo: SVG files (light, dark, white) and their design notes. |
@@ -173,12 +175,24 @@ fink-fat config check --engine config/engine_config.yaml --stream stream.yaml
 export FINK_FAT_DATABASE_URL=postgres://finkfat:finkfat@localhost:5432/finkfat_test
 fink-fat db status            # applied and pending migrations (--json for scripts); read-only
 fink-fat db migrate           # apply the pending ones now
+fink-fat db resync            # make the stream's next sync rewrite every trajectory row
+fink-fat db adopt-run         # let the stream take the database over from another tracking run
 ```
 
 `config check` uses the loaders of production and contacts nothing. It also lists
 the engine parameters absent from the file, with the default they take (`--json`
 for scripts). `db migrate`
 is optional: `stream`, `convert --format sql` and `submit` migrate when they start.
+`db resync` is a recourse: the stream normally writes only each night's changes
+to the trajectory tables, so the rows of the branches it keeps stay as they were
+first written. Run it when they must be recomputed (an upgrade that changes how a
+column is filled), or when the tables are suspected to diverge from the tracker.
+`db adopt-run` is for a tracker whose storage was started again from scratch (or
+restored from an older snapshot) over a database it already published to: the
+stream refuses to sync such a *tracking run* over the previous one, and logs an
+error naming this command. Once run, the stream's next sync resets the engine
+tables to its run and unlinks the explorer's history (fits, checks,
+submissions) from the previous run's branches.
 
 ### Export results
 
@@ -362,6 +376,7 @@ sed 's|^storage_path:.*|storage_path: ./local_e2e/storage|' \
 
 cat > local_e2e/stream.yaml <<'YAML'
 engine_config: local_e2e/engine_config.yaml
+survey: LSST                      # required; LSST is the only accepted value
 ingest:
   error_model: LSST
 source:
@@ -374,8 +389,15 @@ source:
   # extra: { auto.offset.reset: latest }
 database: {}                      # URL from FINK_FAT_DATABASE_URL
 YAML
+
+./target/release/fink-fat config check \
+  --engine local_e2e/engine_config.yaml --stream local_e2e/stream.yaml
 ```
 
+- `survey` has no default: it is written to `observations.survey`, and the
+  stream refuses to start without it.
+- `config check` validates both files offline (unknown keys, survey, Kafka
+  properties) without contacting the broker or the database.
 - `database: {}` turns the Postgres sink on. Without a `database:` section,
   the stream runs without a database.
 - A new `group_id` starts at the **oldest** retained alert (backlog
@@ -395,7 +417,7 @@ export FINK_FAT_DATABASE_URL=postgres://finkfat:finkfat@localhost:5432/finkfat_t
 
 The first start downloads the JPL ephemeris, the UT1 data and the MPC
 observatory list. With `--logs`, the logs are also written to
-`local_e2e/storage/fink_fat.<date>.log`.
+`local_e2e/storage/fink_fat_stream.<date>.log`.
 
 ### 6. Start the explorer
 
@@ -416,9 +438,9 @@ slower: see the [explorer README](crates/fink-fat-explorer/README.md).
 | Stage | Where to look | Expected |
 | --- | --- | --- |
 | Kafka | stream logs | `caught up with the Kafka stream` once the backlog is consumed |
-| Migrations | `SELECT version, name FROM refinery_schema_history;` | `V1 baseline` |
+| Migrations | `SELECT version, name FROM refinery_schema_history;` | `V1 baseline` … `V5 night_tables` |
 | Alerts → `observations` | `SELECT count(*) FROM observations;` | grows after every batch |
-| Night close → trajectory tables | `SELECT * FROM fink_fat_sync_state;` and `SELECT count(*) FROM branches;` | a new `last_synced_night` at every night close |
+| Night close → trajectory tables | `SELECT * FROM fink_fat_sync_state;` and `SELECT count(*) FROM branches;` | a new `last_synced_night` and `sync_generation` at every night close |
 | Explorer | app-prod logs, homepage | a new `homepage snapshot vN` within a minute of each night close (or **Tools → Refresh**) |
 
 Run the queries with:
@@ -445,8 +467,8 @@ arrives. Until the first close, the homepage is empty.
   exits at once.
 - **Database outage**: `docker compose stop db`, let the stream run (it logs
   the failures and keeps tracking), then `docker compose start db`. The
-  outbox (`sql_outbox.rkyvlog`) catches up with a backoff of up to 15 min. A
-  missed night swap is caught up at the next close or the next start.
+  outbox (`sql_outbox.v2.rkyvlog`) catches up with a backoff of up to 15 min. A
+  missed night sync is caught up at the next close or the next start.
 
 ### 9. Stop and clean up
 
@@ -456,22 +478,41 @@ docker compose --profile prod down   # add -v to also delete the database
 rm -rf local_e2e/storage             # to start the tracker again from scratch
 ```
 
-`UNLOGGED` tables (the trajectory tables and `fink_fat_sync_state`) are
-emptied by Postgres after an unclean shutdown. At its next start, the stream
-sees that the database is behind and publishes its snapshot again.
+Starting the tracker again from scratch while keeping the database is a new
+tracking run: its syncs are refused until `fink-fat db adopt-run` (see
+[Check a configuration, inspect the database schema](#check-a-configuration-inspect-the-database-schema) above).
+
+Every table is WAL-logged: an unclean shutdown of Postgres loses no committed
+sync. If the trajectory tables are ever suspected to diverge from the
+tracker's state, `fink-fat db resync` makes the stream rewrite them at its
+next night close or start.
 
 ### Without Fink access: Kafka integration tests
 
 The `kafka` Compose profile starts a local Redpanda broker. The integration
 tests use it to check the Kafka source against a replay (several partitions,
-resume at the committed offsets, real Fink alerts), and `tests/stream_sql.rs`
-checks the Postgres sink:
+resume at the committed offsets, real Fink alerts) and, with the `db`
+service, the whole chain from Kafka to the database. `tests/stream_sql.rs`
+checks the Postgres sink and the nightly sync, and `tests/sync_readers.rs`
+checks that explorer readers never see a half-applied sync nor block one:
 
 ```bash
 docker compose up -d db
 docker compose --profile kafka up -d kafka
 KAFKA_BOOTSTRAP=localhost:19092 cargo test -p fink-fat --test stream_kafka
-cargo test -p fink-fat --test stream_sql
+cargo test -p fink-fat --test stream_sql --test sync_readers
+```
+
+`tests/sync_bench.rs` measures the duration and WAL volume of a delta, a
+full rewrite and a `convert`, night by night. It is ignored by default, and
+replays `tests/data` unless `FINK_FAT_SYNC_BENCH_DATA` names other
+observations (a directory of `night_id_<n>.parquet`, or one parquet in the
+`track` input format), with `FINK_FAT_SYNC_BENCH_CONFIG` as their engine
+configuration and `FINK_FAT_SYNC_BENCH_NIGHTS` as a night limit:
+
+```bash
+FINK_FAT_SYNC_BENCH_DATA=/path/to/nights FINK_FAT_SYNC_BENCH_CONFIG=/path/to/config.yaml \
+  cargo test --release -p fink-fat --test sync_bench -- --ignored --nocapture
 ```
 
 ## Documentation

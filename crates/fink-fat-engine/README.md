@@ -11,10 +11,11 @@ multi-night candidate trajectories of Solar System objects. The approach is
 - branches compete through a log-likelihood ratio against the local alert
   density.
 
-Its I/O is limited to reading the YAML configuration, reading and writing its
-snapshot and archive files, and loading the JPL ephemeris and UT1 data when a
-`KalmanContext` is built. The CLI (`fink-fat`), the evaluation tools (`fink-fat-eval`)
-and the web explorer (`fink-fat-explorer`) all sit on top of it. See the
+The engine is a pure library: it does no I/O (see [Purity](#purity)). Files,
+network, environment variables and the clock are handled by
+[`fink-fat-io`](../fink-fat-io/README.md). The CLI (`fink-fat`), the
+evaluation tools (`fink-fat-eval`) and the web explorer (`fink-fat-explorer`)
+all sit on top of both. See the
 [workspace README](../../README.md) for how to run the pipeline.
 
 > Mathematical notation below follows the code. The rustdoc of each module
@@ -35,11 +36,12 @@ and the web explorer (`fink-fat-explorer`) all sit on top of it. See the
 9. [Night-to-night multi-hypothesis tracking](#night-to-night-multi-hypothesis-tracking)
 10. [Fragment linkage](#fragment-linkage)
 11. [Persistence](#persistence)
-12. [Configuration](#configuration)
-13. [Logging](#logging)
-14. [Parallelism and determinism](#parallelism-and-determinism)
-15. [Module map](#module-map)
-16. [Status and known limitations](#status-and-known-limitations)
+12. [Purity](#purity)
+13. [Configuration](#configuration)
+14. [Logging](#logging)
+15. [Parallelism and determinism](#parallelism-and-determinism)
+16. [Module map](#module-map)
+17. [Status and known limitations](#status-and-known-limitations)
 
 ---
 
@@ -209,7 +211,7 @@ phase is simply skipped.
                 ▼                            │
        N-scan pruning (once per night)       │
                 ▼                            │
-       stale-lineage purge → archive         │
+  stale-lineage purge → archive / trash      │
                 ▼                            ▼
        unclaimed observations ──► tracklet linker ──► new KF banks
                 │                                         │
@@ -358,9 +360,10 @@ $\mathbf r = \mathbf r_\mathrm{obs} + \rho\hat{\mathbf u}$ and
 $\mathbf v = \mathbf v_\mathrm{obs} + \dot\rho\hat{\mathbf u} + \rho\dot{\hat{\mathbf u}}$
 (`conversion.rs`, with the analytic 6×6 Jacobian).
 
-**Observer.** The `KalmanContext` loads the JPL ephemeris (default
+**Observer.** The `KalmanContext` holds the JPL ephemeris (default
 `naif:DE440`, with the main-belt asteroid perturbers) and the UT1 / EOP data
-at start-up; the UT1 data is downloaded from JPL (network access required). For each observation it gives the observer's heliocentric state,
+(`EphemState`). Both are loaded at start-up by `fink-fat-io`, which downloads
+them from the JPL and caches them. For each observation it gives the observer's heliocentric state,
 built through `outfit`'s observer cache (`observer_state.rs`).
 
 **Prediction** (`propagate.rs`):
@@ -542,10 +545,31 @@ lineage is processed in parallel:
   stale when its best branch has not had a real update for
   `max_lineage_lifetime_nights` and its LLR is below `stale_llr_floor`, or,
   whatever its LLR, after `hard_stale_nights`. A purged lineage is not lost:
-  its best branch becomes an `ArchivedTrajectory` if it has at least
+  its best branch (`branching::best_branch`: highest `cumulative_llr`, a
+  non-finite value counted as 0, lowest `branch_id` on a tie — the rule the
+  database and the explorer apply too) becomes an `ArchivedTrajectory` if it has at least
   `archive_min_real_updates` real updates. Stopping the propagation of a
   coasting lineage (whose error box keeps growing and mis-associating) and
   keeping its reconstruction are two separate concerns.
+- **Trash** (`branching::lifecycle`): a stale lineage that is **protected**
+  (at least `protected_min_real_updates` real updates over at least
+  `protected_min_nights` nights, section `lifecycle`) is neither archived nor
+  discarded. Its best protected branch, bank included, goes to
+  `BranchCollection::trashed`, persisted with the snapshot and published with
+  the live branches. Only an admin command takes it out
+  (`NightSession::apply_admin_commands`, before the night's first visit):
+  `Delete` archives it, `Reactivate` puts it back in the live set with its
+  staleness age counted from the reactivation (`Branch::staleness_origin`),
+  so it goes back to the trash if it goes stale again. Applied commands stay
+  in `BranchCollection::pending_command_outcomes` until the database records
+  them, and are never applied twice.
+- **Night report** (`branching::night_report`): the close also reports
+  what the night did — visits, lineages with a real update that night
+  (extended, or seeded by its discovery), lineages trashed, lineages
+  reactivated — in `BranchCollection::last_night_report` (not persisted).
+  A caller publishing to a database (the stream) adds its alert counts and
+  moves it to `BranchCollection::pending_night_reports`, persisted until a
+  sync writes it.
 
 ### 4. Discovery
 
@@ -583,20 +607,49 @@ Components larger than `max_component_size` (default 8) are dissolved.
 
 | File (under `storage_path`) | Content |
 | --- | --- |
-| `branch_collection.rkyv` | `BranchCollectionSnapshot`: the live branches, `current_step` and last night's consumed-then-pruned IDs. Serialised with rkyv and loaded via `mmap`. The CLI writes a `.tmp` file, then renames it. |
-| `archived_trajectories.rkyvlog` | Append-only log. Each record is a little-endian `u64` length followed by an rkyv `Vec<ArchivedTrajectory>` (one batch per night). A truncated tail is ignored on read. A corrupt complete record is an error. |
+| `branch_collection.rkyv` | A 16-byte header (magic `FFATSNAP`, format version, padding), then the rkyv `BranchCollectionSnapshot`: the live branches, `current_step`, last night's consumed-then-pruned IDs, the ID counters, the last closed night, the `RunId` of the tracking run (the namespace of those IDs), the trashed lineages, the outcomes of admin commands not yet recorded by the database, and the night reports not yet written to it. A file without the header, or of another format version, is refused: there is no upgrade, a layout change bumps `SNAPSHOT_VERSION` and the run starts again from scratch. Encoded by `encode_snapshot_into`, decoded by `decode_snapshot`. |
+| `archived_trajectories.rkyvlog` | Append-only `framed_log`. Each frame is a little-endian `u64` length followed by an rkyv `Vec<ArchivedTrajectory>` (one batch per night). A truncated last frame is ignored on read. A corrupt complete frame is an error. |
+
+The engine only converts between these formats and bytes. Reading and writing
+the files (memory map, atomic replacement of the snapshot, repair of a torn
+log tail) is done by [`fink-fat-io`](../fink-fat-io/README.md).
 
 The `KalmanContext` (ephemeris, UT1) and the configuration are not
 persisted. They are rebuilt at start-up, so a snapshot can be resumed with a
 new configuration.
 
+## Purity
+
+The engine opens no file, makes no network call, reads neither the process
+environment nor the clock, and never sleeps. What it needs from outside is
+passed in already loaded:
+
+| Input | Engine side (pure) | Loaded by `fink-fat-io` |
+| --- | --- | --- |
+| Snapshot, archive, framed logs | `encode_snapshot_into`, `decode_snapshot`, `framed_log` | `snapshot`, `archive`, `framed_file` |
+| Configuration | `EngineConfig::from_yaml_and_env(yaml, env_pairs)` | `config::load_engine_config(path)` |
+| JPL ephemeris | `EphemState::new(jpl, ut1)`, `KalmanContextConfig::build(ephem_state)` | `ephem::load_jpl`, `ephem::build_kalman_context` |
+| UT1 data | `ut1::parse(text)`, `ut1::Freshness::of(age)` | `ut1::load(version)` (download, cache, retries) |
+| Logging | events, `logging::filter::filter_directive` | `logging::init_subscriber` (terminal, rotated files) |
+
+`crates/fink-fat-engine/clippy.toml` lists the standard-library calls that
+would break this rule (`std::fs`, `std::env::var*`, `SystemTime::now`,
+`thread::sleep`, `std::net`). `cargo clippy` reports them as warnings
+(`disallowed_methods`, `disallowed_types`).
+
+`outfit` is still built with its ephemeris-download code (the `ephem-anise`
+feature also provides the SPK reader the engine queries), but the engine
+never calls it: only `fink-fat-io` resolves the kernels.
+
 ## Configuration
 
-`engine_config::EngineConfig` is loaded from YAML by
-`EngineConfig::load_engine_config_validated`:
+`engine_config::EngineConfig` is built from YAML by
+`EngineConfig::from_yaml_and_env` (or `from_yaml_str`, without environment).
+Binaries go through `fink_fat_io::config::load_engine_config(path)`, which
+reads the file and the process environment and calls it:
 
-1. **Load / merge**: the YAML file, then environment variables prefixed with
-   `FINK_FAT__` (`__` separates nesting levels, e.g.
+1. **Parse / merge**: the YAML text, then the environment variables prefixed
+   with `FINK_FAT__` (`__` separates nesting levels, e.g.
    `FINK_FAT__KFBANK_CONFIG__GATE_CHI2`). Environment values win.
 2. **Deserialise**: every struct is `#[serde(default, deny_unknown_fields)]`.
    Missing keys take Rust defaults and unknown keys are typos, reported as
@@ -615,6 +668,7 @@ new configuration.
 | `seeding_grid_config` | `GridConfig` | ρ / ρ̇ grid bounds and resolution, populations, covariance floors. |
 | `advance_params` | `NightAdvanceParams` | Visits, prefilter, search region (`top_k`, `radius_strategy`, cones), candidate filters, `branch_cap`, `n_scan`, stale / archive policy, photometric model (`limiting_magnitude`, `completeness_width_mag`, `photometric_sigma_mag`). |
 | `merge_params` | `MergeParams` | Fragment linkage thresholds. |
+| `lifecycle` | `LifecycleConfig` | Protected lineages, trashed instead of dropped when stale: `protected_min_real_updates` (6), `protected_min_nights` (2). |
 | `healpix_depth` | `u8` | Spatial index depth (default 8, ≈ 13.7′ cells). |
 | `storage_path` | path | Snapshot, archive and log directory (default `./storage`). |
 | `log_level`, `log_targets`, `log_retention_days` | | Logging (used by the CLI). |
@@ -643,9 +697,11 @@ Each module defines a typed event enum with an `emit()` method on its own
 `orchestrate`, `propagation`, `pruning`, `seed_grid`, `seeding`,
 `spacetime_bucket`, `update`, `visit`.
 
-The engine's own code only emits events. The `logging::subscriber` module
-provides the subscriber installation that the binaries (`fink-fat track`,
-`fink-fat stream`) call; a library user installs its own.
+The engine's own code only emits events. `logging::filter` builds the
+`EnvFilter` directive from the configuration and the `--log-target`
+overrides; `fink_fat_io::logging::init_subscriber` installs the subscriber
+(terminal and daily-rotated files) that the binaries (`fink-fat track`,
+`fink-fat stream`) use. A library user installs its own.
 
 ## Parallelism and determinism
 
@@ -664,7 +720,7 @@ always uses `f64::total_cmp`.
 ```text
 src/
 ├── engine_config/        YAML schema, units, validation
-│   ├── main_config.rs    EngineConfig (root), load + validate
+│   ├── main_config.rs    EngineConfig (root), parse + validate
 │   ├── pair_config.rs, triplet_config.rs
 │   ├── kalman_context.rs, single_kalman_config.rs
 │   ├── kf_bank_config.rs, hypothesis_cap.rs
@@ -678,14 +734,15 @@ src/
 ├── spacetime_bucket/     (HEALPix cell, time bin) index, clutter density
 ├── topocentric_kf/
 │   ├── conversion.rs, observer_state.rs, pairs_state.rs, constants.rs
+│   ├── ut1.rs            EOP2 parsing, freshness policy of a kept copy
 │   ├── single_kalman/    KFState: init, propagate (Kepler + light time), update
 │   ├── kalman_bank/      KFBank, hypotheses, seed grid, from_seeds, logging,
 │   │                     ellipse_region_finder/ (search region, radius strategy, top-k)
 │   └── branching/        MHT: visit, night_session, orchestrate, candidate
 │                         search / filters, LLR, detection probability,
 │                         pruning, discovery, archive, merge, BranchCollection
-├── logging/              LogTarget trait, target registry, subscriber
-├── framed_log.rs         append-only length-prefixed rkyv logs (archive)
+├── logging/              LogTarget trait, target registry, filter directive
+├── framed_log.rs         encoding of append-only length-prefixed rkyv logs
 └── error.rs              EngineError and shared error types
 ```
 
@@ -710,6 +767,7 @@ RUST_TEST_THREADS=1 RAYON_NUM_THREADS=2 cargo test -p fink-fat-engine   # as in 
 ```
 
 Unit tests and `proptest` property tests live next to the code. Anything that
-holds a `KFBank` needs a live `KalmanContext` (network-loaded ephemeris), so
+holds a `KFBank` needs a live `KalmanContext` (ephemeris loaded by
+`fink-fat-io`, from the network on first use), so
 end-to-end tracking is tested at the workspace level (`tests/`) and through
 `fink-fat-eval`.

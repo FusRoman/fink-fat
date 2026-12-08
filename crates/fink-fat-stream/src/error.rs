@@ -1,9 +1,7 @@
 //! Error type of the streaming driver.
 
 use camino::Utf8PathBuf;
-use fink_fat_engine::{
-    engine_config::error::ConfigError, error::EngineError, logging::subscriber::LogInitError,
-};
+use fink_fat_engine::{engine_config::error::ConfigError, error::EngineError};
 use photom::{
     io::lsst_alert::LsstAlertError,
     observation_dataset::{ObsDatasetError, ObsId},
@@ -44,9 +42,14 @@ pub enum StreamError {
     #[error(transparent)]
     Polars(#[from] PolarsError),
 
-    /// Filesystem error (journal, archive log, storage directory).
+    /// Filesystem error (storage directory, legacy logs).
     #[error(transparent)]
     Io(#[from] std::io::Error),
+
+    /// The engine's state files (snapshot, archive log) or the driver's own
+    /// logs (journal, SQL outbox) could not be read or written.
+    #[error(transparent)]
+    File(#[from] fink_fat_io::IoError),
 
     /// The stream configuration file could not be read or parsed.
     #[error("stream configuration {path}: {message}")]
@@ -63,9 +66,19 @@ pub enum StreamError {
     #[error("alert source: {0}")]
     Source(String),
 
-    /// The logging subscriber could not be installed.
-    #[error(transparent)]
-    Logging(#[from] LogInitError),
+    /// A log written by an older driver, in a format this one cannot read,
+    /// still holds entries (see [`crate::log_format`]).
+    #[error(
+        "{legacy} was written by an older fink-fat-stream in a format this version cannot \
+         read, and is not empty. Finish it with the version that wrote it (close the night / \
+         flush the outbox), then delete it; this version writes {current}"
+    )]
+    LegacyLog {
+        /// The legacy log.
+        legacy: Utf8PathBuf,
+        /// The current-format log it is the predecessor of.
+        current: Utf8PathBuf,
+    },
 }
 
 /// `Result` with [`StreamError`].

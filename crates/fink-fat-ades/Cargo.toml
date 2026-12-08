@@ -1,6 +1,6 @@
 [package]
 name = "fink-fat-ades"
-description = "Pure ADES/MPC domain logic (document building, local schema validation, submission request/response parsing, submission-quality tiering) shared by the fink-fat CLI and fink-fat-explorer."
+description = "Pure ADES/MPC domain logic (document building, local schema validation, submission request/response parsing, submission-quality query text) shared by the fink-fat CLI and fink-fat-explorer."
 readme = "README.md"
 edition.workspace = true
 version.workspace = true
@@ -18,4 +18,9 @@ serde_yaml = { workspace = true }
 thiserror = { workspace = true }
 quick-xml = { version = "0.37", features = ["serialize"] }
 hifitime = { version = "4.3", default-features = false, features = ["std"] }
-chrono = { workspace = true, features = ["serde"] }
+# Only for `survey::Survey`, journaled inside `fink-fat-sql`'s
+# `ObservationRow` by the streaming pipeline's SQL outbox.
+rkyv = { workspace = true, features = ["pointer_width_64"], optional = true }
+
+[features]
+rkyv = ["dep:rkyv"]

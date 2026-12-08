@@ -89,6 +89,9 @@ services:
       - db
     environment:
       DATABASE_URL: postgres://finkfat:finkfat@db:5432/finkfat_test
+      # Every action enabled locally; `EXPLORER_ACCESS=public docker compose ...`
+      # shows the read-only explorer instead.
+      EXPLORER_ACCESS: ${EXPLORER_ACCESS:-admin}
 
   app-prod:
     profiles: ["prod"]
@@ -120,6 +123,9 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgres://finkfat:finkfat@db:5432/finkfat_test
+      # Every action enabled locally; `EXPLORER_ACCESS=public docker compose ...`
+      # shows the read-only explorer instead.
+      EXPLORER_ACCESS: ${EXPLORER_ACCESS:-admin}
 
 volumes:
   db-data:

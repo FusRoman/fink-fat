@@ -23,12 +23,15 @@ pub enum ObsErrorModelChoice {
 }
 
 impl ObsErrorModelChoice {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Self::Fcct14 => "FCCT14 (Farnocchia et al. 2014)",
-            Self::Cbm10 => "CBM10 (Chesley, Baer & Monet 2010)",
-            Self::Vfcc17 => "VFCC17 (Vereš et al. 2017)",
-            Self::Lsst => "LSST (empirical Rubin/X05, Fink diaSource-derived)",
+            Self::Fcct14 => "FCCT14 (Farnocchia et al. 2014)".to_string(),
+            Self::Cbm10 => "CBM10 (Chesley, Baer & Monet 2010)".to_string(),
+            Self::Vfcc17 => "VFCC17 (Vereš et al. 2017)".to_string(),
+            Self::Lsst => format!(
+                "LSST (empirical Rubin/{}, Fink diaSource-derived)",
+                crate::survey::Survey::Lsst.mpc_code()
+            ),
         }
     }
 }
@@ -287,37 +290,6 @@ impl Default for OrbitFitParams {
         }
     }
 }
-
-/// Minimum number of selected observations to attempt a fit — a differential
-/// correction of 6 free elements needs at least 3 optical observations (6
-/// scalar measurements).
-pub const MIN_OBSERVATIONS: usize = 3;
-
-/// Minimum time baseline (days) across the selected observations. Below
-/// this, the arc is too short for the correction to reliably constrain all
-/// six elements — `outfit` would likely reject it anyway, but this lets the
-/// UI warn before the round trip.
-pub const MIN_BASELINE_DAYS: f64 = 0.25;
-
-/// Every branch the bulk orbit fit would attempt right now: at least
-/// [`MIN_OBSERVATIONS`] observations spanning at least [`MIN_BASELINE_DAYS`].
-/// Shared verbatim between `bulk_orbit_fit::run` (which fits these branches)
-/// and the homepage snapshot (which needs the same set to tell a branch that
-/// was never *eligible* for a fit apart from one that simply hasn't been
-/// picked up by a bulk fit run yet) — a single copy of the predicate keeps
-/// the two from drifting apart. Bind `$1 = MIN_OBSERVATIONS as i64`,
-/// `$2 = MIN_BASELINE_DAYS`.
-///
-/// `n_observations` and `arc_length_days` are precomputed by `fink-fat
-/// convert` from the branch's matched observations (`COUNT(*)` and
-/// `max(mjd_tt) - min(mjd_tt)` over `branch_observations ⋈ observations`),
-/// so this is a plain scan of `branches` rather than an aggregate over the
-/// two largest observation tables.
-pub const ELIGIBLE_BRANCH_QUERY: &str = "
-    SELECT branch_id, lineage_designation
-    FROM branches
-    WHERE n_observations >= $1 AND arc_length_days >= $2
-";
 
 /// Base seed of the per-branch RNG that drives the Gauss IOD's Monte-Carlo
 /// noise realizations (`super::fit::branch_rng`).

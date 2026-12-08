@@ -131,20 +131,30 @@ pub enum EngineError {
         last_closed: NightId,
     },
 
-    /// The branch-collection snapshot on disk is unreadable.
+    /// A branch-collection snapshot failed to encode or decode.
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
+
+    /// A frame of an append-only log failed to encode or decode.
+    #[error(transparent)]
+    Frame(#[from] FrameError),
 }
 
-/// Failure to read or write a branch-collection snapshot (see
-/// [`BranchCollection::save_snapshot_to_disk`](crate::topocentric_kf::branching::BranchCollection::save_snapshot_to_disk)).
+/// Failure to encode or decode a branch-collection snapshot (see
+/// [`encode_snapshot_into`](crate::topocentric_kf::branching::encode_snapshot_into)
+/// and [`decode_snapshot`](crate::topocentric_kf::branching::decode_snapshot)).
 #[derive(Debug, Error)]
 pub enum SnapshotError {
+    /// The file does not start with the snapshot magic.
+    #[error("not a fink-fat snapshot (no FFATSNAP header)")]
+    NotASnapshot,
+
     /// The file starts with the snapshot magic but is shorter than the header.
     #[error("snapshot header is truncated")]
     TruncatedHeader,
 
-    /// The header carries a format version this build cannot read.
+    /// The header carries another format version than this build's: the
+    /// snapshot was written by another fink-fat version (no upgrade exists).
     #[error("unsupported snapshot format version {0}")]
     UnsupportedVersion(u32),
 
@@ -155,6 +165,29 @@ pub enum SnapshotError {
     /// The rkyv payload failed validation or deserialization.
     #[error("snapshot decoding failed: {0}")]
     Decode(String),
+
+    /// The writer the snapshot is encoded into failed.
+    #[error("snapshot write failed: {0}")]
+    Write(#[source] io::Error),
+}
+
+/// Failure to encode or decode one frame of an append-only log (see
+/// [`framed_log`](crate::framed_log)).
+#[derive(Debug, Error)]
+pub enum FrameError {
+    /// The value failed to serialize.
+    #[error("frame encoding failed: {0}")]
+    Encode(String),
+
+    /// A complete frame failed rkyv validation: the log is corrupt (a torn
+    /// tail is not an error).
+    #[error("corrupt frame at byte {offset}: {message}")]
+    Decode {
+        /// Byte offset of the frame's length prefix in its log.
+        offset: u64,
+        /// rkyv's description of the failure.
+        message: String,
+    },
 }
 
 #[derive(Debug, Error)]

@@ -8,14 +8,19 @@ use plotly::{
     Plot, Scatter,
 };
 
+use crate::help_popover::HelpPopover;
 use crate::homepage::family::DynamicalFamily;
+use crate::homepage::lineage_class::{
+    ClassReferenceList, LineageClass, HIDDEN_BY_DEFAULT, LEGEND_ORDER,
+};
 use crate::homepage::population_plot_glossary::PopulationPlotGlossary;
 #[cfg(target_arch = "wasm32")]
 use crate::homepage::quality_tier::marker_for;
 use crate::homepage::quality_tier::QualityTier;
+use crate::homepage::scope::PopulationScope;
 use crate::homepage::series_wire::SeriesWireError;
 #[cfg(target_arch = "wasm32")]
-use crate::homepage::series_wire::{decode_series, POPULATION_SERIES_PATH};
+use crate::homepage::series_wire::{decode_series, population_series_path};
 
 // plotly.rs 0.14 only wraps plotly.js's `newPlot`/`react` functions, not its
 // event API, so subscribing to `plotly_click` (to jump to the clicked
@@ -85,12 +90,44 @@ pub type PopulationSeries = Result<Option<Vec<PlotSeries>>, SeriesLoadError>;
 /// How often to re-check whether the homepage snapshot has finished building.
 const WARMUP_POLL_MS: u64 = 1000;
 
-/// Fetches and decodes the population series from
-/// [`POPULATION_SERIES_PATH`].
+/// Fetches and decodes the population series of the classes shown, within
+/// one scope.
+///
+/// # Arguments
+/// * `scope` — every lineage, or only those of the latest night.
+/// * `shown` — the classes to fetch, in the order their series are
+///   concatenated.
+///
+/// # Return
+/// `Ok(None)` while the snapshot is still building, `Ok(Some(_))` with the
+/// series of every class in `shown` once ready (empty if `shown` is).
+///
+/// # Errors
+/// The first [`SeriesLoadError`] of [`fetch_class_series`].
+async fn fetch_population_series(
+    scope: PopulationScope,
+    shown: Vec<LineageClass>,
+) -> PopulationSeries {
+    let mut series = Vec::new();
+    for class in shown {
+        match fetch_class_series(scope, class).await? {
+            Some(class_series) => series.extend(class_series),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(series))
+}
+
+/// Fetches and decodes the population series of one lineage class within
+/// one scope from [`population_series_path`].
 ///
 /// A plain `fetch` GET rather than a server function so the browser's HTTP
 /// cache applies: the route answers with an `ETag`, and an unchanged
 /// snapshot is revalidated with a `304` instead of being downloaded again.
+///
+/// # Arguments
+/// * `scope` — the population scope.
+/// * `class` — the class to fetch.
 ///
 /// # Return
 /// `Ok(None)` while the snapshot is still building (`503`), `Ok(Some(_))`
@@ -100,7 +137,7 @@ const WARMUP_POLL_MS: u64 = 1000;
 /// [`SeriesLoadError`] on a network failure, any other non-success status, or
 /// an undecodable payload.
 #[cfg(target_arch = "wasm32")]
-async fn fetch_population_series() -> PopulationSeries {
+async fn fetch_class_series(scope: PopulationScope, class: LineageClass) -> PopulationSeries {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
@@ -108,11 +145,12 @@ async fn fetch_population_series() -> PopulationSeries {
 
     let window =
         web_sys::window().ok_or_else(|| SeriesLoadError::Fetch("no window".to_string()))?;
-    let response: web_sys::Response = JsFuture::from(window.fetch_with_str(POPULATION_SERIES_PATH))
-        .await
-        .map_err(js_error)?
-        .dyn_into()
-        .map_err(js_error)?;
+    let response: web_sys::Response =
+        JsFuture::from(window.fetch_with_str(&population_series_path(scope, class)))
+            .await
+            .map_err(js_error)?
+            .dyn_into()
+            .map_err(js_error)?;
 
     match response.status() {
         503 => return Ok(None),
@@ -131,28 +169,53 @@ async fn fetch_population_series() -> PopulationSeries {
 /// data (only the wasm client fetches it), so this never resolves and the
 /// resource stays in its initial loading state during SSR.
 #[cfg(not(target_arch = "wasm32"))]
-async fn fetch_population_series() -> PopulationSeries {
+async fn fetch_class_series(_scope: PopulationScope, _class: LineageClass) -> PopulationSeries {
     std::future::pending().await
 }
 
-/// The population's per-(family, tier) series, kept alive independently of
-/// the (a, e) plot itself: [`PopulationLegendBar`] needs this data even when
-/// `DynamicPopPlot` isn't the active homepage view, since the legend now
-/// stays visible across all 3 views. `Home()` calls this once and hands the
-/// resulting resource to both.
+/// The classes not in `hidden`, in [`LEGEND_ORDER`].
+///
+/// # Arguments
+/// * `hidden` — the classes the user turned off.
+///
+/// # Return
+/// The classes to fetch and show.
+pub fn shown_classes(hidden: &HashSet<LineageClass>) -> Vec<LineageClass> {
+    LEGEND_ORDER
+        .into_iter()
+        .filter(|class| !hidden.contains(class))
+        .collect()
+}
+
+/// The population's per-(family, tier) series of the shown lineage classes,
+/// kept alive independently of the (a, e) plot itself: [`PopulationLegendBar`]
+/// needs this data even when `DynamicPopPlot` isn't the active homepage view,
+/// since the legend stays visible across all 3 views. `Home()` calls this
+/// once and hands the resulting resource to both.
 ///
 /// # Arguments
 /// * `refresh_token` — bumped after a snapshot rebuild lands; restarts the
 ///   fetch against the new snapshot.
+/// * `hidden_classes` — the classes the user turned off: not fetched at all,
+///   so that hiding seeds and young lineages (the default) also spares their
+///   download. Toggling one refetches; the classes already loaded are only
+///   revalidated (`304`) thanks to their `ETag`.
+/// * `scope` — every lineage, or only those of the latest night: each scope
+///   has its own payloads, so switching refetches (and revalidates on the
+///   way back).
 ///
 /// # Return
 /// The raw fetch resource: `Ok(None)` while the snapshot is still building
 /// (this function polls for it internally), `Ok(Some(series))` once ready,
 /// `Err` on a transport or decoding failure.
-pub fn use_population_series(refresh_token: Signal<u64>) -> Resource<PopulationSeries> {
+pub fn use_population_series(
+    refresh_token: Signal<u64>,
+    hidden_classes: Signal<HashSet<LineageClass>>,
+    scope: Signal<PopulationScope>,
+) -> Resource<PopulationSeries> {
     let mut orbital_data = use_resource(move || async move {
         let _ = refresh_token();
-        fetch_population_series().await
+        fetch_population_series(scope(), shown_classes(&hidden_classes())).await
     });
 
     // `Ok(None)` means the snapshot is still building — poll for it.
@@ -185,11 +248,14 @@ pub fn DynamicPopPlot(
 
     // Only the wasm build ever draws a plot from this, so — like `drawn`
     // above — this is only created there; target arch is fixed at compile
-    // time, so hook order stays consistent within a given build.
+    // time, so hook order stays consistent within a given build. `None`
+    // until the series are loaded; `Some` of an empty list when every
+    // lineage class is hidden, which is still drawn (as an empty plot) so
+    // the previously shown points go away.
     #[cfg(target_arch = "wasm32")]
     let series = use_memo(move || match &*orbital_data.read() {
-        Some(Ok(Some(series))) => series.clone(),
-        _ => Vec::new(),
+        Some(Ok(Some(series))) => Some(series.clone()),
+        _ => None,
     });
 
     // Deliberately does *not* read `hidden_families`: doing so would re-render
@@ -229,9 +295,9 @@ pub fn DynamicPopPlot(
                 // the borrow must be released before `spawn`.
                 let plot = {
                     let series = series.read();
-                    if series.is_empty() {
+                    let Some(series) = series.as_ref() else {
                         return;
-                    }
+                    };
 
                     let mut plot = Plot::new();
                     // Every (family, tier) pair is always emitted as a trace;
@@ -355,18 +421,61 @@ pub fn DynamicPopPlot(
     }
 }
 
-/// The legend row shown between the navbar and the active homepage view: one
-/// clickable chip per dynamical family plus one per quality tier, driving
-/// `hidden_families`/`hidden_tiers` — which the (a, e) plot's traces and the
-/// lineage table's query both read. Kept alive independently of which view
-/// is active by taking the shared [`use_population_series`] resource rather
-/// than fetching its own copy.
+/// Number of points (branches) of each lineage class within one scope of
+/// the served snapshot, in [`LEGEND_ORDER`] — what the class legend counts,
+/// including the classes the client does not download.
+///
+/// # Arguments
+/// * `scope` — every lineage, or only those of the latest night.
+///
+/// # Return
+/// `None` while the snapshot is still building.
+#[server]
+pub async fn get_class_counts(
+    scope: PopulationScope,
+) -> Result<Option<Vec<(LineageClass, u64)>>, ServerFnError> {
+    Ok(crate::homepage::snapshot::snapshot().map(|snap| {
+        LEGEND_ORDER
+            .into_iter()
+            .map(|class| (class, snap.series(scope, class).n_points))
+            .collect()
+    }))
+}
+
+/// The legend rows shown between the navbar and the active homepage view: one
+/// clickable chip per dynamical family, per quality tier and per lineage
+/// class, driving `hidden_families`/`hidden_tiers`/`hidden_classes` — which
+/// the (a, e) plot, the 3D view (class only) and the lineage table all read.
+/// Kept alive independently of which view is active by taking the shared
+/// [`use_population_series`] resource rather than fetching its own copy. The
+/// family and tier rows count the points of the classes shown; the class row
+/// counts every class, from [`get_class_counts`]. All three count within the
+/// population scope (`scope`) only.
 #[component]
 pub fn PopulationLegendBar(
     orbital_data: Resource<PopulationSeries>,
     hidden_families: Signal<HashSet<DynamicalFamily>>,
     hidden_tiers: Signal<HashSet<QualityTier>>,
+    hidden_classes: Signal<HashSet<LineageClass>>,
+    scope: Signal<PopulationScope>,
+    refresh_token: Signal<u64>,
 ) -> Element {
+    let mut class_counts = use_resource(move || async move {
+        let _ = refresh_token();
+        get_class_counts(scope()).await
+    });
+
+    // `Ok(None)` means the snapshot is still building — poll for it.
+    use_effect(move || {
+        let warming = matches!(&*class_counts.read(), Some(Ok(None)));
+        if warming {
+            spawn(async move {
+                crate::sleep_ms(WARMUP_POLL_MS).await;
+                class_counts.restart();
+            });
+        }
+    });
+
     let series = use_memo(move || match &*orbital_data.read() {
         Some(Ok(Some(series))) => series.clone(),
         _ => Vec::new(),
@@ -400,6 +509,13 @@ pub fn PopulationLegendBar(
             div { class: "card-body py-2",
                 FamilyLegend { entries: family_legend_entries(), hidden_families }
                 TierLegend { entries: tier_legend_entries(), hidden_tiers }
+                ClassLegend {
+                    entries: match &*class_counts.read() {
+                        Some(Ok(Some(counts))) => counts.clone(),
+                        _ => Vec::new(),
+                    },
+                    hidden_classes,
+                }
             }
         }
     }
@@ -569,6 +685,106 @@ fn TierLegend(
             }
 
             span { class: "text-xs opacity-60 ml-2", "{summary}" }
+        }
+    }
+}
+
+/// Third legend row, same pattern as [`TierLegend`], for [`LineageClass`]:
+/// one chip per class, toggling membership in `hidden_classes`, plus a "?"
+/// explaining why seeds and young lineages are hidden by default
+/// ([`ClassReferenceList`]).
+#[component]
+fn ClassLegend(
+    entries: Vec<(LineageClass, u64)>,
+    mut hidden_classes: Signal<HashSet<LineageClass>>,
+) -> Element {
+    let (shown, total) = {
+        let hidden = hidden_classes.read();
+        entries
+            .iter()
+            .fold((0u64, 0u64), |(shown, total), (class, count)| {
+                if hidden.contains(class) {
+                    (shown, total + count)
+                } else {
+                    (shown + count, total + count)
+                }
+            })
+    };
+
+    let summary = if shown == total {
+        format!("{total} shown")
+    } else {
+        format!("{shown} / {total} shown")
+    };
+
+    rsx! {
+        div { class: "flex flex-wrap items-center justify-center gap-1 mt-1",
+            for (class , count) in entries {
+                ClassChip { class, count, hidden_classes }
+            }
+
+            span { class: "mx-1 opacity-30", "|" }
+
+            button {
+                class: "btn btn-xs btn-ghost",
+                onclick: move |_| hidden_classes.write().clear(),
+                "All"
+            }
+            button {
+                class: "btn btn-xs btn-ghost",
+                onclick: move |_| {
+                    let mut set = hidden_classes.write();
+                    set.clear();
+                    set.extend(HIDDEN_BY_DEFAULT);
+                },
+                "Default"
+            }
+
+            span { class: "text-xs opacity-60 ml-2", "{summary}" }
+            span { class: "ml-1",
+                HelpPopover {
+                    aria_label: "Help for the lineage class filter",
+                    heading: "Lineage classes",
+                    ClassReferenceList {}
+                }
+            }
+        }
+    }
+}
+
+/// A single class legend entry, styled like the table's class badge.
+#[component]
+fn ClassChip(
+    class: LineageClass,
+    count: u64,
+    mut hidden_classes: Signal<HashSet<LineageClass>>,
+) -> Element {
+    let is_hidden = hidden_classes.read().contains(&class);
+
+    let chip_class = if is_hidden {
+        format!("badge badge-sm {} opacity-30", class.badge_class())
+    } else {
+        format!("badge badge-sm {}", class.badge_class())
+    };
+
+    let title = if is_hidden {
+        "Click to show"
+    } else {
+        "Click to hide"
+    };
+
+    rsx! {
+        button {
+            r#type: "button",
+            class: "{chip_class} cursor-pointer select-none transition-opacity",
+            title: "{title}",
+            onclick: move |_| {
+                let mut set = hidden_classes.write();
+                if !set.remove(&class) {
+                    set.insert(class);
+                }
+            },
+            "{class} {count}"
         }
     }
 }

@@ -83,6 +83,15 @@ def test_sync_and_certificate() -> None:
     assert parse_certificate_expiry("no tls") is None
 
 
+def test_sync_record_without_a_synced_night() -> None:
+    # `convert` records a NULL night, and so does `fink-fat db resync` or
+    # `db adopt-run` when no sync ever ran: `psql -At` prints NULL as an
+    # empty field. Neither is a nightly sync.
+    assert parse_sync("|2026-11-27 03:00:00.5+00\n") is None
+    assert parse_sync("|\n") is None
+    assert parse_sync("61001|\n") is None
+
+
 def test_script_reads_the_sync_state_on_the_db_only(deploy_dir: Path) -> None:
     infra = load_deployment(DeployPaths(deploy_dir)).infra
     assert "fink_fat_sync_state" in status_script(Role.DB, infra)

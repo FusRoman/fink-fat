@@ -25,6 +25,7 @@
 mod common;
 
 use common::database_url;
+use fink_fat_sql::Survey;
 
 use std::path::PathBuf;
 
@@ -94,10 +95,10 @@ fn run_convert_sql(observations_path: &str, database_url: &str) {
         .success();
 }
 
-/// One table's row count and `UNLOGGED` status.
+/// One table's row count and whether it is WAL-logged.
 struct TableStatus {
     row_count: i64,
-    is_unlogged: bool,
+    is_logged: bool,
 }
 
 fn table_status(client: &mut Client, table: &str) -> TableStatus {
@@ -115,7 +116,7 @@ fn table_status(client: &mut Client, table: &str) -> TableStatus {
         .get(0);
     TableStatus {
         row_count,
-        is_unlogged: relpersistence as u8 as char == 'u',
+        is_logged: relpersistence as u8 as char == 'p',
     }
 }
 
@@ -133,8 +134,8 @@ fn constraint_exists(client: &mut Client, conname: &str) -> bool {
 /// Runs `track` then `convert --format sql` against `night_str`, then checks
 /// every table/constraint invariant `convert` is supposed to leave behind.
 /// Shared by both survey cases below — see
-/// [`convert_sql_loads_unlogged_tables_with_constraints_restored`].
-fn assert_conversion_succeeded(night_str: &str, database_url: &str) {
+/// [`convert_sql_loads_logged_tables_with_constraints_restored`].
+fn assert_conversion_succeeded(night_str: &str, database_url: &str, survey: Survey) {
     run_track(night_str);
     run_convert_sql(night_str, database_url);
 
@@ -158,19 +159,18 @@ fn assert_conversion_succeeded(night_str: &str, database_url: &str) {
         // `crate::topocentric_kf::branching::pruning::purge_stale_lineages`)
         // — structurally unreachable from the single night this test tracks,
         // so it's exempted from the "at least one row" check and only has to
-        // exist as an UNLOGGED table.
+        // exist.
         if table != "archived_trajectories" {
             assert!(
                 status.row_count > 0,
                 "{table} should hold at least one row after converting a real night fixture"
             );
         }
-        // `observations` is the one WAL-logged table: the streaming pipeline
-        // appends to it live (see migrations/V1__baseline.sql); the others
-        // are regenerated from the engine's state by every load.
-        assert_eq!(
-            status.is_unlogged,
-            table != "observations",
+        // Every table is WAL-logged: the streaming pipeline updates them in
+        // place night after night (see migrations/V3__incremental_sync.sql,
+        // which creates the trajectory tables LOGGED).
+        assert!(
+            status.is_logged,
             "{table}: unexpected persistence after `convert` (see crates/fink-fat-sql/src/schema.rs)"
         );
     }
@@ -207,6 +207,38 @@ fn assert_conversion_succeeded(night_str: &str, database_url: &str) {
         n_rows, n_distinct,
         "branch_observations should have no duplicate (branch_id, position) pairs"
     );
+
+    // Every row's survey comes from its `mpc_code_obs`, and `object_id` is the
+    // parquet's `objectId` column, never rewritten from `id`.
+    let surveys: Vec<(String, String)> = client
+        .query(
+            "SELECT DISTINCT survey, mpc_code_obs FROM observations",
+            &[],
+        )
+        .expect("query surveys")
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        surveys,
+        vec![(survey.as_str().to_string(), survey.mpc_code().to_string())]
+    );
+    let (n_observations, n_object_is_source): (i64, i64) = {
+        let row = client
+            .query_one(
+                "SELECT count(*), count(*) FILTER (WHERE object_id = id::text) FROM observations",
+                &[],
+            )
+            .expect("query object ids");
+        (row.get(0), row.get(1))
+    };
+    let expected_object_is_source = match survey {
+        // ZTF fixtures carry their own `objectId`, distinct from `candid`.
+        Survey::Ztf => 0,
+        // The LSST fixture synthesizes `objectId` from `id`.
+        Survey::Lsst => n_observations,
+    };
+    assert_eq!(n_object_is_source, expected_object_is_source);
 }
 
 /// Covers both surveys `read_observation_rows` has to parse — ZTF
@@ -221,11 +253,14 @@ fn assert_conversion_succeeded(night_str: &str, database_url: &str) {
 /// "this test is the only one in this binary" safety invariant true instead
 /// of silently invalidating it by adding a sibling `#[test]`.
 #[test]
-fn convert_sql_loads_unlogged_tables_with_constraints_restored() {
+fn convert_sql_loads_logged_tables_with_constraints_restored() {
     let ztf_night = first_night_path();
     let database_url = database_url();
 
-    for night_str in [ztf_night.to_str().expect("utf8 fixture path"), LSST_FIXTURE] {
+    for (night_str, survey) in [
+        (ztf_night.to_str().expect("utf8 fixture path"), Survey::Ztf),
+        (LSST_FIXTURE, Survey::Lsst),
+    ] {
         let storage_dir = TempDir::new().expect("create storage tempdir");
         // SAFETY: this test is the only one in this binary and does not run
         // concurrently with other tests mutating this env var — see this
@@ -235,6 +270,6 @@ fn convert_sql_loads_unlogged_tables_with_constraints_restored() {
             std::env::set_var("FINK_FAT__STORAGE_PATH", storage_dir.path());
         }
 
-        assert_conversion_succeeded(night_str, &database_url);
+        assert_conversion_succeeded(night_str, &database_url, survey);
     }
 }

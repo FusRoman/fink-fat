@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use dioxus::prelude::*;
 
-use crate::lineage_page::observations_table::ObservationRow;
+use crate::{lineage_page::observations_table::ObservationRow, survey::observation_link};
 
 /// Same layout as `lineage_page::observations_table::ObservationsTable`, plus
 /// a leading checkbox column so the user can exclude specific observations
@@ -80,7 +80,7 @@ pub fn SelectableObservationsTable(
                                             td { "{obs.position}" }
                                             td {
                                                 a {
-                                                    href: "https://ztf.fink-portal.org/{obs.object_id}",
+                                                    href: "{observation_link(&obs.object_id, obs.survey)}",
                                                     target: "_blank",
                                                     rel: "noopener noreferrer",
                                                     class: "link link-secondary",

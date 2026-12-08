@@ -73,15 +73,7 @@ pub fn BulkOrbitFitPage() -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
-            div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
-                Link {
-                    to: crate::Route::Home {},
-                    class: "link link-hover text-sm",
-                    "← Back to home"
-                }
-            }
-
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
             div { class: "alert alert-info",
                 "Fits every eligible trajectory (branch) independently — Gauss IOD + \
                  n-body differential correction, no Kalman seed — and writes each \

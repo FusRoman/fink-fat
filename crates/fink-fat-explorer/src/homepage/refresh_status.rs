@@ -84,6 +84,7 @@ pub enum RefreshOutcome {
 /// current `fink-fat convert`).
 #[server]
 pub async fn refresh_snapshot(force: bool) -> Result<RefreshOutcome, ServerFnError> {
+    crate::access::require_admin()?;
     crate::homepage::snapshot_refresh::request_refresh(force)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))

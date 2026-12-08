@@ -49,7 +49,6 @@ struct LineageSummaryRow {
     branch_designation: String,
     cumulative_llr: f64,
     n_real_updates: i64,
-    n_nights: i64,
     semi_major_axis: f64,
     eccentricity: f64,
     ra: f64,
@@ -61,18 +60,11 @@ struct LineageSummaryRow {
     arc_length_days: f64,
 }
 
-/// Same non-finite sanitization used by `homepage::branch_tab::list_lineages`,
-/// duplicated here rather than shared because it is a tiny SQL fragment tied
-/// to the literal column name it sanitizes in each query.
+/// `cumulative_llr` as ranked by the best-branch rule (non-finite values
+/// count as 0): the SQL function the `V5` migration creates, mirror of the
+/// engine's `best_branch::ranked_llr`.
 #[cfg(feature = "server")]
-const SANITIZED_LLR_EXPR: &str = "
-    CASE
-        WHEN cumulative_llr = 'NaN'::double precision THEN 0
-        WHEN cumulative_llr = 'Infinity'::double precision THEN 0
-        WHEN cumulative_llr = '-Infinity'::double precision THEN 0
-        ELSE cumulative_llr
-    END
-";
+const SANITIZED_LLR_EXPR: &str = "fink_fat_ranked_llr(cumulative_llr)";
 
 /// This lineage's best branch's latest `orbit_fits` row, preferring an
 /// n-body differential-correction fit over a Gauss-IOD-only one whenever
@@ -121,63 +113,62 @@ async fn best_orbit_fit(
     }))
 }
 
-/// This branch's quality tier, computed the same way
-/// `homepage::quality_tier::assign_quality_tier` is fed for the homepage
-/// table — but scoped to a single `branch_id` with small, targeted queries
-/// rather than the homepage snapshot's whole-table batch load (which would
-/// be wasteful to run just to render one card).
+/// This branch's quality tier, read with the single-branch queries shared
+/// with `fink-fat submit` ([`fink_fat_sql::queries::quality_tier`]) and placed on
+/// the same cascade as the homepage badge — scoped to one `branch_id` rather
+/// than the homepage snapshot's whole-table batch load (which would be
+/// wasteful to run just to render one card).
+///
+/// # Arguments
+/// * `pool` — the database pool.
+/// * `branch_id` — the lineage's best branch.
+/// * `lineage_designation` — its lineage, for the cross-match lookup.
+///
+/// # Return
+/// The branch's tier.
+///
+/// # Errors
+/// A query failing, including when the branch no longer exists.
 #[cfg(feature = "server")]
 async fn compute_quality_tier(
     pool: &sqlx::PgPool,
     branch_id: i64,
     lineage_designation: &str,
-    n_nights: i64,
 ) -> Result<QualityTier, sqlx::Error> {
     use crate::cross_match_status::lineage_has_cross_match;
     use crate::fit_pipeline::fit::FitMethod;
-    use crate::fit_pipeline::params::{MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
-    use crate::homepage::quality_tier::{assign_quality_tier, LatestFit};
+    use crate::homepage::quality_tier::{assign_quality_tier, is_fit_eligible, LatestFit};
+    use fink_fat_sql::queries::quality_tier::{
+        BRANCH_LATEST_FIT_FAILURE_QUERY, BRANCH_LATEST_ORBIT_FIT_QUERY, BRANCH_TIER_FACTS_QUERY,
+    };
 
-    // Both precomputed by `fink-fat convert`, the same columns the homepage
-    // snapshot and `params::ELIGIBLE_BRANCH_QUERY` read, so the card and the
-    // homepage badge always agree.
-    let (eligible, well_sampled_nights): (bool, i64) = sqlx::query_as(
-        "SELECT n_observations >= $1 AND arc_length_days >= $2, well_sampled_nights
-         FROM branches
-         WHERE branch_id = $3",
-    )
-    .bind(MIN_OBSERVATIONS as i64)
-    .bind(MIN_BASELINE_DAYS)
-    .bind(branch_id)
-    .fetch_one(pool)
-    .await?;
+    let (n_observations, arc_length_days, n_nights, well_sampled_nights): (i64, f64, i64, i64) =
+        sqlx::query_as(BRANCH_TIER_FACTS_QUERY)
+            .bind(branch_id)
+            .fetch_one(pool)
+            .await?;
 
-    let latest_fit_row: Option<(String, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT fit_method, num_measurements, fitted_at
-         FROM orbit_fits WHERE branch_id = $1
-         ORDER BY fitted_at DESC LIMIT 1",
-    )
-    .bind(branch_id)
-    .fetch_optional(pool)
-    .await?;
+    let latest_fit_row: Option<(String, i32, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as(BRANCH_LATEST_ORBIT_FIT_QUERY)
+            .bind(branch_id)
+            .fetch_optional(pool)
+            .await?;
     let latest_fit = latest_fit_row.map(|(fit_method, num_measurements, fitted_at)| LatestFit {
         fit_method: FitMethod::from_column(&fit_method),
         num_measurements,
         fitted_at,
     });
 
-    let latest_failure_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT attempted_at FROM orbit_fit_failures
-         WHERE branch_id = $1 ORDER BY attempted_at DESC LIMIT 1",
-    )
-    .bind(branch_id)
-    .fetch_optional(pool)
-    .await?;
+    let latest_failure_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar(BRANCH_LATEST_FIT_FAILURE_QUERY)
+            .bind(branch_id)
+            .fetch_optional(pool)
+            .await?;
 
     let has_cross_match = lineage_has_cross_match(pool, lineage_designation).await?;
 
     Ok(assign_quality_tier(
-        eligible,
+        is_fit_eligible(n_observations, arc_length_days),
         latest_fit.as_ref(),
         latest_failure_at,
         n_nights,
@@ -201,13 +192,13 @@ pub async fn get_lineage_summary(
                    {SANITIZED_LLR_EXPR} AS cumulative_llr, n_real_updates, arc_length_days, n_nights
             FROM branches
             WHERE lineage_designation = $1
-            ORDER BY {SANITIZED_LLR_EXPR} DESC
+            ORDER BY {SANITIZED_LLR_EXPR} DESC, branch_id
             LIMIT 1
         )
         SELECT
             bb.lineage_id, bb.lineage_designation,
             bb.branch_id, bb.designation AS branch_designation,
-            bb.cumulative_llr, bb.n_real_updates, bb.n_nights,
+            bb.cumulative_llr, bb.n_real_updates,
             ks.semi_major_axis, ks.eccentricity,
             ks.ra, ks.dec, ks.rho, ks.rho_dot, ks.epoch,
             COALESCE(agg.n_observations, 0) AS n_observations,
@@ -238,7 +229,7 @@ pub async fn get_lineage_summary(
         return Ok(None);
     };
 
-    let quality_tier = compute_quality_tier(pool, r.branch_id, &lineage_designation, r.n_nights)
+    let quality_tier = compute_quality_tier(pool, r.branch_id, &lineage_designation)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))?;
 
@@ -284,8 +275,13 @@ pub async fn get_lineage_summary(
 
 /// Identity card: lineage designation, family badge, and the key numbers
 /// (arc length, point count, orbit) at a glance. Top-left of the page.
+///
+/// # Props
+/// * `summary` — the lineage's key numbers; `None` when it is not found.
+/// * `children` — shown at the bottom of the card, under the orbit-fit
+///   button (the lineage's lifecycle panel).
 #[component]
-pub fn IdentityCard(summary: Option<LineageSummary>) -> Element {
+pub fn IdentityCard(summary: Option<LineageSummary>, children: Element) -> Element {
     let Some(summary) = summary else {
         return rsx! {
             div { class: "card bg-base-100 shadow-sm",
@@ -378,6 +374,8 @@ pub fn IdentityCard(summary: Option<LineageSummary>) -> Element {
                     class: "btn btn-sm btn-primary",
                     "Fit orbit"
                 }
+
+                {children}
             }
         }
     }

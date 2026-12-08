@@ -1,13 +1,11 @@
-//! Thin adapter between `fink-fat`'s subcommands and the engine's shared
-//! subscriber setup ([`fink_fat_engine::logging::subscriber`]).
+//! Thin adapter between `fink-fat`'s subcommands and the shared subscriber
+//! setup ([`fink_fat_io::logging`]).
 
-use fink_fat_engine::{
-    engine_config::EngineConfig,
-    logging::subscriber::{LogInitError, SubscriberOptions, init_subscriber},
-};
+use fink_fat_engine::{engine_config::EngineConfig, logging::registry::all_targets};
+use fink_fat_io::logging::{LogInitError, SubscriberOptions, init_subscriber};
 use tracing_appender::non_blocking::WorkerGuard;
 
-pub use fink_fat_engine::logging::subscriber::{parse_log_target_override, print_log_targets};
+pub use fink_fat_engine::logging::filter::parse_log_target_override;
 
 /// Install the global subscriber of a subcommand: terminal, plus
 /// `<file_prefix>.<date>.log` under the configuration's `storage_path`,
@@ -43,4 +41,15 @@ pub fn initialize_logs(
             stdout: true,
         },
     )
+}
+
+/// Print every engine tracing target's name, levels and description, one
+/// per line (the `--list-log-targets` output).
+pub fn print_log_targets() {
+    for target in all_targets() {
+        println!(
+            "{:<24} {:?}  {}",
+            target.name, target.levels, target.description
+        );
+    }
 }

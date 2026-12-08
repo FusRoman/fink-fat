@@ -5,6 +5,7 @@ use photom::observation_dataset::{ObsId, observation::Observation};
 use crate::engine_config::kalman_context::KalmanContext;
 use crate::engine_config::kf_bank_config::KFBankConfig;
 use crate::topocentric_kf::branching::branch_id::{self, BranchId};
+use crate::topocentric_kf::branching::lifecycle::LifecycleMark;
 use crate::topocentric_kf::kalman_bank::{KFBank, KFBankSnapshot};
 
 /// One candidate history for a single object: a bank state plus the
@@ -43,9 +44,11 @@ pub struct Branch<'state_lf, 'bank_config> {
     /// (non-null) observation — as opposed to `ancestor_creation_step`, which
     /// tracks the N-scan window anchor. Left unchanged by `from_null` (a
     /// "blank observation night" never counts as a real update), so
-    /// `current_step - last_real_update_step` is exactly the lineage's
-    /// staleness age, consumed by
-    /// [`purge_stale_lineages`](super::pruning::purge_stale_lineages).
+    /// `current_step - last_real_update_step` is the lineage's staleness
+    /// age, consumed by
+    /// [`purge_stale_lineages`](super::pruning::purge_stale_lineages) —
+    /// unless a later reactivation moved its origin (see
+    /// [`Self::staleness_origin`]).
     pub last_real_update_step: usize,
     /// Count of real (non-null) observations this lineage has consumed since
     /// [`Self::seed`] (which starts it at 1, for the bootstrap pair) —
@@ -57,6 +60,18 @@ pub struct Branch<'state_lf, 'bank_config> {
     /// `stale_llr_floor` calibration in `fink-fat-eval`'s
     /// `print_coasting_llr_by_class`.
     pub n_real_updates: usize,
+    /// Count of distinct nights on which this lineage consumed a real
+    /// observation, its founding night included: [`Self::seed`] starts it at
+    /// 1, [`Self::from_observation`] adds one when its night differs from
+    /// the parent's last real update, [`Self::from_null`] leaves it
+    /// unchanged. One of the two protection criteria of
+    /// [`classify`](super::lifecycle::classify).
+    pub n_nights: usize,
+    /// When an admin last took this lineage out of the trash (see
+    /// [`lifecycle`](super::lifecycle)); `None` if never. Copied by every
+    /// descendant, it moves the origin of the staleness age (see
+    /// [`Self::staleness_origin`]).
+    pub reactivated_at: Option<LifecycleMark>,
     /// Human-readable, deterministic id shared by every branch in this
     /// lineage (`FF{YYYY}{suffix}` — see
     /// [`branch_id::lineage_designation`]). Unlike `lineage_id`/`branch_id`,
@@ -81,6 +96,8 @@ pub struct BranchSnapshot {
     pub ancestor_creation_step: usize,
     pub last_real_update_step: usize,
     pub n_real_updates: usize,
+    pub n_nights: usize,
+    pub reactivated_at: Option<LifecycleMark>,
     pub lineage_designation: BranchId,
 }
 
@@ -98,6 +115,8 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             ancestor_creation_step: self.ancestor_creation_step,
             last_real_update_step: self.last_real_update_step,
             n_real_updates: self.n_real_updates,
+            n_nights: self.n_nights,
+            reactivated_at: self.reactivated_at,
             lineage_designation: self.lineage_designation.clone(),
         }
     }
@@ -119,6 +138,8 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             ancestor_creation_step: snapshot.ancestor_creation_step,
             last_real_update_step: snapshot.last_real_update_step,
             n_real_updates: snapshot.n_real_updates,
+            n_nights: snapshot.n_nights,
+            reactivated_at: snapshot.reactivated_at,
             lineage_designation: snapshot.lineage_designation,
         }
     }
@@ -159,6 +180,8 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             last_real_update_step: current_step,
             // The bootstrap pair is this lineage's first real evidence.
             n_real_updates: 1,
+            n_nights: 1,
+            reactivated_at: None,
             lineage_designation,
         }
     }
@@ -228,6 +251,8 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             ancestor_creation_step: parent.ancestor_creation_step,
             last_real_update_step: current_step,
             n_real_updates: parent.n_real_updates + 1,
+            n_nights: parent.n_nights + usize::from(current_step != parent.last_real_update_step),
+            reactivated_at: parent.reactivated_at,
             lineage_designation: parent.lineage_designation.clone(),
         });
         (branch, n_gated, n_failed)
@@ -263,8 +288,20 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             last_real_update_step: parent.last_real_update_step,
             // Unchanged, same reasoning as `last_real_update_step` above.
             n_real_updates: parent.n_real_updates,
+            n_nights: parent.n_nights,
+            reactivated_at: parent.reactivated_at,
             lineage_designation: parent.lineage_designation.clone(),
         }
+    }
+
+    /// Night index the staleness age is counted from: the last real update,
+    /// or the last reactivation when later (a lineage just taken out of the
+    /// trash starts at age zero, see [`lifecycle`](super::lifecycle)).
+    pub fn staleness_origin(&self) -> usize {
+        self.reactivated_at
+            .map_or(self.last_real_update_step, |mark| {
+                mark.step.max(self.last_real_update_step)
+            })
     }
 
     /// Association history of this branch's bank, in chronological order.

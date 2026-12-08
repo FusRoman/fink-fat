@@ -26,6 +26,9 @@ flag_management:
     - name: fink-fat-engine
       paths:
         - crates/fink-fat-engine/
+    - name: fink-fat-io
+      paths:
+        - crates/fink-fat-io/
     - name: fink-fat-sql
       paths:
         - crates/fink-fat-sql/
@@ -35,6 +38,9 @@ flag_management:
     - name: fink-fat-eval
       paths:
         - crates/fink-fat-eval/
+    - name: fink-fat-stream
+      paths:
+        - crates/fink-fat-stream/
     - name: fink-fat-explorer
       paths:
         - crates/fink-fat-explorer/

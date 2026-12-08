@@ -17,6 +17,11 @@ use tempfile::TempDir;
 
 use super::CONFIG_PATH;
 
+/// Offset between a synthetic alert's `diaSourceId` and its `diaObjectId`,
+/// so the two identifiers never coincide and a test can tell which one a
+/// column holds.
+pub const DIA_OBJECT_ID_OFFSET: i64 = 1_000_000_000;
+
 /// Simulated delay between an exposure and its alerts' arrival.
 pub const LATENCY_DAYS: f64 = 3.0 / 1_440.0;
 /// `YYYYMMDD` of the civil date whose MJD is `mjd` (Hinnant's
@@ -70,8 +75,10 @@ pub fn synthetic_alerts(obs_dataset: &ObsDataset) -> Vec<AlertRecord> {
         let equ = observation.equ_coord();
         let photometry = observation.photometry();
         let flux = 10f64.powf((31.4 - photometry.magnitude) / 2.5);
+        let dia_source_id = *observation.id() as i64;
         records.push(AlertRecord {
-            dia_source_id: *observation.id() as i64,
+            dia_source_id,
+            dia_object_id: Some(dia_source_id + DIA_OBJECT_ID_OFFSET),
             visit,
             midpoint_mjd_tai,
             ra_deg: equ.ra.to_degrees(),
@@ -94,16 +101,23 @@ pub fn synthetic_alerts(obs_dataset: &ObsDataset) -> Vec<AlertRecord> {
 
 /// The test engine configuration, storing under `storage`.
 pub fn engine_config(storage: &Utf8Path) -> EngineConfig {
-    let yaml = std::fs::read_to_string(CONFIG_PATH).expect("read test config");
-    assert!(yaml.contains("storage_path: ./storage\n"));
-    let yaml = yaml.replace(
-        "storage_path: ./storage\n",
-        &format!("storage_path: {storage}\n"),
-    );
-    let path = storage.join("engine_config.yaml");
+    engine_config_from(Utf8Path::new(CONFIG_PATH), storage)
+}
+
+/// The engine configuration of the YAML file `path`, its top-level
+/// `storage_path` replaced by (or set to) `storage`.
+pub fn engine_config_from(path: &Utf8Path, storage: &Utf8Path) -> EngineConfig {
+    let yaml = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let mut lines: Vec<String> = yaml
+        .lines()
+        .filter(|line| !line.starts_with("storage_path:"))
+        .map(str::to_owned)
+        .collect();
+    lines.push(format!("storage_path: {storage}"));
+    let copy = storage.join("engine_config.yaml");
     std::fs::create_dir_all(storage).expect("create storage");
-    std::fs::write(&path, yaml).expect("write engine config");
-    EngineConfig::load_engine_config_validated(&path).expect("load engine config")
+    std::fs::write(&copy, lines.join("\n") + "\n").expect("write engine config");
+    fink_fat_io::config::load_engine_config(&copy).expect("load engine config")
 }
 
 pub fn storage_dir(tmp: &TempDir, name: &str) -> Utf8PathBuf {

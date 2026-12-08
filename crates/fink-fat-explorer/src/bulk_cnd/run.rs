@@ -6,7 +6,7 @@ use std::collections::HashMap;
 /// Branches this bulk job submits to CND: every branch whose *latest* n-body
 /// fit converged (`orbit_fits.converged`), one row per branch.
 ///
-/// Deliberately not `fit_pipeline::params::ELIGIBLE_BRANCH_QUERY` (used by
+/// Deliberately not `fink_fat_sql::queries::quality_tier::ELIGIBLE_BRANCH_QUERY` (used by
 /// `bulk_orbit_fit`) — that query answers "eligible *to be fit*" (enough
 /// observations/baseline), a different question from "has a fit that
 /// actually converged". Filtering on `orbit_fits.converged` directly matches
@@ -64,6 +64,7 @@ pub async fn start_bulk_cnd_check(
     time_separation_s: f64,
     angle_separation_arcsec: f64,
 ) -> Result<u64, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::cnd_search::{clamp_angle_separation_arcsec, clamp_time_separation_s};
     use crate::{get_bulk_cnd_jobs, NEXT_BULK_CND_JOB_ID};
     use std::sync::atomic::Ordering;

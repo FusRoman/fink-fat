@@ -12,7 +12,9 @@
 //!
 //! The dump's column names live in one place, [`ColumnMap`] (defaults: the
 //! Rubin `DiaSource` names), overridable from the configuration. A row with
-//! a null in any mapped column is skipped and counted.
+//! a null in any mapped column but `diaObjectId` is skipped and counted; a
+//! null `diaObjectId` means "no `DiaObject`" (see
+//! [`dia_object_id_from_raw`]) and is left to ingestion to reject.
 //!
 //! # Restart semantics
 //!
@@ -35,7 +37,7 @@ use serde::Deserialize;
 pub use super::columns::ColumnMap;
 use crate::{
     error::Result,
-    record::{AlertRecord, mjd_tai_to_utc},
+    record::{AlertRecord, dia_object_id_from_raw, mjd_tai_to_utc},
     source::AlertSource,
 };
 
@@ -43,6 +45,7 @@ use crate::{
 /// that [`read_records`] reads fixed names whatever the dump's.
 mod canonical {
     pub const DIA_SOURCE_ID: &str = "dia_source_id";
+    pub const DIA_OBJECT_ID: &str = "dia_object_id";
     pub const VISIT: &str = "visit";
     pub const MIDPOINT: &str = "midpoint_mjd_tai";
     pub const RA: &str = "ra";
@@ -64,6 +67,11 @@ impl ColumnMap {
                 &self.dia_source_id,
                 DataType::Int64,
                 canonical::DIA_SOURCE_ID,
+            ),
+            typed(
+                &self.dia_object_id,
+                DataType::Int64,
+                canonical::DIA_OBJECT_ID,
             ),
             typed(&self.visit, DataType::Int64, canonical::VISIT),
             typed(
@@ -117,7 +125,7 @@ pub struct ReplayConfig {
 pub struct ReplayRecords {
     /// One record per complete row, in file order.
     pub records: Vec<AlertRecord>,
-    /// Rows skipped for a null in a mapped column.
+    /// Rows skipped for a null in a mapped column (`diaObjectId` excepted).
     pub n_null_rows: usize,
 }
 
@@ -129,8 +137,9 @@ pub struct ReplayRecords {
 ///    and rename it to an internal canonical name — so the rest of the
 ///    function never depends on the dump's naming.
 /// 2. Build one record per row. A row with a null in any of these columns
-///    is skipped and counted, not an error: a dump may hold partial rows,
-///    and the stream must go on.
+///    but `diaObjectId` is skipped and counted, not an error: a dump may
+///    hold partial rows, and the stream must go on. `diaObjectId` goes
+///    through [`dia_object_id_from_raw`].
 /// 3. Set each record's `arrival_mjd` to `midpointMjdTai` converted to UTC
 ///    plus `latency` (see the [module doc](self)).
 ///
@@ -155,7 +164,11 @@ pub fn read_records(frame: LazyFrame, columns: &ColumnMap, latency: f64) -> Resu
     df.rechunk_mut();
     let series =
         |name: &str| -> Result<Series> { Ok(df.column(name)?.as_materialized_series().clone()) };
-    let (dia_source_id, visit) = (series(canonical::DIA_SOURCE_ID)?, series(canonical::VISIT)?);
+    let (dia_source_id, dia_object_id, visit) = (
+        series(canonical::DIA_SOURCE_ID)?,
+        series(canonical::DIA_OBJECT_ID)?,
+        series(canonical::VISIT)?,
+    );
     let (midpoint, ra, dec) = (
         series(canonical::MIDPOINT)?,
         series(canonical::RA)?,
@@ -167,7 +180,8 @@ pub fn read_records(frame: LazyFrame, columns: &ColumnMap, latency: f64) -> Resu
         series(canonical::PSF_FLUX_ERR)?,
     );
     let band = series(canonical::BAND)?;
-    let (dia_source_id, visit) = (dia_source_id.i64()?, visit.i64()?);
+    let (dia_source_id, dia_object_id, visit) =
+        (dia_source_id.i64()?, dia_object_id.i64()?, visit.i64()?);
     let (midpoint, ra, dec) = (midpoint.f64()?, ra.f64()?, dec.f64()?);
     let (ra_err, dec_err) = (ra_err.f64()?, dec_err.f64()?);
     let (psf_flux, psf_flux_err) = (psf_flux.f64()?, psf_flux_err.f64()?);
@@ -179,11 +193,12 @@ pub fn read_records(frame: LazyFrame, columns: &ColumnMap, latency: f64) -> Resu
         n_null_rows: 0,
     };
     for row in 0..df.height() {
-        // `None` as soon as any field of the row is null.
+        // `None` as soon as any required field of the row is null.
         let record = (|| {
             let midpoint_mjd_tai = midpoint.get(row)?;
             Some(AlertRecord {
                 dia_source_id: dia_source_id.get(row)?,
+                dia_object_id: dia_object_id_from_raw(dia_object_id.get(row)),
                 visit: visit.get(row)?,
                 midpoint_mjd_tai,
                 ra_deg: ra.get(row)?,
@@ -296,18 +311,21 @@ impl AlertSource for ReplaySource {
 mod tests {
     use super::*;
 
+    /// Three complete rows — the last one without a `DiaObject` (null
+    /// `diaObjectId`) — and one with a null `diaSourceId`.
     fn dump() -> LazyFrame {
         df![
-            "diaSourceId" => [Some(2_i64), Some(1), None],
-            "visit" => [2_026_103_100_002_i64, 2_026_103_100_001, 2_026_103_100_001],
-            "midpointMjdTai" => [61_345.2, 61_345.1, 61_345.1],
-            "ra" => [10.0, 11.0, 12.0],
-            "dec" => [-5.0, -6.0, -7.0],
-            "raErr" => [1e-5_f32, 2e-5, 3e-5],
-            "decErr" => [1e-5_f32, 2e-5, 3e-5],
-            "psfFlux" => [100.0_f32, 200.0, 300.0],
-            "psfFluxErr" => [10.0_f32, 20.0, 30.0],
-            "band" => ["g", "r", "i"],
+            "diaSourceId" => [Some(2_i64), Some(1), None, Some(3)],
+            "diaObjectId" => [Some(20_i64), Some(10), Some(30), None],
+            "visit" => [2_026_103_100_002_i64, 2_026_103_100_001, 2_026_103_100_001, 2_026_103_100_001],
+            "midpointMjdTai" => [61_345.2, 61_345.1, 61_345.1, 61_345.3],
+            "ra" => [10.0, 11.0, 12.0, 13.0],
+            "dec" => [-5.0, -6.0, -7.0, -8.0],
+            "raErr" => [1e-5_f32, 2e-5, 3e-5, 4e-5],
+            "decErr" => [1e-5_f32, 2e-5, 3e-5, 4e-5],
+            "psfFlux" => [100.0_f32, 200.0, 300.0, 400.0],
+            "psfFluxErr" => [10.0_f32, 20.0, 30.0, 40.0],
+            "band" => ["g", "r", "i", "z"],
         ]
         .unwrap()
         .lazy()
@@ -317,10 +335,15 @@ mod tests {
     fn rows_become_records_and_null_rows_are_counted() {
         let latency = 3.0 / 1_440.0;
         let read = read_records(dump(), &ColumnMap::default(), latency).unwrap();
-        assert_eq!(read.n_null_rows, 1);
-        assert_eq!(read.records.len(), 2);
+        assert_eq!(
+            read.n_null_rows, 1,
+            "a null diaObjectId does not skip the row"
+        );
+        assert_eq!(read.records.len(), 3);
         let first = &read.records[0];
         assert_eq!(first.dia_source_id, 2);
+        assert_eq!(first.dia_object_id, Some(20));
+        assert_eq!(read.records[2].dia_object_id, None);
         assert_eq!(first.visit, 2_026_103_100_002);
         assert_eq!(first.band, "g");
         assert_eq!(first.ra_err_deg, 1e-5);
@@ -335,7 +358,7 @@ mod tests {
             ra: "ra_deg".into(),
             ..ColumnMap::default()
         };
-        assert_eq!(read_records(frame, &columns, 0.0).unwrap().records.len(), 2);
+        assert_eq!(read_records(frame, &columns, 0.0).unwrap().records.len(), 3);
     }
 
     #[test]
@@ -349,6 +372,7 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].dia_source_id, 1, "earliest exposure first");
         assert_eq!(source.next_batch().unwrap().unwrap()[0].dia_source_id, 2);
+        assert_eq!(source.next_batch().unwrap().unwrap()[0].dia_source_id, 3);
         assert!(source.caught_up());
         assert_eq!(source.next_batch().unwrap(), None);
     }

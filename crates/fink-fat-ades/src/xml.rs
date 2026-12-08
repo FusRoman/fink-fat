@@ -237,6 +237,7 @@ pub fn ades_document_to_xml(doc: &AdesDocument) -> Result<String, AdesError> {
 mod tests {
     use super::*;
     use crate::model::ObservationRow;
+    use crate::survey::Survey;
 
     fn header() -> AdesHeaderInput {
         AdesHeaderInput {
@@ -270,7 +271,8 @@ mod tests {
                 magnitude: 19.5,
                 mag_err: 0.1,
                 filter: 2,
-                mpc_code_obs: "I41".to_string(),
+                mpc_code_obs: Survey::Ztf.mpc_code().to_string(),
+                survey: Survey::Ztf,
                 night_id: 1,
             },
         }
@@ -316,7 +318,7 @@ mod tests {
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
         assert!(xml.contains("<ades version=\"2022\">"));
         assert!(xml.contains("<trkSub>FF2024AB</trkSub>"));
-        assert!(xml.contains("<stn>I41</stn>"));
+        assert!(xml.contains(&format!("<stn>{}</stn>", Survey::Ztf.mpc_code())));
         assert!(xml.contains("<ra>123.456789</ra>"));
         assert!(xml.contains("<dec>-12.345678</dec>"));
         assert!(xml.contains("<measurers><name>Jane Doe</name></measurers>"));

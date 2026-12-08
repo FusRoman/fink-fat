@@ -15,6 +15,7 @@ const INSERT_CHUNK: usize = 2000;
 /// run at a time.
 #[server]
 pub async fn start_bulk_orbit_fit(params: OrbitFitParams) -> Result<u64, ServerFnError> {
+    crate::access::require_admin()?;
     use crate::{get_bulk_orbit_fit_jobs, NEXT_BULK_ORBIT_FIT_JOB_ID};
     use std::sync::atomic::Ordering;
 
@@ -147,11 +148,10 @@ async fn load_observations(
 async fn run_bulk_fit(job_id: u64, params: &OrbitFitParams) -> Result<(), String> {
     use crate::fit_pipeline::dataset;
     use crate::fit_pipeline::fit::{fit_seedless, Diagnostics};
-    use crate::fit_pipeline::params::{
-        build_dc_config, build_iod_params, to_error_model, ELIGIBLE_BRANCH_QUERY,
-        MIN_BASELINE_DAYS, MIN_OBSERVATIONS,
-    };
+    use crate::fit_pipeline::params::{build_dc_config, build_iod_params, to_error_model};
     use crate::fit_pipeline::store::{self, OrbitFitRow};
+    use crate::homepage::quality_tier::{MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
+    use fink_fat_sql::queries::quality_tier::ELIGIBLE_BRANCH_QUERY;
     use rayon::prelude::*;
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
