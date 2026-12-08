@@ -32,24 +32,32 @@ use crate::homepage::dynamic_pop_plot::PlotSeries;
 use crate::homepage::family::DynamicalFamily;
 use crate::homepage::lineage_class::LineageClass;
 use crate::homepage::quality_tier::QualityTier;
+use crate::homepage::scope::PopulationScope;
 
 /// URL path prefix of the plain GET route serving the encoded payload of one
-/// lineage class (see `homepage::series_route`), followed by the class as
-/// stored in `lineage_status.class`. Shared by the route and the client
-/// fetch, through [`population_series_path`].
+/// lineage class within one population scope (see `homepage::series_route`),
+/// followed by the scope ([`PopulationScope::as_path_segment`]) and the
+/// class as stored in `lineage_status.class`. Shared by the route and the
+/// client fetch, through [`population_series_path`].
 pub const POPULATION_SERIES_PATH: &str = "/api/homepage/population-series";
 
-/// URL of the series payload of one lineage class.
+/// URL of the series payload of one lineage class within one scope.
 ///
 /// # Arguments
+/// * `scope` — the population scope.
 /// * `class` — the lineage class.
 ///
 /// # Return
-/// [`POPULATION_SERIES_PATH`] followed by `/` and
+/// [`POPULATION_SERIES_PATH`] followed by `/`,
+/// [`PopulationScope::as_path_segment`], `/` and
 /// [`LineageClass::as_column`], e.g.
-/// `/api/homepage/population-series/protected`.
-pub fn population_series_path(class: LineageClass) -> String {
-    format!("{POPULATION_SERIES_PATH}/{}", class.as_column())
+/// `/api/homepage/population-series/latest-night/protected`.
+pub fn population_series_path(scope: PopulationScope, class: LineageClass) -> String {
+    format!(
+        "{POPULATION_SERIES_PATH}/{}/{}",
+        scope.as_path_segment(),
+        class.as_column()
+    )
 }
 
 /// Leading bytes of every payload: a format tag plus its version. Bump the

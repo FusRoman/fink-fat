@@ -7,6 +7,7 @@ use crate::homepage::interaction::{Pagination, SortColumn, SortDirection, PAGE_S
 use crate::homepage::lineage_class::LineageClass;
 use crate::homepage::lineage_table_glossary::LineageTableGlossary;
 use crate::homepage::quality_tier::QualityTier;
+use crate::homepage::scope::PopulationScope;
 use crate::Route;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -40,6 +41,17 @@ struct LineagePage {
     total_lineages: i64,
 }
 
+/// What the listing keeps besides the search text: the legend's filters and
+/// the population scope. Each hidden set is sent sorted, for a stable
+/// request shape.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+struct LineageFilters {
+    hidden_families: Vec<DynamicalFamily>,
+    hidden_tiers: Vec<QualityTier>,
+    hidden_classes: Vec<LineageClass>,
+    scope: PopulationScope,
+}
+
 /// Served entirely from the in-RAM homepage snapshot — see
 /// [`crate::homepage::snapshot`]. Filtering by family used to force a
 /// `LATERAL` best-hypothesis lookup plus a `kf_state` primary-key probe for
@@ -53,9 +65,7 @@ async fn list_lineages(
     sort_column: Option<SortColumn>,
     sort_direction: SortDirection,
     search_query: String,
-    hidden_families: Vec<DynamicalFamily>,
-    hidden_tiers: Vec<QualityTier>,
-    hidden_classes: Vec<LineageClass>,
+    filters: LineageFilters,
 ) -> Result<Option<LineagePage>, ServerFnError> {
     use crate::homepage::{
         interaction::PAGE_SIZE,
@@ -73,9 +83,10 @@ async fn list_lineages(
 
     let (page_indices, total_lineages) = snap.page(&PageQuery {
         search: &search,
-        hidden_families: &hidden_families,
-        hidden_tiers: &hidden_tiers,
-        hidden_classes: &hidden_classes,
+        hidden_families: &filters.hidden_families,
+        hidden_tiers: &filters.hidden_tiers,
+        hidden_classes: &filters.hidden_classes,
+        scope: filters.scope,
         sort_column,
         descending: sort_direction == SortDirection::Desc,
         offset: (page * PAGE_SIZE).max(0) as usize,
@@ -383,6 +394,7 @@ pub fn BranchTab(
     hidden_families: Signal<HashSet<DynamicalFamily>>,
     hidden_tiers: Signal<HashSet<QualityTier>>,
     hidden_classes: Signal<HashSet<LineageClass>>,
+    scope: Signal<PopulationScope>,
     refresh_token: Signal<u64>,
 ) -> Element {
     let mut current_page = use_signal(|| 0_i64);
@@ -412,15 +424,17 @@ pub fn BranchTab(
 
     // Every dependency is a signal read inside the future, so `use_resource`
     // subscribes to all of them and refetches on a legend toggle, a sort, a
-    // page change, a debounced search or a snapshot refresh.
+    // page change, a debounced search, a scope switch or a snapshot refresh.
     let mut lineages_resource = use_resource(move || async move {
-        // Sorted for a stable request shape.
-        let mut hidden: Vec<DynamicalFamily> = hidden_families().into_iter().collect();
-        hidden.sort();
-        let mut hidden_t: Vec<QualityTier> = hidden_tiers().into_iter().collect();
-        hidden_t.sort();
-        let mut hidden_c: Vec<LineageClass> = hidden_classes().into_iter().collect();
-        hidden_c.sort();
+        let mut filters = LineageFilters {
+            hidden_families: hidden_families().into_iter().collect(),
+            hidden_tiers: hidden_tiers().into_iter().collect(),
+            hidden_classes: hidden_classes().into_iter().collect(),
+            scope: scope(),
+        };
+        filters.hidden_families.sort();
+        filters.hidden_tiers.sort();
+        filters.hidden_classes.sort();
 
         let _ = refresh_token();
 
@@ -429,9 +443,7 @@ pub fn BranchTab(
             sort_column(),
             sort_direction(),
             debounced_search(),
-            hidden,
-            hidden_t,
-            hidden_c,
+            filters,
         )
         .await
     });
@@ -467,6 +479,14 @@ pub fn BranchTab(
     // Same, for the lineage-class filter.
     use_effect(move || {
         let _ = hidden_classes();
+        if *current_page.peek() != 0 {
+            current_page.set(0);
+        }
+    });
+
+    // Same, for the latest-night scope.
+    use_effect(move || {
+        let _ = scope();
         if *current_page.peek() != 0 {
             current_page.set(0);
         }

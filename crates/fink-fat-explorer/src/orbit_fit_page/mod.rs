@@ -217,7 +217,7 @@ pub fn OrbitFitPage(lineage_id: String) -> Element {
     };
 
     rsx! {
-        div { class: "min-h-screen bg-base-200 flex flex-col gap-4 p-4",
+        div { class: "flex-1 bg-base-200 flex flex-col gap-4 p-4",
             div { class: "navbar bg-base-100 shadow-sm px-6 rounded-box",
                 Link {
                     to: crate::Route::LineagePage {

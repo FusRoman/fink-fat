@@ -39,9 +39,11 @@ use crate::homepage::lineage_class::LineageClass;
 use crate::homepage::quality_tier::{
     assign_quality_tier, FitMethod, LatestFit, QualityTier, MIN_BASELINE_DAYS, MIN_OBSERVATIONS,
 };
+use crate::homepage::scope::PopulationScope;
 use crate::homepage::series_route::etag_for;
 use crate::homepage::series_wire::{encode_series, SeriesWireError};
 use crate::homepage::snapshot_refresh::{tracked, BuildStep};
+use fink_fat_sql::queries::nights::LATEST_NIGHT_LINEAGES_QUERY;
 use fink_fat_sql::queries::quality_tier::{
     ELIGIBLE_BRANCH_QUERY, LATEST_ORBIT_FIT_FAILURE_QUERY, LATEST_ORBIT_FIT_QUERY,
 };
@@ -357,6 +359,63 @@ async fn fetch_latest_failures(
         .collect())
 }
 
+/// One row of [`LATEST_NIGHT_LINEAGES_QUERY`].
+#[derive(sqlx::FromRow)]
+struct LatestNightRow {
+    night_id: Option<i64>,
+    lineage_designation: Option<String>,
+}
+
+/// The latest night and the lineages it touched, which
+/// [`PopulationScope::LatestNight`] keeps.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct LatestNight {
+    /// The latest night with a `night_summary` row (MJD of its dayObs),
+    /// `None` before the first published night.
+    night_id: Option<i64>,
+    /// Designations of the lineages the night extended or seeded.
+    lineages: HashSet<String>,
+}
+
+impl LatestNight {
+    /// Folds the rows of [`LATEST_NIGHT_LINEAGES_QUERY`].
+    ///
+    /// # Arguments
+    /// * `rows` — the query's rows; their `NULL` designations (a night that
+    ///   touched no lineage, no night at all) are skipped.
+    ///
+    /// # Return
+    /// The night and its lineages.
+    fn from_rows(rows: Vec<LatestNightRow>) -> Self {
+        let night_id = rows.iter().find_map(|row| row.night_id);
+        let lineages = rows
+            .into_iter()
+            .filter_map(|row| row.lineage_designation)
+            .collect();
+        Self { night_id, lineages }
+    }
+
+    /// Whether the night extended or seeded a lineage.
+    ///
+    /// # Arguments
+    /// * `lineage_designation` — the lineage's designation.
+    fn touched(&self, lineage_designation: &str) -> bool {
+        self.lineages.contains(lineage_designation)
+    }
+}
+
+/// The latest night and its lineages, see [`LATEST_NIGHT_LINEAGES_QUERY`].
+///
+/// # Errors
+///
+/// The query failing.
+async fn fetch_latest_night(pool: &PgPool) -> Result<LatestNight, sqlx::Error> {
+    let rows: Vec<LatestNightRow> = sqlx::query_as(LATEST_NIGHT_LINEAGES_QUERY)
+        .fetch_all(pool)
+        .await?;
+    Ok(LatestNight::from_rows(rows))
+}
+
 /// One branch, carrying exactly the columns the table and the plot render.
 /// `family` is the parsed enum (one byte) rather than the `TEXT` label, and
 /// the orbital elements are `f32` because the plot only ever feeds them to
@@ -383,6 +442,9 @@ pub struct BranchRow {
     pub quality_tier: QualityTier,
     /// Class of the branch's lineage (the same for all its branches).
     pub class: LineageClass,
+    /// Whether the latest night extended or seeded the branch's lineage
+    /// (the same for all its branches), see [`PopulationScope::keeps`].
+    pub in_latest_night: bool,
     /// Raw Kalman attributable state, `f64` (unlike the `f32` orbital
     /// elements above, which only ever feed the (a, e) plot) — see the field
     /// comment on [`SnapshotRow`] for why this is carried at all. `epoch` is
@@ -415,6 +477,9 @@ pub struct LineageEntry {
     pub others: Range<u32>,
     /// The lineage's class, which the class filter applies to.
     pub class: LineageClass,
+    /// Whether the latest night extended or seeded the lineage, which the
+    /// population scope applies to.
+    pub in_latest_night: bool,
     /// `lineage_designation` lowercased once, so the search box's
     /// case-insensitive substring match (the old `ILIKE '%…%'`) is a plain
     /// `str::contains` with no per-row allocation.
@@ -433,10 +498,15 @@ pub struct Snapshot {
     /// only cost ~20 ms, but paying it once at build time keeps every
     /// interaction bounded by the page size instead of the population.
     sorted: [Vec<u32>; SortColumn::ALL.len()],
-    /// The (a, e) plot's series, one payload per [`LineageClass`], indexed by
+    /// The (a, e) plot's series, one payload per [`PopulationScope`] and
+    /// [`LineageClass`], indexed by [`PopulationScope::index`] then
     /// [`LineageClass::index`]: the client only downloads the classes it
-    /// shows.
-    pub series: [SeriesPayload; LineageClass::ALL.len()],
+    /// shows, within the scope it shows. Read through [`Snapshot::series`].
+    series: [[SeriesPayload; LineageClass::ALL.len()]; PopulationScope::ALL.len()],
+    /// The latest night with a `night_summary` row when the snapshot was
+    /// built, the one [`PopulationScope::LatestNight`] refers to; `None`
+    /// before the first published night.
+    pub latest_night: Option<i64>,
     pub n_branches: i64,
     pub n_hypotheses: i64,
     pub n_lineages: i64,
@@ -454,6 +524,15 @@ impl Snapshot {
     /// default `lineage_id ASC` order (which `lineages` is already in).
     pub fn order(&self, column: Option<SortColumn>) -> Option<&[u32]> {
         column.map(|c| self.sorted[c.index()].as_slice())
+    }
+
+    /// The (a, e) series payload of one lineage class within one scope.
+    ///
+    /// # Arguments
+    /// * `scope` — the population scope.
+    /// * `class` — the lineage class.
+    pub fn series(&self, scope: PopulationScope, class: LineageClass) -> &SeriesPayload {
+        &self.series[scope.index()][class.index()]
     }
 }
 
@@ -476,10 +555,36 @@ pub struct SeriesPayload {
 }
 
 impl SeriesPayload {
-    /// Encodes the series of one class.
+    /// Encodes the series of every class within one scope.
     ///
     /// # Arguments
-    /// * `branches` — every branch of the class.
+    /// * `branches` — every branch of the snapshot.
+    /// * `scope` — the scope, applied through
+    ///   [`BranchRow::in_latest_night`].
+    ///
+    /// # Return
+    /// One payload per class, indexed by [`LineageClass::index`].
+    ///
+    /// # Errors
+    /// [`SeriesWireError`] if a series cannot be encoded.
+    fn encode_scope(
+        branches: &[BranchRow],
+        scope: PopulationScope,
+    ) -> Result<[Self; LineageClass::ALL.len()], SeriesWireError> {
+        let [first, second, third] = LineageClass::ALL.map(|class| {
+            Self::encode(
+                branches
+                    .iter()
+                    .filter(|b| b.class == class && scope.keeps(b.in_latest_night)),
+            )
+        });
+        Ok([first?, second?, third?])
+    }
+
+    /// Encodes the series of one class within one scope.
+    ///
+    /// # Arguments
+    /// * `branches` — every branch of the class the scope keeps.
     ///
     /// # Return
     /// The payload, its entity tag and its point count.
@@ -568,6 +673,7 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
         latest_failure_at,
         cross_match,
         best_orbits,
+        latest_night,
     ) = tokio::try_join!(
         tracked(
             BuildStep::Branches,
@@ -590,6 +696,7 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
             crate::cross_match_status::build_cross_match_index(pool)
         ),
         tracked(BuildStep::BestOrbits, build_best_orbit_index(pool)),
+        tracked(BuildStep::LatestNight, fetch_latest_night(pool)),
     )?;
 
     let quality = QualityIndex {
@@ -607,6 +714,7 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
                 n_archived,
                 &quality,
                 &best_orbits,
+                &latest_night,
                 marker,
             )
         }),
@@ -625,6 +733,8 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
 ///   `orbit_fits` row over its Kalman-bank state for the (a, e) plot's
 ///   position and the family badge, matching the identity card's own
 ///   n-body-over-IOD-over-Kalman priority.
+/// * `latest_night` — the latest night and its lineages, see
+///   [`fetch_latest_night`]: marks [`BranchRow::in_latest_night`].
 /// * `marker` — the [`DataMarker`] read before the queries, stored as-is.
 ///
 /// # Errors
@@ -636,6 +746,7 @@ fn assemble(
     n_archived: i64,
     quality: &QualityIndex,
     best_orbits: &HashMap<i64, crate::best_orbit::OrbitCandidate>,
+    latest_night: &LatestNight,
     marker: DataMarker,
 ) -> Result<Snapshot, SeriesWireError> {
     let mut branches: Vec<BranchRow> = rows
@@ -659,6 +770,7 @@ fn assemble(
             );
             let quality_tier = quality.tier_for(&row);
             let class = class_of(row.class.as_deref());
+            let in_latest_night = latest_night.touched(&row.lineage_designation);
 
             BranchRow {
                 branch_id: row.branch_id,
@@ -675,6 +787,7 @@ fn assemble(
                 eccentricity,
                 quality_tier,
                 class,
+                in_latest_night,
                 ra: row.ra,
                 dec: row.dec,
                 ra_dot: row.ra_dot,
@@ -721,6 +834,7 @@ fn assemble(
                     best: i,
                     others: start..start,
                     class: branch.class,
+                    in_latest_night: branch.in_latest_night,
                     search_key: branch.lineage_designation.to_lowercase().into_boxed_str(),
                 });
             }
@@ -728,11 +842,10 @@ fn assemble(
     }
 
     let sorted = build_orders(&branches, &lineages);
-    // One payload per class, in `LineageClass::ALL` order (so indexed by
-    // `LineageClass::index`).
-    let [first, second, third] = LineageClass::ALL
-        .map(|class| SeriesPayload::encode(branches.iter().filter(|b| b.class == class)));
-    let series = [first?, second?, third?];
+    let series = [
+        SeriesPayload::encode_scope(&branches, PopulationScope::All)?,
+        SeriesPayload::encode_scope(&branches, PopulationScope::LatestNight)?,
+    ];
 
     let n_branches = branches.len() as i64;
     let n_lineages = lineages.len() as i64;
@@ -743,6 +856,7 @@ fn assemble(
         others_idx,
         sorted,
         series,
+        latest_night: latest_night.night_id,
         n_branches,
         n_hypotheses,
         n_lineages,
@@ -856,6 +970,8 @@ pub struct PageQuery<'a> {
     pub hidden_families: &'a [DynamicalFamily],
     pub hidden_tiers: &'a [QualityTier],
     pub hidden_classes: &'a [LineageClass],
+    /// Keeps every lineage, or only those of the latest night.
+    pub scope: PopulationScope,
     pub sort_column: Option<SortColumn>,
     pub descending: bool,
     pub offset: usize,
@@ -873,6 +989,9 @@ impl Snapshot {
     pub fn page(&self, query: &PageQuery<'_>) -> (Vec<u32>, i64) {
         let matches = |&idx: &u32| -> bool {
             let entry = &self.lineages[idx as usize];
+            if !query.scope.keeps(entry.in_latest_night) {
+                return false;
+            }
             if !query.search.is_empty() && !entry.search_key.contains(query.search) {
                 return false;
             }
@@ -1019,6 +1138,7 @@ mod tests {
             hidden_families: hidden,
             hidden_tiers: &[],
             hidden_classes: &[],
+            scope: PopulationScope::All,
             sort_column,
             descending,
             offset: 0,
@@ -1067,6 +1187,7 @@ mod tests {
             n_archived,
             &quality,
             &HashMap::new(),
+            &LatestNight::default(),
             test_marker(),
         )
         .expect("assembles")
@@ -1264,7 +1385,9 @@ mod tests {
         );
 
         let series = crate::homepage::series_wire::decode_series(
-            &snap.series[LineageClass::Protected.index()].payload,
+            &snap
+                .series(PopulationScope::All, LineageClass::Protected)
+                .payload,
         )
         .expect("snapshot payload decodes");
         let families: Vec<DynamicalFamily> = series.iter().map(|s| s.family).collect();
@@ -1296,8 +1419,16 @@ mod tests {
             latest_failure_at: HashMap::new(),
             cross_match: HashSet::new(),
         };
-        let snap =
-            assemble(rows, 0, 0, &quality, &HashMap::new(), test_marker()).expect("assembles");
+        let snap = assemble(
+            rows,
+            0,
+            0,
+            &quality,
+            &HashMap::new(),
+            &LatestNight::default(),
+            test_marker(),
+        )
+        .expect("assembles");
 
         assert_eq!(
             snap.branches[snap.lineages[0].best as usize].quality_tier,
@@ -1317,6 +1448,7 @@ mod tests {
                 hidden_families: &[],
                 hidden_tiers: &hidden,
                 hidden_classes: &[],
+                scope: PopulationScope::All,
                 sort_column: None,
                 descending: false,
                 offset: 0,
@@ -1345,8 +1477,16 @@ mod tests {
             latest_failure_at: HashMap::new(),
             cross_match: HashSet::new(),
         };
-        let snap =
-            assemble(rows, 0, 0, &quality, &HashMap::new(), test_marker()).expect("assembles");
+        let snap = assemble(
+            rows,
+            0,
+            0,
+            &quality,
+            &HashMap::new(),
+            &LatestNight::default(),
+            test_marker(),
+        )
+        .expect("assembles");
 
         // Default click direction (`SortDirection::Desc`) must surface the
         // best tier first, exactly like every other column's "larger first"
@@ -1373,7 +1513,7 @@ mod tests {
         let snap = assemble_default(rows, 0, 0);
 
         let points = |class: LineageClass| {
-            let payload = &snap.series[class.index()];
+            let payload = snap.series(PopulationScope::All, class);
             let series = crate::homepage::series_wire::decode_series(&payload.payload)
                 .expect("snapshot payload decodes");
             let designations: Vec<Box<str>> = series
@@ -1409,5 +1549,87 @@ mod tests {
 
         q.hidden_classes = &[];
         assert_eq!(ids(&snap, &q), vec![10, 20, 30]);
+    }
+
+    /// A snapshot whose latest night touched lineages `L20` and `L40` (a
+    /// designation absent from the trajectory tables, e.g. archived since).
+    fn snapshot_with_latest_night(rows: Vec<SnapshotRow>) -> Snapshot {
+        let quality = all_not_fitted(&rows);
+        let latest_night = LatestNight::from_rows(
+            ["L20", "L40"]
+                .map(|designation| LatestNightRow {
+                    night_id: Some(61_000),
+                    lineage_designation: Some(designation.to_string()),
+                })
+                .into(),
+        );
+        assemble(
+            rows,
+            0,
+            0,
+            &quality,
+            &HashMap::new(),
+            &latest_night,
+            test_marker(),
+        )
+        .expect("assembles")
+    }
+
+    #[test]
+    fn latest_night_folds_null_rows() {
+        let none = LatestNight::from_rows(vec![LatestNightRow {
+            night_id: None,
+            lineage_designation: None,
+        }]);
+        assert_eq!(none, LatestNight::default());
+
+        let quiet = LatestNight::from_rows(vec![LatestNightRow {
+            night_id: Some(61_000),
+            lineage_designation: None,
+        }]);
+        assert_eq!(quiet.night_id, Some(61_000));
+        assert!(quiet.lineages.is_empty());
+    }
+
+    #[test]
+    fn latest_night_scope_filters_the_listing() {
+        let snap = snapshot_with_latest_night(vec![
+            row(1, 10, 0.0, "MB>Inner", None),
+            row(2, 20, 0.0, "MB>Inner", None),
+            row(3, 30, 0.0, "MB>Inner", None),
+        ]);
+        assert_eq!(snap.latest_night, Some(61_000));
+
+        let mut q = query(None, false, &[], "");
+        assert_eq!(ids(&snap, &q), vec![10, 20, 30]);
+        q.scope = PopulationScope::LatestNight;
+        assert_eq!(ids(&snap, &q), vec![20]);
+        assert_eq!(snap.page(&q).1, 1, "the count must agree with the listing");
+    }
+
+    #[test]
+    fn latest_night_scope_has_its_own_series_payload() {
+        let snap = snapshot_with_latest_night(vec![
+            row(1, 10, 0.0, "Trojan", None),
+            row(2, 20, 0.0, "NEA>Apollo", None),
+            row(3, 20, 1.0, "NEA>Apollo", None),
+        ]);
+        let designations = |scope: PopulationScope| {
+            let payload = snap.series(scope, LineageClass::Protected);
+            let series = crate::homepage::series_wire::decode_series(&payload.payload)
+                .expect("snapshot payload decodes");
+            let designations: Vec<Box<str>> = series
+                .into_iter()
+                .flat_map(|s| s.lineage_designations)
+                .collect();
+            assert_eq!(designations.len() as u64, payload.n_points);
+            designations
+        };
+        assert_eq!(designations(PopulationScope::All).len(), 3);
+        // Every branch of the touched lineage, not only its best one.
+        assert_eq!(
+            designations(PopulationScope::LatestNight),
+            vec![Box::from("L20"), Box::from("L20")]
+        );
     }
 }

@@ -17,6 +17,7 @@ use crate::homepage::population_plot_glossary::PopulationPlotGlossary;
 #[cfg(target_arch = "wasm32")]
 use crate::homepage::quality_tier::marker_for;
 use crate::homepage::quality_tier::QualityTier;
+use crate::homepage::scope::PopulationScope;
 use crate::homepage::series_wire::SeriesWireError;
 #[cfg(target_arch = "wasm32")]
 use crate::homepage::series_wire::{decode_series, population_series_path};
@@ -89,9 +90,11 @@ pub type PopulationSeries = Result<Option<Vec<PlotSeries>>, SeriesLoadError>;
 /// How often to re-check whether the homepage snapshot has finished building.
 const WARMUP_POLL_MS: u64 = 1000;
 
-/// Fetches and decodes the population series of the classes shown.
+/// Fetches and decodes the population series of the classes shown, within
+/// one scope.
 ///
 /// # Arguments
+/// * `scope` — every lineage, or only those of the latest night.
 /// * `shown` — the classes to fetch, in the order their series are
 ///   concatenated.
 ///
@@ -101,10 +104,13 @@ const WARMUP_POLL_MS: u64 = 1000;
 ///
 /// # Errors
 /// The first [`SeriesLoadError`] of [`fetch_class_series`].
-async fn fetch_population_series(shown: Vec<LineageClass>) -> PopulationSeries {
+async fn fetch_population_series(
+    scope: PopulationScope,
+    shown: Vec<LineageClass>,
+) -> PopulationSeries {
     let mut series = Vec::new();
     for class in shown {
-        match fetch_class_series(class).await? {
+        match fetch_class_series(scope, class).await? {
             Some(class_series) => series.extend(class_series),
             None => return Ok(None),
         }
@@ -112,14 +118,15 @@ async fn fetch_population_series(shown: Vec<LineageClass>) -> PopulationSeries {
     Ok(Some(series))
 }
 
-/// Fetches and decodes the population series of one lineage class from
-/// [`population_series_path`].
+/// Fetches and decodes the population series of one lineage class within
+/// one scope from [`population_series_path`].
 ///
 /// A plain `fetch` GET rather than a server function so the browser's HTTP
 /// cache applies: the route answers with an `ETag`, and an unchanged
 /// snapshot is revalidated with a `304` instead of being downloaded again.
 ///
 /// # Arguments
+/// * `scope` — the population scope.
 /// * `class` — the class to fetch.
 ///
 /// # Return
@@ -130,7 +137,7 @@ async fn fetch_population_series(shown: Vec<LineageClass>) -> PopulationSeries {
 /// [`SeriesLoadError`] on a network failure, any other non-success status, or
 /// an undecodable payload.
 #[cfg(target_arch = "wasm32")]
-async fn fetch_class_series(class: LineageClass) -> PopulationSeries {
+async fn fetch_class_series(scope: PopulationScope, class: LineageClass) -> PopulationSeries {
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
 
@@ -139,7 +146,7 @@ async fn fetch_class_series(class: LineageClass) -> PopulationSeries {
     let window =
         web_sys::window().ok_or_else(|| SeriesLoadError::Fetch("no window".to_string()))?;
     let response: web_sys::Response =
-        JsFuture::from(window.fetch_with_str(&population_series_path(class)))
+        JsFuture::from(window.fetch_with_str(&population_series_path(scope, class)))
             .await
             .map_err(js_error)?
             .dyn_into()
@@ -162,7 +169,7 @@ async fn fetch_class_series(class: LineageClass) -> PopulationSeries {
 /// data (only the wasm client fetches it), so this never resolves and the
 /// resource stays in its initial loading state during SSR.
 #[cfg(not(target_arch = "wasm32"))]
-async fn fetch_class_series(_class: LineageClass) -> PopulationSeries {
+async fn fetch_class_series(_scope: PopulationScope, _class: LineageClass) -> PopulationSeries {
     std::future::pending().await
 }
 
@@ -193,6 +200,9 @@ pub fn shown_classes(hidden: &HashSet<LineageClass>) -> Vec<LineageClass> {
 ///   so that hiding seeds and young lineages (the default) also spares their
 ///   download. Toggling one refetches; the classes already loaded are only
 ///   revalidated (`304`) thanks to their `ETag`.
+/// * `scope` — every lineage, or only those of the latest night: each scope
+///   has its own payloads, so switching refetches (and revalidates on the
+///   way back).
 ///
 /// # Return
 /// The raw fetch resource: `Ok(None)` while the snapshot is still building
@@ -201,10 +211,11 @@ pub fn shown_classes(hidden: &HashSet<LineageClass>) -> Vec<LineageClass> {
 pub fn use_population_series(
     refresh_token: Signal<u64>,
     hidden_classes: Signal<HashSet<LineageClass>>,
+    scope: Signal<PopulationScope>,
 ) -> Resource<PopulationSeries> {
     let mut orbital_data = use_resource(move || async move {
         let _ = refresh_token();
-        fetch_population_series(shown_classes(&hidden_classes())).await
+        fetch_population_series(scope(), shown_classes(&hidden_classes())).await
     });
 
     // `Ok(None)` means the snapshot is still building — poll for it.
@@ -410,18 +421,23 @@ pub fn DynamicPopPlot(
     }
 }
 
-/// Number of points (branches) of each lineage class in the served
-/// snapshot, in [`LEGEND_ORDER`] — what the class legend counts,
+/// Number of points (branches) of each lineage class within one scope of
+/// the served snapshot, in [`LEGEND_ORDER`] — what the class legend counts,
 /// including the classes the client does not download.
+///
+/// # Arguments
+/// * `scope` — every lineage, or only those of the latest night.
 ///
 /// # Return
 /// `None` while the snapshot is still building.
 #[server]
-pub async fn get_class_counts() -> Result<Option<Vec<(LineageClass, u64)>>, ServerFnError> {
+pub async fn get_class_counts(
+    scope: PopulationScope,
+) -> Result<Option<Vec<(LineageClass, u64)>>, ServerFnError> {
     Ok(crate::homepage::snapshot::snapshot().map(|snap| {
         LEGEND_ORDER
             .into_iter()
-            .map(|class| (class, snap.series[class.index()].n_points))
+            .map(|class| (class, snap.series(scope, class).n_points))
             .collect()
     }))
 }
@@ -433,18 +449,20 @@ pub async fn get_class_counts() -> Result<Option<Vec<(LineageClass, u64)>>, Serv
 /// Kept alive independently of which view is active by taking the shared
 /// [`use_population_series`] resource rather than fetching its own copy. The
 /// family and tier rows count the points of the classes shown; the class row
-/// counts every class, from [`get_class_counts`].
+/// counts every class, from [`get_class_counts`]. All three count within the
+/// population scope (`scope`) only.
 #[component]
 pub fn PopulationLegendBar(
     orbital_data: Resource<PopulationSeries>,
     hidden_families: Signal<HashSet<DynamicalFamily>>,
     hidden_tiers: Signal<HashSet<QualityTier>>,
     hidden_classes: Signal<HashSet<LineageClass>>,
+    scope: Signal<PopulationScope>,
     refresh_token: Signal<u64>,
 ) -> Element {
     let mut class_counts = use_resource(move || async move {
         let _ = refresh_token();
-        get_class_counts().await
+        get_class_counts(scope()).await
     });
 
     // `Ok(None)` means the snapshot is still building — poll for it.
