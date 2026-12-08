@@ -18,6 +18,7 @@ pub mod footer;
 pub mod format_epoch;
 mod help_popover;
 pub mod homepage;
+pub mod keyset;
 pub mod lineage_page;
 pub mod lsst_band;
 pub mod nights;
@@ -34,6 +35,7 @@ pub mod survey;
 /// A dedicated Postgres database for the tests that need one.
 #[cfg(all(test, feature = "server"))]
 mod test_database;
+pub mod trash;
 
 use dioxus::prelude::*;
 
@@ -62,6 +64,7 @@ use crate::nights::page::NightsPage;
 use crate::orbit_fit_page::OrbitFitPage;
 use crate::shell::AppShell;
 use crate::submission_dashboard::SubmissionDashboardPage;
+use crate::trash::page::TrashPage;
 
 /// Platform-agnostic async sleep, for the app's polling loops (orbit fit job
 /// status, homepage snapshot warm-up, search debounce).
@@ -332,6 +335,9 @@ mod route {
                 #[route("/lineages?:search")]
                 LineagesPage { search: String },
             #[end_layout]
+
+            #[route("/trash")]
+            TrashPage {},
 
             #[route("/lineage/:lineage_id")]
             LineagePage { lineage_id: String },

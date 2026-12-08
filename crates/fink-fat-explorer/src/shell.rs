@@ -19,6 +19,7 @@ enum Section {
     Nights,
     Population,
     Lineages,
+    Trash,
     CrossMatch,
     Submission,
     Api,
@@ -26,10 +27,11 @@ enum Section {
 
 impl Section {
     /// Every section, in navbar order.
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Self::Nights,
         Self::Population,
         Self::Lineages,
+        Self::Trash,
         Self::CrossMatch,
         Self::Submission,
         Self::Api,
@@ -40,6 +42,7 @@ impl Section {
             Self::Nights => "Nights",
             Self::Population => "Population",
             Self::Lineages => "Lineages",
+            Self::Trash => "Trash",
             Self::CrossMatch => "Cross-match",
             Self::Submission => "Submission",
             Self::Api => "API",
@@ -54,6 +57,7 @@ impl Section {
             Self::Lineages => Route::LineagesPage {
                 search: String::new(),
             },
+            Self::Trash => Route::TrashPage {},
             Self::CrossMatch => Route::CrossMatchDashboardPage {},
             Self::Submission => Route::SubmissionDashboardPage {},
             Self::Api => Route::ApiDocsPage {},
@@ -75,6 +79,7 @@ impl Section {
             Route::LineagesPage { .. } | Route::LineagePage { .. } | Route::OrbitFitPage { .. } => {
                 Some(Self::Lineages)
             }
+            Route::TrashPage {} => Some(Self::Trash),
             Route::CrossMatchDashboardPage {} => Some(Self::CrossMatch),
             Route::SubmissionDashboardPage {} => Some(Self::Submission),
             Route::ApiDocsPage {} => Some(Self::Api),

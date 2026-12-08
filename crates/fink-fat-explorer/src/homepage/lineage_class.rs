@@ -51,6 +51,32 @@ pub const CLASS_ENTRIES: &[(LineageClass, &str)] = &[
     ),
 ];
 
+/// The one-line tooltip of a class badge: whether the tracker may drop the
+/// lineage on its own.
+pub fn class_hint(class: LineageClass) -> &'static str {
+    match class {
+        LineageClass::Seed | LineageClass::Young => {
+            "May disappear automatically if it stops receiving observations."
+        }
+        LineageClass::Protected => {
+            "Protected: never deleted automatically. If it stops receiving observations, it goes \
+             to the trash, where an admin can reactivate or archive it."
+        }
+    }
+}
+
+/// A class as a daisyUI badge, with [`class_hint`] as tooltip.
+#[component]
+pub fn ClassBadge(class: LineageClass) -> Element {
+    rsx! {
+        span {
+            class: "badge badge-sm {class.badge_class()}",
+            title: "{class_hint(class)}",
+            "{class}"
+        }
+    }
+}
+
 /// [`CLASS_VISIBILITY_NOTE`] followed by [`CLASS_ENTRIES`] as badge-prefixed
 /// definitions. Shared by every homepage help popover that mentions the
 /// lineage class (the legend's class row, the (a, e) plot, the 3D view and

@@ -275,8 +275,13 @@ pub async fn get_lineage_summary(
 
 /// Identity card: lineage designation, family badge, and the key numbers
 /// (arc length, point count, orbit) at a glance. Top-left of the page.
+///
+/// # Props
+/// * `summary` — the lineage's key numbers; `None` when it is not found.
+/// * `children` — shown at the bottom of the card, under the orbit-fit
+///   button (the lineage's lifecycle panel).
 #[component]
-pub fn IdentityCard(summary: Option<LineageSummary>) -> Element {
+pub fn IdentityCard(summary: Option<LineageSummary>, children: Element) -> Element {
     let Some(summary) = summary else {
         return rsx! {
             div { class: "card bg-base-100 shadow-sm",
@@ -369,6 +374,8 @@ pub fn IdentityCard(summary: Option<LineageSummary>) -> Element {
                     class: "btn btn-sm btn-primary",
                     "Fit orbit"
                 }
+
+                {children}
             }
         }
     }

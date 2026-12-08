@@ -165,13 +165,18 @@ pub async fn get_access_level() -> Result<AccessLevel, ServerFnError> {
 }
 
 /// Server functions that write to the database, call the MPC or SkyBot
-/// services, or rebuild heavy server state. Each one calls
-/// [`require_admin`] before anything else.
+/// services, rebuild heavy server state, or show what admins did (the
+/// submissions' ADES headers, the commands on trashed lineages). Each one
+/// calls [`require_admin`] before anything else.
 pub const ADMIN_SERVER_FNS: &[&str] = &[
     "check_mpc_submission_status",
+    "enqueue_lineage_commands",
     "export_and_validate_ades",
     "get_submission_candidates",
     "get_submission_xml",
+    "list_command_history",
+    "list_lineage_commands",
+    "list_pending_commands",
     "list_submissions",
     "refresh_snapshot",
     "refresh_submission_status",
@@ -199,6 +204,7 @@ pub const PUBLIC_SERVER_FNS: &[&str] = &[
     "get_last_skybot_query",
     "get_latest_fit_params",
     "get_latest_orbit_fit_result",
+    "get_lineage_lifecycle",
     "get_lineage_observations",
     "get_lineage_orbit3d",
     "get_lineage_summary",
@@ -214,6 +220,7 @@ pub const PUBLIC_SERVER_FNS: &[&str] = &[
     "list_lineages",
     "list_night_lineages",
     "list_night_summaries",
+    "list_trashed_lineages",
     "replay_kalman_branch",
     "start_orbit_fit",
 ];

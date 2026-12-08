@@ -163,7 +163,7 @@ fn NightCounters(summary: NightSummary) -> Element {
 pub fn LineageFateBadge(fate: LineageFate) -> Element {
     match fate {
         LineageFate::Active(class) => rsx! {
-            span { class: "badge badge-sm {class.badge_class()}", "{class}" }
+            crate::homepage::lineage_class::ClassBadge { class }
         },
         LineageFate::Trashed(class) => rsx! {
             span {

@@ -32,7 +32,7 @@ Every table is created and evolved by the versioned migrations of
 | `archived_trajectories` | engine | LOGGED | Closed trajectories and their final state. |
 | `fink_fat_sync_state` | engine | LOGGED | Record of the last write of the trajectory tables (nightly sync or `convert`): night, generation, tracking run and its id counters, pending requests, counts. |
 | `lineage_status` | engine | LOGGED | One row per lineage of the trajectory tables: its class (`seed`, `young`, `protected`) and whether it is tracked or in the trash (see [Lineage lifecycle](#lineage-lifecycle)). |
-| `lineage_admin_commands` | admin, engine | LOGGED | Queue of admin commands (`delete`, `reactivate`) on trashed lineages, completed with their outcome by the engine's sync. |
+| `lineage_admin_commands` | admin, engine | LOGGED | Queue of admin commands (`delete`, `reactivate`) on trashed lineages, queued from the explorer's admin instance with an optional note (at most one pending command per lineage), completed with their outcome by the engine's sync. |
 | `lineage_overview` | engine | LOGGED | One row per lineage of the trajectory tables: its best branch (`fink_fat_ranked_llr(cumulative_llr) DESC, branch_id ASC`) and that branch's figures, with its class and status. Recomputed from `branches` and `lineage_status` by every write of the trajectory tables (see [Per-night tables and lineage overview](#per-night-tables-and-lineage-overview)). |
 | `night_summary`, `night_lineage_updates` | engine | LOGGED | What happened during each night the stream published: alerts by fate, visits, lineages extended or seeded, trashed or reactivated. History: written once per night, never rewritten. |
 | `orbit_fits`, `orbit_fit_failures` | explorer | LOGGED | Orbit fits and failed fit attempts. |
@@ -78,7 +78,7 @@ documented by a `COMMENT ON COLUMN` in that same migration.
 | `src/lineage_tables.rs` | `write_lineage_tables`: the three above, in the transaction of every write of the trajectory tables. |
 | `src/night_sync.rs` | Nightly sync of the trajectory tables, by delta or by full rewrite, each in one transaction (streaming pipeline). |
 | `src/sync_state.rs` | `fink_fat_sync_state`: the record of each write (with its tracking run), and the choice between delta, full rewrite, reset and refusal. |
-| `src/queries/` | Read-side SQL text shared by `fink-fat submit` and the explorer, which run it with their own clients: the inputs of the quality tier (`quality_tier.rs`), a lineage's best branch and its observations (`branch.rs`). |
+| `src/queries/` | SQL text shared by `fink-fat submit` and the explorer, which run it with their own clients: the inputs of the quality tier (`quality_tier.rs`), a lineage's best branch and its observations (`branch.rs`), the per-night history (`nights.rs`), the trash, a lineage's lifecycle and the queuing of admin commands (`lifecycle.rs`, the one write). |
 | `src/error.rs` | `SqlError`. |
 | `sql/**/*.sql` | The DDL itself, kept as plain SQL so it can be read, diffed, linted and run with `psql` (see [SQL scripts](#sql-scripts)). |
 | `examples/create_schema.rs` | Recreates a database and creates every table in it, without data (used to generate the schema docs, and to try the migrations on a throwaway database). |

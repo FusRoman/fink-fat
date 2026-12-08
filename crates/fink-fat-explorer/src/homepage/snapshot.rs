@@ -43,6 +43,7 @@ use crate::homepage::scope::PopulationScope;
 use crate::homepage::series_route::etag_for;
 use crate::homepage::series_wire::{encode_series, SeriesWireError};
 use crate::homepage::snapshot_refresh::{tracked, BuildStep};
+use crate::trash::status_filter::StatusFilter;
 use fink_fat_sql::queries::nights::LATEST_NIGHT_LINEAGES_QUERY;
 use fink_fat_sql::queries::quality_tier::{
     ELIGIBLE_BRANCH_QUERY, LATEST_ORBIT_FIT_FAILURE_QUERY, LATEST_ORBIT_FIT_QUERY,
@@ -64,6 +65,9 @@ struct SnapshotRow {
     /// `lineage_status.class` of the branch's lineage; `None` if the lineage
     /// has no `lineage_status` row (see [`class_of`]).
     class: Option<String>,
+    /// `lineage_status.status` of the branch's lineage; `None` without a
+    /// row (counted as active).
+    status: Option<String>,
     semi_major_axis: f64,
     eccentricity: f64,
     // Raw Kalman attributable state — not used by the (a, e) plot or the
@@ -95,15 +99,15 @@ struct SnapshotRow {
 /// The one query the whole homepage is built from: every branch, joined to its
 /// best hypothesis' state, precomputed by `fink-fat convert` in
 /// `branch_best_state` (one row per branch, so this is a hash join of two
-/// sequential scans), and to its lineage's class in `lineage_status` (one
-/// row per lineage). A branch without any hypothesis has no
+/// sequential scans), and to its lineage's class and status in
+/// `lineage_status` (one row per lineage). A branch without any hypothesis has no
 /// `branch_best_state` row and is left out, as the former per-branch
 /// best-hypothesis lookup did.
 const SNAPSHOT_QUERY: &str = "
     SELECT b.branch_id, b.lineage_id, b.designation, b.lineage_designation,
            b.cumulative_llr, b.n_real_updates,
            b.arc_length_days, b.n_nights, b.median_inter_night_dt_days,
-           b.well_sampled_nights, ls.class,
+           b.well_sampled_nights, ls.class, ls.status,
            s.semi_major_axis, s.eccentricity,
            s.ra, s.dec, s.ra_dot, s.dec_dot, s.rho, s.rho_dot, s.epoch,
            s.r_obs_x, s.r_obs_y, s.r_obs_z, s.v_obs_x, s.v_obs_y, s.v_obs_z
@@ -445,6 +449,9 @@ pub struct BranchRow {
     /// Whether the latest night extended or seeded the branch's lineage
     /// (the same for all its branches), see [`PopulationScope::keeps`].
     pub in_latest_night: bool,
+    /// Whether the branch's lineage is in the trash (the same for all its
+    /// branches), see [`StatusFilter::keeps`].
+    pub trashed: bool,
     /// Raw Kalman attributable state, `f64` (unlike the `f32` orbital
     /// elements above, which only ever feed the (a, e) plot) — see the field
     /// comment on [`SnapshotRow`] for why this is carried at all. `epoch` is
@@ -480,6 +487,9 @@ pub struct LineageEntry {
     /// Whether the latest night extended or seeded the lineage, which the
     /// population scope applies to.
     pub in_latest_night: bool,
+    /// Whether the lineage is in the trash, which the status filter applies
+    /// to.
+    pub trashed: bool,
     /// `lineage_designation` lowercased once, so the search box's
     /// case-insensitive substring match (the old `ILIKE '%…%'`) is a plain
     /// `str::contains` with no per-row allocation.
@@ -771,6 +781,7 @@ fn assemble(
             let quality_tier = quality.tier_for(&row);
             let class = class_of(row.class.as_deref());
             let in_latest_night = latest_night.touched(&row.lineage_designation);
+            let trashed = row.status.as_deref() == Some("trashed");
 
             BranchRow {
                 branch_id: row.branch_id,
@@ -788,6 +799,7 @@ fn assemble(
                 quality_tier,
                 class,
                 in_latest_night,
+                trashed,
                 ra: row.ra,
                 dec: row.dec,
                 ra_dot: row.ra_dot,
@@ -835,6 +847,7 @@ fn assemble(
                     others: start..start,
                     class: branch.class,
                     in_latest_night: branch.in_latest_night,
+                    trashed: branch.trashed,
                     search_key: branch.lineage_designation.to_lowercase().into_boxed_str(),
                 });
             }
@@ -972,6 +985,8 @@ pub struct PageQuery<'a> {
     pub hidden_classes: &'a [LineageClass],
     /// Keeps every lineage, or only those of the latest night.
     pub scope: PopulationScope,
+    /// Keeps every lineage, the active ones, or those in the trash.
+    pub status: StatusFilter,
     pub sort_column: Option<SortColumn>,
     pub descending: bool,
     pub offset: usize,
@@ -989,7 +1004,7 @@ impl Snapshot {
     pub fn page(&self, query: &PageQuery<'_>) -> (Vec<u32>, i64) {
         let matches = |&idx: &u32| -> bool {
             let entry = &self.lineages[idx as usize];
-            if !query.scope.keeps(entry.in_latest_night) {
+            if !query.scope.keeps(entry.in_latest_night) || !query.status.keeps(entry.trashed) {
                 return false;
             }
             if !query.search.is_empty() && !entry.search_key.contains(query.search) {
@@ -1105,6 +1120,7 @@ mod tests {
             median_inter_night_dt_days: median,
             well_sampled_nights: 0,
             class: Some("protected".to_string()),
+            status: Some("active".to_string()),
             semi_major_axis,
             eccentricity,
             // Not exercised by any test in this module (those all go through
@@ -1139,6 +1155,7 @@ mod tests {
             hidden_tiers: &[],
             hidden_classes: &[],
             scope: PopulationScope::All,
+            status: StatusFilter::All,
             sort_column,
             descending,
             offset: 0,
@@ -1449,6 +1466,7 @@ mod tests {
                 hidden_tiers: &hidden,
                 hidden_classes: &[],
                 scope: PopulationScope::All,
+                status: StatusFilter::All,
                 sort_column: None,
                 descending: false,
                 offset: 0,
@@ -1549,6 +1567,27 @@ mod tests {
 
         q.hidden_classes = &[];
         assert_eq!(ids(&snap, &q), vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn the_status_filter_selects_by_trash() {
+        let mut rows = vec![
+            row(1, 10, 0.0, "MB>Inner", None),
+            row(2, 20, 0.0, "MB>Inner", None),
+            row(3, 30, 0.0, "MB>Inner", None),
+        ];
+        rows[1].status = Some("trashed".to_string());
+        // No `lineage_status` row: counted as active.
+        rows[2].status = None;
+        let snap = assemble_default(rows, 0, 0);
+
+        let mut q = query(None, false, &[], "");
+        assert_eq!(ids(&snap, &q), vec![10, 20, 30]);
+        q.status = StatusFilter::Active;
+        assert_eq!(ids(&snap, &q), vec![10, 30]);
+        q.status = StatusFilter::Trashed;
+        assert_eq!(ids(&snap, &q), vec![20]);
+        assert_eq!(snap.page(&q).1, 1, "the count must agree with the listing");
     }
 
     /// A snapshot whose latest night touched lineages `L20` and `L40` (a

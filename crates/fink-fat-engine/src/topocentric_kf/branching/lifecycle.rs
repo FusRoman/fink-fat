@@ -179,33 +179,9 @@ impl<'state_lf, 'bank_config> TrashedLineage<'state_lf, 'bank_config> {
     }
 }
 
-/// What an admin asks for a trashed lineage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminAction {
-    /// Archive the lineage and drop it from the trash.
-    Delete,
-    /// Put the lineage back in the live set.
-    Reactivate,
-}
-
-impl AdminAction {
-    /// The action as stored in `lineage_admin_commands.action`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Delete => "delete",
-            Self::Reactivate => "reactivate",
-        }
-    }
-
-    /// The action stored as `text`, `None` when unknown.
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "delete" => Some(Self::Delete),
-            "reactivate" => Some(Self::Reactivate),
-            _ => None,
-        }
-    }
-}
+/// What an admin asks for a trashed lineage. Defined in `fink-fat-types`,
+/// shared with the SQL writers and the explorer, which queues it.
+pub use fink_fat_types::AdminAction;
 
 /// One admin command, as queued in the database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,28 +194,9 @@ pub struct AdminCommand {
     pub action: AdminAction,
 }
 
-/// What applying an [`AdminCommand`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub enum CommandOutcome {
-    /// The lineage left the trash for the archive.
-    Deleted,
-    /// The lineage left the trash for the live set.
-    Reactivated,
-    /// No trashed lineage has this designation (unknown, live, or already
-    /// taken out by an earlier command): nothing done.
-    NotInTrash,
-}
-
-impl CommandOutcome {
-    /// The outcome as stored in `lineage_admin_commands.outcome`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Deleted => "deleted",
-            Self::Reactivated => "reactivated",
-            Self::NotInTrash => "not_in_trash",
-        }
-    }
-}
+/// What applying an [`AdminCommand`] did. Defined in `fink-fat-types`,
+/// shared with the SQL writers and the explorer, which shows it.
+pub use fink_fat_types::CommandOutcome;
 
 /// A command the engine applied, with its outcome, kept until the database
 /// records it (see the [module doc](self#exactly-once)).
