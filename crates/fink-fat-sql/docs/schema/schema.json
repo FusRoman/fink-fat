@@ -3687,6 +3687,12 @@
           "type": "timestamp with time zone",
           "nullable": true,
           "comment": "When its outcome was written; NULL while pending."
+        },
+        {
+          "name": "note",
+          "type": "text",
+          "nullable": true,
+          "comment": "Free text written by the admin who queued the command (why it was queued); NULL when none. At most 500 characters."
         }
       ],
       "indexes": [
@@ -3714,6 +3720,15 @@
             "lineage_designation",
             "id"
           ]
+        },
+        {
+          "name": "idx_lineage_admin_commands_one_pending",
+          "def": "CREATE UNIQUE INDEX idx_lineage_admin_commands_one_pending ON public.lineage_admin_commands USING btree (lineage_designation) WHERE (outcome IS NULL)",
+          "table": "public.lineage_admin_commands",
+          "columns": [
+            "lineage_designation"
+          ],
+          "comment": "At most one pending command (outcome NULL) per lineage; the explorer queues with ON CONFLICT DO NOTHING on this index."
         }
       ],
       "constraints": [
@@ -3777,6 +3792,16 @@
           "referenced_table": "",
           "columns": [
             "lineage_designation"
+          ]
+        },
+        {
+          "name": "lineage_admin_commands_note_check",
+          "type": "CHECK",
+          "def": "CHECK (((note IS NULL) OR (char_length(note) \u003c= 500)))",
+          "table": "public.lineage_admin_commands",
+          "referenced_table": "",
+          "columns": [
+            "note"
           ]
         },
         {
