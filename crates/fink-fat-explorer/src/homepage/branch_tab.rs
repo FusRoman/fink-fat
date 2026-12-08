@@ -4,10 +4,12 @@ use std::collections::HashSet;
 
 use crate::homepage::family::DynamicalFamily;
 use crate::homepage::interaction::{Pagination, SortColumn, SortDirection, PAGE_SIZE};
-use crate::homepage::lineage_class::LineageClass;
+use crate::homepage::lineage_class::{ClassBadge, LineageClass};
 use crate::homepage::lineage_table_glossary::LineageTableGlossary;
 use crate::homepage::quality_tier::QualityTier;
 use crate::homepage::scope::PopulationScope;
+use crate::trash::badges::TrashedBadge;
+use crate::trash::status_filter::StatusFilter;
 use crate::Route;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -29,6 +31,8 @@ struct Branch {
 struct LineageGroup {
     lineage_id: i64,
     class: LineageClass,
+    /// Whether the lineage is in the trash.
+    trashed: bool,
     best: Branch,
     others: Vec<Branch>,
 }
@@ -41,15 +45,16 @@ struct LineagePage {
     total_lineages: i64,
 }
 
-/// What the listing keeps besides the search text: the legend's filters and
-/// the population scope. Each hidden set is sent sorted, for a stable
-/// request shape.
+/// What the listing keeps besides the search text: the legend's filters,
+/// the population scope and the table's status filter. Each hidden set is
+/// sent sorted, for a stable request shape.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct LineageFilters {
     hidden_families: Vec<DynamicalFamily>,
     hidden_tiers: Vec<QualityTier>,
     hidden_classes: Vec<LineageClass>,
     scope: PopulationScope,
+    status: StatusFilter,
 }
 
 /// Served entirely from the in-RAM homepage snapshot — see
@@ -87,6 +92,7 @@ async fn list_lineages(
         hidden_tiers: &filters.hidden_tiers,
         hidden_classes: &filters.hidden_classes,
         scope: filters.scope,
+        status: filters.status,
         sort_column,
         descending: sort_direction == SortDirection::Desc,
         offset: (page * PAGE_SIZE).max(0) as usize,
@@ -114,6 +120,7 @@ async fn list_lineages(
             LineageGroup {
                 lineage_id: entry.lineage_id,
                 class: entry.class,
+                trashed: entry.trashed,
                 best: to_branch(&snap.branches[entry.best as usize]),
                 others: snap.others_idx[entry.others.start as usize..entry.others.end as usize]
                     .iter()
@@ -278,16 +285,6 @@ fn format_median_dt(days: Option<f64>) -> String {
     }
 }
 
-/// The "Class" column's cell: the lineage's class as a daisyUI badge.
-#[component]
-fn ClassBadge(class: LineageClass) -> Element {
-    rsx! {
-        span {
-            span { class: "badge badge-sm {class.badge_class()}", "{class}" }
-        }
-    }
-}
-
 /// The "Quality" column's cell, shared between a lineage's best-branch row
 /// and its collapsed "others" rows so the badge markup exists once.
 #[component]
@@ -325,7 +322,15 @@ fn LineageTable(groups: Vec<LineageGroup>) -> Element {
                                     "{group.best.lineage_designation}"
                                 }
                             }
-                            ClassBadge { class: group.class }
+                            // A trashed lineage is protected: the trash
+                            // badge says more than the class.
+                            span {
+                                if group.trashed {
+                                    TrashedBadge {}
+                                } else {
+                                    ClassBadge { class: group.class }
+                                }
+                            }
                             span {
                                 span {
                                     class: "badge badge-sm text-white border-0",
@@ -355,7 +360,9 @@ fn LineageTable(groups: Vec<LineageGroup>) -> Element {
                                         class: "grid grid-cols-10 gap-4 items-center px-2 py-1 text-sm hover:bg-base-200 rounded",
                                         span { "{branch.designation}" }
                                         span { "{branch.lineage_designation}" }
-                                        ClassBadge { class: group.class }
+                                        span {
+                                            ClassBadge { class: group.class }
+                                        }
                                         span {
                                             span {
                                                 class: "badge badge-sm text-white border-0",
@@ -400,6 +407,7 @@ pub fn BranchTab(
     let mut current_page = use_signal(|| 0_i64);
     let mut sort_column = use_signal(|| None::<SortColumn>);
     let mut sort_direction = use_signal(|| SortDirection::Desc);
+    let mut status = use_signal(StatusFilter::default);
 
     // The search text the resource actually queries on, trailing the prop by
     // `SEARCH_DEBOUNCE_MS`. `debounce_generation` lets a newer keystroke
@@ -431,6 +439,7 @@ pub fn BranchTab(
             hidden_tiers: hidden_tiers().into_iter().collect(),
             hidden_classes: hidden_classes().into_iter().collect(),
             scope: scope(),
+            status: status(),
         };
         filters.hidden_families.sort();
         filters.hidden_tiers.sort();
@@ -492,6 +501,14 @@ pub fn BranchTab(
         }
     });
 
+    // Same, for the status filter.
+    use_effect(move || {
+        let _ = status();
+        if *current_page.peek() != 0 {
+            current_page.set(0);
+        }
+    });
+
     // `Ok(None)` means the in-RAM snapshot is still being built (first request
     // after a server start, or a rebuild that has not landed yet). Poll rather
     // than leaving the table empty.
@@ -533,10 +550,19 @@ pub fn BranchTab(
                                 h2 { class: "card-title", "Recent lineages" }
                                 LineageTableGlossary {}
                             }
-                            select { class: "select select-bordered select-sm w-40",
-                                option { "All" }
-                                option { "Active" }
-                                option { "Archived" }
+                            select {
+                                class: "select select-bordered select-sm w-40",
+                                "aria-label": "Lineage status",
+                                title: "Active: extended by the tracker. In the trash: protected lineages that stopped receiving observations.",
+                                onchange: move |evt| status.set(StatusFilter::from_key(&evt.value())),
+                                for filter in StatusFilter::ALL {
+                                    option {
+                                        key: "{filter.key()}",
+                                        value: "{filter.key()}",
+                                        selected: status() == filter,
+                                        "{filter.label()}"
+                                    }
+                                }
                             }
                         }
 

@@ -9,11 +9,15 @@
 //! # Module layout
 //!
 //! - [`lineage_class`] — [`LineageClass`], how much evidence a lineage holds.
+//! - [`lineage_lifecycle`] — [`StaleReason`], [`AdminAction`] and
+//!   [`CommandOutcome`], the vocabulary of the lineage trash.
 //! - [`quality_tier`] — [`QualityTier`], the orbit-fit quality cascade
 //!   deciding whether a lineage is worth submitting to the MPC.
 
 pub mod lineage_class;
+pub mod lineage_lifecycle;
 pub mod quality_tier;
 
 pub use lineage_class::LineageClass;
+pub use lineage_lifecycle::{AdminAction, CommandOutcome, StaleReason};
 pub use quality_tier::QualityTier;

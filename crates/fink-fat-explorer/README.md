@@ -22,13 +22,20 @@ clients (see [Public API](#public-api)).
 | --- | --- |
 | `/?night=<night_id>` | Homepage: calendar of the nights published by the streaming pipeline (colored by alerts received), with a panel per night (counters, lineages extended or seeded) and the latest nights. |
 | `/population`, `/population/3d` | Population views served by the in-RAM snapshot: (a, e) distribution, 3D orbits. |
-| `/lineages?search=<text>` | Lineage table, filtered by the same legend as the population views. |
-| `/lineage/:lineage_id` | A lineage: its branches, observations, Kalman metrics, ADES export. |
+| `/lineages?search=<text>` | Lineage table, filtered by the same legend as the population views, and by status (active or in the trash). |
+| `/trash` | The protected lineages the tracker moved out of tracking. On the admin instance: select lineages to reactivate or archive them, and the history of these commands. |
+| `/lineage/:lineage_id` | A lineage: its lifecycle (class, trash, reactivation; admin actions on the admin instance), branches, observations, Kalman metrics, ADES export. An archived lineage shows when it was archived. |
 | `/lineage/:lineage_id/fit` | Orbit fit of a lineage. |
 | `/bulk-fit`, `/bulk-cnd`, `/bulk-skybot` | Bulk jobs: orbit fits, CND and Skybot cross-matches. |
 | `/cross-match` | Cross-match dashboard. |
 | `/submission` | MPC submission dashboard, and the submitter-config generator. |
 | `/api-docs` | Documentation of the public API, with code samples. |
+
+The explorer never changes the tracker's state itself. Reactivating or
+archiving a trashed lineage queues a command in `lineage_admin_commands`; the
+streaming pipeline applies it when it opens the next night, and that night's
+sync publishes the result and the command's outcome. Until then the command
+is shown as pending.
 
 ## Public API
 

@@ -13,7 +13,7 @@ description = "Core engine for the Fink-FAT asteroid detection pipeline."
 
 [dependencies]
 # `LineageClass`, shared with the SQL writers and the explorer.
-fink-fat-types = { workspace = true }
+fink-fat-types = { workspace = true, features = ["rkyv"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
 camino = { workspace = true }

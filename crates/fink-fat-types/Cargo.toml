@@ -1,6 +1,6 @@
 [package]
 name = "fink-fat-types"
-description = "Domain types shared across fink-fat crates, including the wasm client of fink-fat-explorer: lineage class and orbit-fit quality tier."
+description = "Domain types shared across fink-fat crates, including the wasm client of fink-fat-explorer: lineage class, lineage trash vocabulary and orbit-fit quality tier."
 readme = "README.md"
 edition.workspace = true
 version.workspace = true
@@ -16,3 +16,9 @@ license-file.workspace = true
 [dependencies]
 serde = { workspace = true }
 chrono = { workspace = true }
+# Only for the engine's snapshot, which persists `StaleReason` and
+# `CommandOutcome`.
+rkyv = { workspace = true, features = ["pointer_width_64"], optional = true }
+
+[features]
+rkyv = ["dep:rkyv"]

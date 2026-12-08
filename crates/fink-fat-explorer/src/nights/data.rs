@@ -159,7 +159,7 @@ impl From<NightLineageRow> for NightLineage {
 }
 
 /// Splits the `limit + 1` rows of a keyset query into a page and the
-/// cursor of the next one.
+/// cursor of the next one ([`crate::keyset::split_page`]).
 ///
 /// # Arguments
 /// * `rows` — up to `limit + 1` lineages, by increasing `lineage_id`.
@@ -169,16 +169,10 @@ impl From<NightLineageRow> for NightLineage {
 /// The first `limit` rows; the next cursor (the last kept id) only when
 /// the extra row proves there is more.
 #[cfg(any(feature = "server", test))]
-fn into_page(mut rows: Vec<NightLineage>, limit: usize) -> NightLineagePage {
-    let has_more = rows.len() > limit;
-    rows.truncate(limit);
-    let next_after = if has_more {
-        rows.last().map(|row| row.lineage_id)
-    } else {
-        None
-    };
+fn into_page(rows: Vec<NightLineage>, limit: usize) -> NightLineagePage {
+    let (lineages, next_after) = crate::keyset::split_page(rows, limit, |row| row.lineage_id);
     NightLineagePage {
-        lineages: rows,
+        lineages,
         next_after,
     }
 }

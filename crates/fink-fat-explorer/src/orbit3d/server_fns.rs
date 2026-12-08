@@ -524,6 +524,7 @@ mod tests {
             quality_tier: QualityTier::NotFitted,
             class: LineageClass::Protected,
             in_latest_night: false,
+            trashed: false,
             ra,
             dec,
             ra_dot,

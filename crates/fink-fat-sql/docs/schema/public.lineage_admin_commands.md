@@ -15,6 +15,7 @@ Queue of admin commands on trashed lineages. Inserted by an admin; read by the s
 | outcome             | text                     |         | true     |          |         | What applying it did: deleted, reactivated, or not_in_trash (no trashed lineage with this designation: unknown, tracked, or already taken out by an earlier command). NULL while pending.                                                        |
 | applied_at_night    | bigint                   |         | true     |          |         | Night (MJD of its dayObs) at whose opening the engine applied it; NULL while pending, or when the night was advanced without a name.                                                                                                             |
 | recorded_at         | timestamp with time zone |         | true     |          |         | When its outcome was written; NULL while pending.                                                                                                                                                                                                |
+| note                | text                     |         | true     |          |         | Free text written by the admin who queued the command (why it was queued); NULL when none. At most 500 characters.                                                                                                                               |
 
 ## Constraints
 
@@ -26,17 +27,19 @@ Queue of admin commands on trashed lineages. Inserted by an admin; read by the s
 | lineage_admin_commands_check1                       | CHECK       | CHECK (((outcome IS NOT NULL) OR (applied_at_night IS NULL)))                               |
 | lineage_admin_commands_id_not_null                  | n           | NOT NULL id                                                                                 |
 | lineage_admin_commands_lineage_designation_not_null | n           | NOT NULL lineage_designation                                                                |
+| lineage_admin_commands_note_check                   | CHECK       | CHECK (((note IS NULL) OR (char_length(note) <= 500)))                                      |
 | lineage_admin_commands_outcome_check                | CHECK       | CHECK ((outcome = ANY (ARRAY['deleted'::text, 'reactivated'::text, 'not_in_trash'::text]))) |
 | lineage_admin_commands_requested_at_not_null        | n           | NOT NULL requested_at                                                                       |
 | lineage_admin_commands_pkey                         | PRIMARY KEY | PRIMARY KEY (id)                                                                            |
 
 ## Indexes
 
-| Name                               | Definition                                                                                                                |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| lineage_admin_commands_pkey        | CREATE UNIQUE INDEX lineage_admin_commands_pkey ON public.lineage_admin_commands USING btree (id)                         |
-| idx_lineage_admin_commands_pending | CREATE INDEX idx_lineage_admin_commands_pending ON public.lineage_admin_commands USING btree (id) WHERE (outcome IS NULL) |
-| idx_lineage_admin_commands_lineage | CREATE INDEX idx_lineage_admin_commands_lineage ON public.lineage_admin_commands USING btree (lineage_designation, id)    |
+| Name                                   | Definition                                                                                                                                            | Comment                                                                                                                |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| lineage_admin_commands_pkey            | CREATE UNIQUE INDEX lineage_admin_commands_pkey ON public.lineage_admin_commands USING btree (id)                                                     |                                                                                                                        |
+| idx_lineage_admin_commands_pending     | CREATE INDEX idx_lineage_admin_commands_pending ON public.lineage_admin_commands USING btree (id) WHERE (outcome IS NULL)                             |                                                                                                                        |
+| idx_lineage_admin_commands_lineage     | CREATE INDEX idx_lineage_admin_commands_lineage ON public.lineage_admin_commands USING btree (lineage_designation, id)                                |                                                                                                                        |
+| idx_lineage_admin_commands_one_pending | CREATE UNIQUE INDEX idx_lineage_admin_commands_one_pending ON public.lineage_admin_commands USING btree (lineage_designation) WHERE (outcome IS NULL) | At most one pending command (outcome NULL) per lineage; the explorer queues with ON CONFLICT DO NOTHING on this index. |
 
 ## Relations
 
@@ -52,6 +55,7 @@ erDiagram
   text outcome "What applying it did: deleted, reactivated, or not_in_trash (no trashed lineage with this designation: unknown, tracked, or already taken out by an earlier command). NULL while pending."
   bigint applied_at_night "Night (MJD of its dayObs) at whose opening the engine applied it; NULL while pending, or when the night was advanced without a name."
   timestamp_with_time_zone recorded_at "When its outcome was written; NULL while pending."
+  text note "Free text written by the admin who queued the command (why it was queued); NULL when none. At most 500 characters."
 }
 ```
 

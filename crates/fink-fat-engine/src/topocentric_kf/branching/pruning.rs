@@ -187,25 +187,10 @@ pub fn apply_n_scan_pruning<'state_lf, 'bank_config>(
 }
 
 /// Which staleness test removed a lineage from the live set (see
-/// [`stale_reason`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub enum StaleReason {
-    /// Coasted at least `max_lineage_lifetime_nights` with its best
-    /// `cumulative_llr` at or below `stale_llr_floor`.
-    LowLlr,
-    /// Coasted at least `hard_stale_nights`, whatever its LLR.
-    HardAge,
-}
-
-impl StaleReason {
-    /// The reason as stored in `lineage_status.trash_reason`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::LowLlr => "stale_low_llr",
-            Self::HardAge => "stale_hard_age",
-        }
-    }
-}
+/// [`stale_reason`]). Defined in `fink-fat-types`, shared with the SQL
+/// writers and the explorer, which store and read its text form
+/// (`lineage_status.trash_reason`).
+pub use fink_fat_types::StaleReason;
 
 /// Pure decision for [`purge_stale_lineages`]: is this lineage a stale
 /// zombie that should leave the live set, and by which test?
