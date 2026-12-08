@@ -7,6 +7,228 @@ and uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-08
+
+Version 1.2 prepares the public opening of Fink-FAT. LSST alerts now carry
+their true Fink object identifier, so links to Fink and cutouts work. The
+engine is pure, and a new crate does all of its I/O. The nightly database
+sync writes only what changed. Long, well-observed lineages no longer
+disappear: the tracker moves them to a trash that admins review. The explorer
+has a night-by-night calendar and splits into a public read-only instance and
+a private admin instance.
+
+Upgrading from 1.1 is not in place. The production database must be recreated
+from scratch, and the tracker's storage started again: snapshots and journals
+written by 1.1 are refused.
+
+### Added
+
+#### Tracking engine (`fink-fat-engine`)
+- Lineage classes: `seed`, `young` and `protected`. A lineage is protected
+  once it has at least 6 real updates over at least 2 nights; both thresholds
+  are set in the new `lifecycle` section of the engine configuration.
+- Lineage trash: a protected lineage judged stale is no longer archived or
+  dropped. It leaves tracking and is kept whole in a trash, with the reason
+  (score too low for too long, or `hard_stale_nights` reached). Seeds and
+  young lineages keep the automatic behaviour.
+- Admin commands on trashed lineages, applied at the opening of a night:
+  `Delete` archives the lineage, and `Reactivate` puts it back into tracking,
+  its staleness counted from the reactivation; a reactivated lineage that goes
+  stale again returns to the trash. Each command is applied exactly once, and
+  its outcome is kept until it is recorded in the database.
+- A per-night report (`NightReport`): the lineages extended or created during
+  the night, and the counts of trashed and reactivated lineages.
+- A tracking-run identifier (`RunId`), stored in the snapshot, which lets the
+  database refuse the sync of another run.
+- One definition of a lineage's best branch (`best_branch`): highest
+  cumulative log-likelihood ratio, a non-finite score counting as 0, then
+  smallest `branch_id`. The SQL function `fink_fat_ranked_llr` applies the
+  same rule.
+- A per-branch count of the distinct nights with a real update (`n_nights`).
+
+#### I/O crate (`fink-fat-io`)
+- New crate holding every I/O of the engine:
+  - the snapshot (memory-mapped read, atomic write);
+  - the append-only framed logs and the archive of closed trajectories;
+  - the configuration file with its `FINK_FAT__` environment overrides;
+  - the JPL ephemeris and the UT1 data (download, cache, retries);
+  - the log files.
+
+#### Shared types (`fink-fat-types`)
+- New crate of domain types without I/O, usable by the explorer's web client:
+  - `LineageClass`;
+  - the trash vocabulary: `StaleReason`, `AdminAction` and `CommandOutcome`;
+  - the MPC submission quality tier `QualityTier`, shared by
+    `fink-fat submit` and the explorer.
+
+#### Command-line interface (`fink-fat`)
+- `fink-fat db resync`: ask the stream to rewrite every row of the trajectory
+  tables at its next night close or start-up, instead of applying a delta.
+- `fink-fat db adopt-run`: accept a tracking run other than the one the
+  database holds. At the next sync, the engine tables are reset to the new run,
+  its whole archive is read back from the archive log, and the explorer's
+  history is detached from the old branch ids and kept by designation.
+
+#### Real-time pipeline (`fink-fat-stream`)
+- Mandatory `survey` key in the stream configuration. Only `LSST` is accepted.
+- The `diaObjectId` of each alert is decoded and stored as the Fink object
+  identifier. An alert whose `diaObjectId` is 0 or null, which is a source of
+  an already known solar-system object, is rejected at ingestion and counted
+  in `n_no_dia_object`.
+- Pending admin commands are read from `lineage_admin_commands` when a night
+  opens and applied before its first visit. Their outcomes are written back by
+  that night's sync. When Postgres cannot be reached, they are read again at
+  the next opening.
+- Per-night alert counters that survive a crash: received, accepted, and each
+  rejection reason (no object, quality cut, unconvertible, duplicate, late).
+  Each rejected alert is now recorded in the journal.
+- Alerts redelivered by the source after a restart are recognised and
+  dropped (`n_redelivered`), instead of being counted as duplicates.
+- Log events `admin command applied` (INFO, one per command) and
+  `pending admin commands not read` (WARN).
+
+#### Database (`fink-fat-sql`)
+- Migration `V2__observations_survey`:
+  - new column `observations.survey` (`ZTF` or `LSST`);
+  - `observations.object_id` now holds the Fink object key (ZTF `objectId`,
+    LSST `diaObjectId`).
+- Migration `V3__incremental_sync`:
+  - the trajectory tables are now managed by migrations;
+  - `fink_fat_sync_state` records the sync generation, the run identity and
+    the resync or reset requests.
+- Migration `V4__lineage_lifecycle`: `lineage_status`, the class and trash
+  status of each lineage, and `lineage_admin_commands`, the queue and
+  history of admin commands.
+- Migration `V5__night_tables`:
+  - `night_summary`, one row per published night with its alert counts;
+  - `night_lineage_updates`, the lineages a night extended or created;
+  - `lineage_overview`, one row per lineage with its best branch and its
+    sortable key numbers;
+  - the function `fink_fat_ranked_llr`.
+- Migration `V6__lineage_commands_ui`:
+  - a free-text `note` on admin commands, at most 500 characters;
+  - at most one pending command per lineage.
+- The generated schema documentation is now tracked by git and linted by
+  `tbls` in CI.
+
+#### Web explorer (`fink-fat-explorer`)
+- Public and admin instances of the same binary, chosen by `EXPLORER_ACCESS`
+  (`public` by default):
+  - the public instance only reads, through `READONLY_DATABASE_URL`, and is
+    rate-limited per client;
+  - its server functions that write or call the MPC or SkyBoT answer 403, and
+    their controls are hidden;
+  - the bulk-job and MPC-submission pages show "Admin only";
+  - an orbit fit can still be run, but its result is not saved, and at most
+    two fits run at a time.
+- Nights homepage (`/?night=<night_id>`):
+  - a calendar of the published nights, colored by the number of alerts
+    received;
+  - a panel for each night, with its counters and the lineages it extended or
+    created;
+  - the list of the latest nights.
+- New routes: `/population` and `/population/3d` for the population views,
+  and `/lineages` for the lineage table. A navigation bar is shared by every
+  page.
+- "Latest night only" switch on the population views and the lineage table.
+- Lineage-class filter, applied to the (a, e) plot, the 3D view and the
+  table. Seeds and young lineages are hidden by default, and the (a, e) plot
+  only downloads the classes it shows.
+- Trash page `/trash`: the trashed lineages, paginated. On the admin
+  instance:
+  - selecting lineages, then reactivating or archiving them with a note;
+  - archiving asks to type a confirmation;
+  - a Commands tab lists the pending commands and the history.
+- Lineage page:
+  - lifecycle badges (class, in the trash, reactivated, command pending);
+  - on the admin instance, the reactivate and archive actions and the
+    lineage's commands;
+  - an archived lineage shows an "Archived lineage" card instead of an error.
+- Status filter on `/lineages`: all, active, or in the trash.
+
+#### Deployment (`ff-ops`, `deploy/`)
+- Admin explorer instance `app-admin`, reachable only through
+  `ff-ops tunnel admin` (`localhost:8081`), with its own cache volume and
+  health check. `ff-ops tunnel` accepts `--port`.
+- Read-only Postgres role for the public explorer, created by
+  `ff-ops deploy db`, with the new required secret `EXPLORER_RO_PASSWORD`.
+
+### Changed
+- **Breaking:** the nightly sync writes only the difference between the
+  database and the engine: created, removed and mutated branches. The previous
+  approach rebuilt the trajectory tables in a staging schema and swapped them
+  in under an exclusive lock. The new sync runs in one transaction with row
+  locks only, so the explorer never waits for it nor sees half of a sync. The
+  trajectory tables, `archived_trajectories` and `fink_fat_sync_state` are now
+  `LOGGED`.
+- **Breaking:** a sync from another tracking run, or from an older snapshot of
+  the same run, is refused and logged as an ERROR until `fink-fat db
+  adopt-run`.
+- **Breaking:** snapshot format 4 (trash, pending command outcomes and night
+  reports, run identifier). Snapshots of any other format are refused.
+- **Breaking:** the format version of the journal and of the outbox is part
+  of their file name (`night_journal.v3.rkyvlog`, `sql_outbox.v2.rkyvlog`).
+  A journal of an older format must be closed by the version that wrote it.
+- **Breaking:** the migration `V2__observations_survey` adds a mandatory
+  column to `observations` and therefore only applies to an empty table.
+- `hypothesis_id` is now derived from the branch (`branch_id × 2¹⁶` + rank in
+  the bank), so a branch's rows are the same whether they come from a delta,
+  a full rewrite or `convert`.
+- `fink-fat convert --format sql` empties the loaded tables with a single
+  `TRUNCATE` instead of dropping and recreating them, and records the run of
+  the snapshot it loads.
+- The engine no longer does any I/O: it encodes and decodes its state as
+  bytes, parses its configuration and the UT1 data from text, and receives
+  the ephemeris already loaded. `EphemState::new` no longer panics.
+  `clippy.toml` forbids file, network, environment, clock and sleep calls in
+  the engine.
+- `fink-fat submit` computes the quality tier from the precomputed columns of
+  the lineage's best branch, with the same queries as the explorer, instead of
+  loading an index of the whole database.
+- The explorer's in-memory snapshot now reads each lineage's class and trash
+  status. It is rebuilt when `sync_generation` or the explorer's own tables
+  change; it no longer watches the physical files of the `branches` table,
+  which the incremental sync keeps.
+- The explorer's observation table shows two columns: the source identifier,
+  and the object identifier, which links to Fink. The public reverse-search
+  API (`/api/v1/alerts/{object_id}/lineages`) looks alerts up by the true
+  Fink object key.
+- The explorer's "← Back to home" bars are replaced by the navigation bar,
+  and the lineage page has a breadcrumb.
+
+### Removed
+- The staging-and-swap night sync, `SwapRetryPolicy`, and the stream
+  configuration keys `database.swap_retries` and `database.swap_retry_delay`.
+- The reading and upgrade of the snapshot formats 0 to 3.
+- The explorer's heuristic that guessed an LSST object identifier from the
+  first source of each night.
+- The `ureq`, `directories` and `tracing-appender` dependencies of the engine.
+
+### Fixed
+- The `object_id` of LSST observations held the `diaSourceId`, so links to
+  Fink returned "object not found", and cutouts only worked through a
+  heuristic.
+- The "View ADES XML" modal of the submission dashboard showed, copied and
+  downloaded the XML of the first row opened in the tab, whatever row was
+  clicked next.
+- The lineage page's ADES export modal kept the result of a previous export.
+- After a crash during the write of a batch, the archive was reopened without
+  cutting its torn tail, so the next batches were lost when reading it back.
+- `archived_trajectories` was `UNLOGGED` and lost its rows after a Postgres
+  crash.
+- `fink-fat submit` and the explorer computed the quality tier with different
+  queries and could disagree.
+- The best-branch query of the ADES export did not rank a NaN score last as
+  documented, and had no tie-break.
+- The orbit-fit page linked every observation to the ZTF Fink portal.
+- The "All / Active / Archived" selector of the lineage table was not
+  connected to anything; it is now the status filter.
+
+### Security
+- On the public explorer, database writes and calls to the MPC and SkyBoT are
+  no longer available. They are refused server-side with a 403, and the
+  database role of that instance is read-only.
+
 ## [1.1.0] - 2026-12-02
 
 Version 1.1 puts Fink-FAT in production: the engine gains the commands an
@@ -201,6 +423,7 @@ configuration or command-line interface is kept.
   the Kalman filter banks and the `outfit` crate.
 - The notebooks, analysis scripts and Python CI of the 0.x series.
 
-[Unreleased]: https://github.com/FusRoman/fink-fat/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/FusRoman/fink-fat/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/FusRoman/fink-fat/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/FusRoman/fink-fat/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/FusRoman/fink-fat/compare/v0.17.0...v1.0.0
