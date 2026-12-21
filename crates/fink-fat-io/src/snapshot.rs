@@ -79,11 +79,8 @@ pub fn load<'ctx, 'cfg>(
     kalman_context: &'ctx KalmanContext,
     engine_config: &'cfg EngineConfig,
 ) -> Result<BranchCollection<'ctx, 'cfg>> {
-    Ok(BranchCollection::from_snapshot(
-        read(path)?,
-        kalman_context,
-        engine_config,
-    ))
+    BranchCollection::from_snapshot(read(path)?, kalman_context, engine_config)
+        .map_err(IoError::snapshot(path))
 }
 
 /// Like [`read`], but a missing file is `Ok(None)`: a run that has not
@@ -116,10 +113,11 @@ pub fn load_or_empty<'ctx, 'cfg>(
     kalman_context: &'ctx KalmanContext,
     engine_config: &'cfg EngineConfig,
 ) -> Result<BranchCollection<'ctx, 'cfg>> {
-    Ok(match read_if_exists(path)? {
-        Some(snapshot) => BranchCollection::from_snapshot(snapshot, kalman_context, engine_config),
-        None => BranchCollection::empty(),
-    })
+    match read_if_exists(path)? {
+        Some(snapshot) => BranchCollection::from_snapshot(snapshot, kalman_context, engine_config)
+            .map_err(IoError::snapshot(path)),
+        None => Ok(BranchCollection::empty()),
+    }
 }
 
 /// Like [`load_or_empty`], for a process that goes on tracking: the
@@ -136,11 +134,8 @@ pub fn load_or_start<'ctx, 'cfg>(
     kalman_context: &'ctx KalmanContext,
     engine_config: &'cfg EngineConfig,
 ) -> Result<BranchCollection<'ctx, 'cfg>> {
-    Ok(BranchCollection::from_snapshot(
-        read_or_start(path)?,
-        kalman_context,
-        engine_config,
-    ))
+    BranchCollection::from_snapshot(read_or_start(path)?, kalman_context, engine_config)
+        .map_err(IoError::snapshot(path))
 }
 
 /// The snapshot at `path`, sure to carry a [`RunId`].
@@ -229,6 +224,7 @@ mod tests {
             trashed: Vec::new(),
             pending_command_outcomes: Vec::new(),
             pending_night_reports: Vec::new(),
+            seeding: Default::default(),
         }
     }
 
@@ -242,6 +238,7 @@ mod tests {
         assert_eq!(a.ids, b.ids);
         assert_eq!(a.last_closed_night_id, b.last_closed_night_id);
         assert_eq!(a.run_id, b.run_id);
+        assert_eq!(a.seeding, b.seeding);
     }
 
     #[test]

@@ -52,6 +52,7 @@ use photom::{
 use crate::{
     engine_config::{kalman_context::KalmanContext, main_config::EngineConfig},
     error::{EngineError, SnapshotError},
+    seeding::{SeedingState, SeedingStateSnapshot},
     spacetime_bucket::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchSnapshot,
@@ -77,7 +78,7 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FFATSNAP";
 
 /// Snapshot format version written and read by this build — the only one it
 /// reads (see the [module doc](self#snapshot-file-format)).
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 /// Byte length of the snapshot header: magic, version, padding.
 pub const SNAPSHOT_HEADER_LEN: usize = 16;
@@ -205,6 +206,9 @@ pub struct BranchCollection<'state_lf, 'bank_config> {
     /// caller clears it once a sync wrote them. Writing them again is
     /// harmless.
     pub pending_night_reports: Vec<NightReport>,
+    /// The seeding's window of recent tracklets and their links (see
+    /// [`SeedingState`]). Persisted.
+    pub seeding: SeedingState,
 }
 
 /// Owned, borrow-free snapshot of a [`BranchCollection`], for persisting the
@@ -236,6 +240,8 @@ pub struct BranchCollectionSnapshot {
     pub pending_command_outcomes: Vec<AppliedCommand>,
     /// See [`BranchCollection::pending_night_reports`].
     pub pending_night_reports: Vec<NightReport>,
+    /// See [`BranchCollection::seeding`].
+    pub seeding: SeedingStateSnapshot,
 }
 
 /// Decode a whole snapshot file's `bytes`.
@@ -366,6 +372,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
                 .collect(),
             pending_command_outcomes: self.pending_command_outcomes.clone(),
             pending_night_reports: self.pending_night_reports.clone(),
+            seeding: self.seeding.to_snapshot(),
         }
     }
 
@@ -373,12 +380,18 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
     /// produced by [`Self::to_snapshot`], reattaching the live
     /// `kalman_context`/`engine_config` the caller already holds (the same
     /// arguments it would pass to [`Self::advance_one_night`]).
+    ///
+    /// # Errors
+    /// [`SnapshotError::Seeding`] when the seeding state of the snapshot is
+    /// inconsistent.
     pub fn from_snapshot(
         snapshot: BranchCollectionSnapshot,
         kalman_context: &'state_lf KalmanContext,
         engine_config: &'bank_config EngineConfig,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, SnapshotError> {
+        let seeding =
+            SeedingState::from_snapshot(snapshot.seeding).map_err(SnapshotError::Seeding)?;
+        Ok(Self {
             branches: snapshot
                 .branches
                 .into_iter()
@@ -406,7 +419,8 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             pending_command_outcomes: snapshot.pending_command_outcomes,
             last_night_report: None,
             pending_night_reports: snapshot.pending_night_reports,
-        }
+            seeding,
+        })
     }
 
     /// Whether `night_id` was already advanced into this collection — it is
@@ -431,6 +445,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             pending_command_outcomes: Vec::new(),
             last_night_report: None,
             pending_night_reports: Vec::new(),
+            seeding: SeedingState::default(),
         }
     }
 
@@ -594,6 +609,7 @@ mod tests {
                     n_late: 1,
                 },
             }],
+            seeding: SeedingStateSnapshot::default(),
         }
     }
 

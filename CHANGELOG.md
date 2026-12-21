@@ -25,8 +25,17 @@ and uses [Semantic Versioning](https://semver.org/).
   read at start-up (`seeding.intra_night.prior_file`, `fink_fat_io::link_prior`)
   and made from a simulation by the new `fink-fat-eval` binary
   `link_prior_calibrate`.
+- Tracklet store (`seeding::store`): the seeding's window of recent nights
+  of tracklets, with their sky index, their link state and the links waiting
+  to become three-night chains. It is the seeding's only persistent state
+  (`seeding::SeedingState`, carried by `BranchCollection`).
 
 ### Changed
+
+- **Snapshot format 5**: the snapshot holds the seeding state. A version-4
+  snapshot is refused with a message; the run starts again from an empty
+  storage. `BranchCollection::from_snapshot` returns a `Result`
+  (`SnapshotError::Seeding` for an inconsistent seeding state).
 
 - Outfit 6 and photom 1.2 (photom 1.3 for `model_errors_applied`, from a
   local checkout until it is published).

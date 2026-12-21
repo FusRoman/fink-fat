@@ -155,7 +155,11 @@ pub enum SnapshotError {
 
     /// The header carries another format version than this build's: the
     /// snapshot was written by another fink-fat version (no upgrade exists).
-    #[error("unsupported snapshot format version {0}")]
+    #[error(
+        "unsupported snapshot format version {0} (this build reads version {current}): it was written \
+         by another fink-fat version; start the run again from an empty storage",
+        current = crate::topocentric_kf::branching::SNAPSHOT_VERSION
+    )]
     UnsupportedVersion(u32),
 
     /// The rkyv payload failed to serialize.
@@ -165,6 +169,10 @@ pub enum SnapshotError {
     /// The rkyv payload failed validation or deserialization.
     #[error("snapshot decoding failed: {0}")]
     Decode(String),
+
+    /// The payload decoded, but its seeding state is inconsistent.
+    #[error("snapshot seeding state is inconsistent: {0}")]
+    Seeding(String),
 
     /// The writer the snapshot is encoded into failed.
     #[error("snapshot write failed: {0}")]

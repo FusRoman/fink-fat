@@ -40,6 +40,7 @@ use crate::{
         night_advance_params::NightAdvanceParams,
     },
     error::EngineError,
+    seeding::SeedingState,
     spacetime_bucket::{bucket::build_alert_bucket_index, healpix_binner::HealpixBinner},
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchCollection,
@@ -196,6 +197,8 @@ pub struct NightSession<'state_lf, 'bank_config> {
     /// Night reports a sync has not written yet, carried over unchanged
     /// (see [`night_report`](super::night_report#exactly-once)).
     pending_night_reports: Vec<NightReport>,
+    /// The seeding's state, carried over to the closed collection.
+    seeding: SeedingState,
     /// The lineage-id counter when the night opened: lineages at or above
     /// it are tonight's seeds (see [`lineage_night_updates`]).
     first_new_lineage_id: u64,
@@ -264,6 +267,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             pending_command_outcomes: collection.pending_command_outcomes,
             archived: Vec::new(),
             pending_night_reports: collection.pending_night_reports,
+            seeding: collection.seeding,
             first_new_lineage_id: ids.next_lineage_id,
             n_reactivated: 0,
             n_visits: 0,
@@ -650,6 +654,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             pending_command_outcomes: self.pending_command_outcomes,
             last_night_report: Some(report),
             pending_night_reports: self.pending_night_reports,
+            seeding: self.seeding,
         })
     }
 }
