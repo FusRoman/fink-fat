@@ -417,7 +417,7 @@ async fn run_fit(
 ) -> Result<super::OrbitFitResult, String> {
     use crate::fit_pipeline::dataset;
     use crate::fit_pipeline::fit::{self, Diagnostics, FitMethod};
-    use crate::fit_pipeline::params::{build_dc_config, build_iod_params, to_error_model};
+    use crate::fit_pipeline::params::{build_dc_config, build_gauss, to_error_model};
     use crate::fit_pipeline::store::{self, OrbitFitRow};
 
     push_log(job_id, "Fetching the selected observations...").await;
@@ -452,10 +452,10 @@ async fn run_fit(
         ));
     }
 
-    push_log(job_id, "Building the observer geometry cache...").await;
+    push_log(job_id, "Building the observer geometry...").await;
     let kalman_context = crate::get_kalman_context().await;
     let ephem = kalman_context.get_ephem();
-    let cache = dataset::build_cache(&corrected, &ephem.jpl, &ephem.ut1_provider)?;
+    let geometry = dataset::build_geometry(&corrected, &ephem.jpl, &ephem.ut1_provider)?;
 
     push_log(
         job_id,
@@ -484,7 +484,7 @@ async fn run_fit(
             let seed = fit::to_equinoctial(kalman_orbit?)?;
             let jpl: &'static outfit::JPLEphem = &ephem.jpl;
             tokio::task::spawn_blocking(move || {
-                fit::fit_from_seed(&observations, &cache, jpl, &dc_config, &seed)
+                fit::fit_from_seed(&observations, &geometry, jpl, &dc_config, &seed)
             })
             .await
             .map_err(|e| e.to_string())??
@@ -497,14 +497,14 @@ async fn run_fit(
                  an N-body propagator)...",
             )
             .await;
-            let iod_params = build_iod_params(params)?;
+            let gauss = build_gauss(params)?;
             let jpl: &'static outfit::JPLEphem = &ephem.jpl;
             tokio::task::spawn_blocking(move || {
                 fit::fit_seedless(
                     &observations,
-                    &cache,
+                    &geometry,
                     jpl,
-                    &iod_params,
+                    &gauss,
                     &dc_config,
                     branch_id,
                     Diagnostics::Full,

@@ -3135,6 +3135,7 @@ dependencies = [
  "fink-fat-ades",
  "fink-fat-engine",
  "fink-fat-io",
+ "fink-fat-orbit",
  "fink-fat-sql",
  "fink-fat-types",
  "gloo-timers",
@@ -3181,6 +3182,19 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "uuid",
+]
+
+[[package]]
+name = "fink-fat-orbit"
+version = "2.0.0"
+dependencies = [
+ "hifitime",
+ "nalgebra 0.34.2",
+ "outfit",
+ "photom",
+ "proptest",
+ "rand 0.9.5",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4922,6 +4936,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
+name = "levenberg-marquardt"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8be7a65739a815308eef33a6d8c78e435a7317305d5b0af0c8c465a2d7ac6fc6"
+dependencies = [
+ "cfg-if",
+ "nalgebra 0.34.2",
+ "num-traits",
+ "rustc_version",
+]
+
+[[package]]
 name = "lexical-core"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6025,9 +6051,9 @@ dependencies = [
 
 [[package]]
 name = "outfit"
-version = "5.0.2"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69784ae92ebc87b37e50abf7722d54fb9a61b1b80639cb154b3a5c5c7e398e5d"
+checksum = "5c4cc8741ecc4b3fbb5bc5e1f76706ed4c95df634107033bbfb0404138876c26"
 dependencies = [
  "aberth",
  "ahash",
@@ -6036,6 +6062,7 @@ dependencies = [
  "differential-equations",
  "directories",
  "hifitime",
+ "levenberg-marquardt",
  "nalgebra 0.34.2",
  "nom",
  "ordered-float",
@@ -6362,9 +6389,7 @@ dependencies = [
 
 [[package]]
 name = "photom"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c19d7d45d17c33d3c87274fe1c62e629b155ab4225a09be8b514fb7ff4fe537"
+version = "1.2.0"
 dependencies = [
  "ahash",
  "camino",

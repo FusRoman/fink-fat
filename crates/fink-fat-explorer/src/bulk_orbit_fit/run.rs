@@ -148,7 +148,7 @@ async fn load_observations(
 async fn run_bulk_fit(job_id: u64, params: &OrbitFitParams) -> Result<(), String> {
     use crate::fit_pipeline::dataset;
     use crate::fit_pipeline::fit::{fit_seedless, Diagnostics};
-    use crate::fit_pipeline::params::{build_dc_config, build_iod_params, to_error_model};
+    use crate::fit_pipeline::params::{build_dc_config, build_gauss, to_error_model};
     use crate::fit_pipeline::store::{self, OrbitFitRow};
     use crate::homepage::quality_tier::{MIN_BASELINE_DAYS, MIN_OBSERVATIONS};
     use fink_fat_sql::queries::quality_tier::ELIGIBLE_BRANCH_QUERY;
@@ -213,7 +213,7 @@ async fn run_bulk_fit(job_id: u64, params: &OrbitFitParams) -> Result<(), String
     let gap_max = params.gap_max;
 
     let mut stage_start = std::time::Instant::now();
-    let (dataset, cache, dataset_secs, cache_build_secs) =
+    let (dataset, geometry, dataset_secs, cache_build_secs) =
         tokio::task::spawn_blocking(move || -> Result<_, String> {
             let sub_start = std::time::Instant::now();
             let dataset = dataset::apply_error_model(
@@ -224,10 +224,10 @@ async fn run_bulk_fit(job_id: u64, params: &OrbitFitParams) -> Result<(), String
             let dataset_secs = sub_start.elapsed().as_secs_f64();
 
             let sub_start = std::time::Instant::now();
-            let cache = dataset::build_cache(&dataset, jpl, ut1_provider)?;
+            let geometry = dataset::build_geometry(&dataset, jpl, ut1_provider)?;
             let cache_build_secs = sub_start.elapsed().as_secs_f64();
 
-            Ok((dataset, cache, dataset_secs, cache_build_secs))
+            Ok((dataset, geometry, dataset_secs, cache_build_secs))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -243,7 +243,7 @@ async fn run_bulk_fit(job_id: u64, params: &OrbitFitParams) -> Result<(), String
     push_log(
         job_id,
         format!(
-            "Observer geometry cache built in {:.1}s (rayon-parallel if outfit's \
+            "Observer geometry built in {:.1}s (rayon-parallel if outfit's \
              \"parallel\" feature is enabled) — total stage time {:.1}s.",
             cache_build_secs,
             stage_start.elapsed().as_secs_f64()
@@ -256,7 +256,7 @@ async fn run_bulk_fit(job_id: u64, params: &OrbitFitParams) -> Result<(), String
         "Building IOD / differential-correction configuration...",
     )
     .await;
-    let iod_params = build_iod_params(params)?;
+    let gauss = build_gauss(params)?;
     let dc_config = build_dc_config(params);
 
     let (processed_counter, succeeded_counter, failed_counter) = {
@@ -308,9 +308,9 @@ async fn run_bulk_fit(job_id: u64, params: &OrbitFitParams) -> Result<(), String
                         .then(|| {
                             fit_seedless(
                                 &observations,
-                                &cache,
+                                &geometry,
                                 jpl,
-                                &iod_params,
+                                &gauss,
                                 &dc_config,
                                 *branch_id,
                                 Diagnostics::Skip,

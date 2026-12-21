@@ -7,7 +7,7 @@
 //!
 //! - [`params`] — the form's parameters and their translation into `outfit`'s
 //!   configuration,
-//! - [`dataset`] — observations to a corrected `ObsDataset` + geometry cache,
+//! - [`dataset`] — observations to a corrected `ObsDataset` + observer geometry,
 //! - [`fit`] — running the fit and the [`fit::FitProduct`] it yields,
 //! - [`store`] — writing that product to `orbit_fits`.
 //!

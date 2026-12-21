@@ -1,5 +1,5 @@
 //! Turning observation rows read from Postgres into the corrected
-//! `photom::ObsDataset` + `outfit::OutfitCache` pair every fit runs against.
+//! `photom::ObsDataset` + `fink_fat_orbit::ObserverGeometry` pair every fit runs against.
 //!
 //! One construction path for both fits, because the details here are silent
 //! when they go wrong: the `traj_id` column is what gives the dataset its
@@ -115,16 +115,21 @@ pub fn observations_of(dataset: &ObsDataset, branch_id: i64) -> Vec<Observation>
     observations
 }
 
-/// Builds the observer-geometry cache the fit propagates against.
+/// Builds the observer geometry the fit propagates against.
 ///
 /// # Errors
 ///
-/// Ephemeris or UT1 lookups failing for one of the observations, as a display
-/// string.
-pub fn build_cache(
+/// An observation without an MPC observatory code, or an ephemeris or UT1
+/// lookup failing for one of the observations, as a display string.
+pub fn build_geometry(
     dataset: &ObsDataset,
     jpl: &outfit::JPLEphem,
     ut1_provider: &hifitime::ut1::Ut1Provider,
-) -> Result<outfit::cache::OutfitCache, String> {
-    outfit::cache::OutfitCache::build(dataset, jpl, ut1_provider, true).map_err(|e| e.to_string())
+) -> Result<fink_fat_orbit::ObserverGeometry, String> {
+    let observations: Vec<&Observation> = dataset.iter_observations().collect();
+    let mut geometry = fink_fat_orbit::ObserverGeometry::new();
+    geometry
+        .insert(&observations, jpl, ut1_provider)
+        .map_err(|e| e.to_string())?;
+    Ok(geometry)
 }

@@ -1,0 +1,25 @@
+[package]
+name = "fink-fat-orbit"
+description = "Orbit fitting shared by the fink-fat engine and explorer: observer geometry over a window of nights, astrometric error preparation, Gauss initial orbit determination and differential correction, on observations from any number of datasets."
+readme = "README.md"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+documentation.workspace = true
+license-file.workspace = true
+
+[dependencies]
+outfit = { workspace = true }
+photom = { workspace = true }
+nalgebra = { workspace = true }
+hifitime = { workspace = true }
+thiserror = { workspace = true }
+# `SmallRng`: the deterministic per-fit generator of the Gauss Monte-Carlo
+# noise realizations.
+rand = { version = "0.9", default-features = false, features = ["small_rng"] }
+
+[dev-dependencies]
+proptest = "1.9.0"

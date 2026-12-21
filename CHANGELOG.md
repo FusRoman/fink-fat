@@ -7,6 +7,36 @@ and uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+#### Orbit fitting (`fink-fat-orbit`, new crate)
+- Orbit fitting shared by the engine and the explorer, on observations from
+  any number of datasets: astrometric error preparation (error-model floor,
+  then batch correction), observer geometry kept over a window of nights,
+  Gauss initial orbit determination, differential correction, and Gauss then
+  correction with a fallback on the Gauss orbit.
+
+#### Seeding (`fink-fat-engine`)
+- Intra-night linking (`seeding::intra_night`): a chronological sweep one
+  exposure at a time, links shared by linear assignment, a second pass for
+  fast movers ranked by a link likelihood ratio, full tracklets of every
+  detection. Configured by the new `seeding.intra_night` section.
+- Link-prior file: the likelihood tables of the intra-night linking, versioned,
+  read at start-up (`seeding.intra_night.prior_file`, `fink_fat_io::link_prior`)
+  and made from a simulation by the new `fink-fat-eval` binary
+  `link_prior_calibrate`.
+
+### Changed
+
+- Outfit 6 and photom 1.2 (photom 1.3 for `model_errors_applied`, from a
+  local checkout until it is published).
+
+#### Explorer (`fink-fat-explorer`)
+- Lineage fits go through `fink-fat-orbit`. The single-lineage fit no longer
+  runs a second correction to recover its residuals: the correction returns
+  them. Outfit 6's Gauss parameters replace `IODParams`; the form is
+  unchanged.
+
 ## [1.2.0] - 2026-12-08
 
 Version 1.2 prepares the public opening of Fink-FAT. LSST alerts now carry

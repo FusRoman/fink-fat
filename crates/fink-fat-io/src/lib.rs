@@ -40,6 +40,7 @@ pub mod config;
 pub mod ephem;
 pub mod error;
 pub mod framed_file;
+pub mod link_prior;
 pub mod logging;
 pub mod snapshot;
 pub mod ut1;

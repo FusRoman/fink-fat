@@ -499,7 +499,7 @@ pub(crate) fn propagate_to_epoch<'state_lf>(
                 solver_with_guess(kf, psi_guess),
             )
             .map_err(PropagateError::Kepler)?;
-            psi_guess = Some(r.psy);
+            psi_guess = Some(r.universal_anomaly);
             Ok(r)
         },
         |r: &outfit::kepler::UniversalPropagResult| r.r1,
@@ -559,7 +559,7 @@ pub(crate) fn propagate_to_epoch<'state_lf>(
         epoch: t_prop,
         r_obs: r_obs_new,
         v_obs: v_obs_new,
-        universal_anomaly: Some(result.psy),
+        universal_anomaly: Some(result.universal_anomaly),
         state: attr_new,
         covariance: p_new,
         kalman_gain: None,
@@ -1115,7 +1115,7 @@ mod kepler_solver_tests {
             // as `propagate_to_epoch` does — so this also covers a guess whose
             // sign is wrong for the direction being solved.
             let back = propagate_universal(
-                &out.r1, &out.v1, t1, t0, solver_seeded_with(out.psy),
+                &out.r1, &out.v1, t1, t0, solver_seeded_with(out.universal_anomaly),
             )
             .expect("return leg should converge");
 
@@ -1161,7 +1161,7 @@ mod kepler_solver_tests {
             let cold = propagate_universal(&pos0, &vel0, t0, t_back, SolverType::default())
                 .expect("cold backward solve should converge");
             let warm = propagate_universal(
-                &pos0, &vel0, t0, t_back, solver_seeded_with(forward.psy),
+                &pos0, &vel0, t0, t_back, solver_seeded_with(forward.universal_anomaly),
             )
             .expect("warm backward solve should converge");
 
@@ -1173,7 +1173,7 @@ mod kepler_solver_tests {
                 "a forward psi guess ({}) moved the backward solution by \
                  {error_arcsec}\" (a={a}, e={e}, m0={m0}, \
                  forward_days={forward_days}, backward_days={backward_days})",
-                forward.psy
+                forward.universal_anomaly
             );
         }
     }

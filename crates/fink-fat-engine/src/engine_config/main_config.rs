@@ -3,7 +3,7 @@ use config::{Config, Environment, File, FileFormat};
 use photom::MJDTT;
 use serde::{Deserialize, Serialize};
 
-use crate::topocentric_kf::branching::merge::MergeParams;
+use crate::{seeding::config::SeedingConfig, topocentric_kf::branching::merge::MergeParams};
 
 use crate::engine_config::{
     CONFIGURATION_VERSION, Validate,
@@ -42,6 +42,7 @@ use crate::engine_config::{
 /// - `kfbank_config`: hypothesis-bank pruning/merging tuning ([`KFBankConfig`]).
 /// - `seeding_grid_config`: `(ρ, ρ̇)` admissible-region seeding grid
 ///   ([`GridConfig`]).
+/// - `seeding`: the seeding of new objects ([`SeedingConfig`]).
 /// - `advance_params`: tuning for advancing all banks by one night
 ///   ([`NightAdvanceParams`]).
 /// - `lifecycle`: which lineages are protected from automatic removal
@@ -90,6 +91,10 @@ pub struct EngineConfig {
     /// `(ρ, ρ̇)` admissible-region seeding grid and dynamical population
     /// priors used to initialize new tracklet hypotheses. See [`GridConfig`].
     pub seeding_grid_config: GridConfig,
+
+    /// The seeding of new objects: intra-night linking, inter-night search
+    /// and initial orbit determination. See [`SeedingConfig`].
+    pub seeding: SeedingConfig,
 
     /// Tuning parameters for advancing all hypothesis banks by one night.
     /// See [`NightAdvanceParams`].
@@ -214,6 +219,7 @@ impl Default for EngineConfig {
             kfbank_config: KFBankConfig::default(),
             merge_params: MergeParams::default(),
             seeding_grid_config: GridConfig::default(),
+            seeding: SeedingConfig::default(),
             advance_params: NightAdvanceParams::default(),
             lifecycle: LifecycleConfig::default(),
             time_binner_width: 0.021, // ~30 min in days
@@ -443,6 +449,9 @@ impl Validate for EngineConfig {
         }
         if let Err(e) = self.seeding_grid_config.validate() {
             errors.extend(prefix_errors(e, "seeding_grid_config"));
+        }
+        if let Err(e) = self.seeding.validate() {
+            errors.extend(prefix_errors(e, "seeding"));
         }
         if let Err(e) = self.advance_params.validate() {
             errors.extend(prefix_errors(e, "advance_params"));

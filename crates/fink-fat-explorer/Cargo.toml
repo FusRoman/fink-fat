@@ -37,6 +37,7 @@ fink-fat-sql = { workspace = true, optional = true }
 fink-fat-io = { workspace = true, optional = true }
 nalgebra = { workspace = true, optional = true }
 outfit = { workspace = true, optional = true }
+fink-fat-orbit = { workspace = true, optional = true }
 photom = { workspace = true, optional = true, features = ["polars"] }
 polars = { workspace = true, optional = true }
 rand = { version = "0.9", default-features = false, features = [
@@ -118,6 +119,7 @@ server = [
     "dep:fink-fat-io",
     "dep:nalgebra",
     "dep:outfit",
+    "dep:fink-fat-orbit",
     "dep:photom",
     "dep:polars",
     "dep:rand",

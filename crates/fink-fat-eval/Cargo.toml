@@ -22,7 +22,7 @@ tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 ahash = { workspace = true }
 serde = { workspace = true }
-photom = { workspace = true, features = ["polars"] }
+photom = { workspace = true, features = ["polars", "lsst_alert"] }
 outfit = { workspace = true }
 polars = { workspace = true }
 nalgebra = {workspace = true }

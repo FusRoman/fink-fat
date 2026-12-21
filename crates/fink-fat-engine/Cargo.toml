@@ -16,7 +16,7 @@ description = "Core engine for the Fink-FAT asteroid detection pipeline."
 fink-fat-types = { workspace = true, features = ["rkyv"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
-camino = { workspace = true }
+camino = { workspace = true, features = ["serde1"] }
 tracing = { workspace = true }
 ahash = { workspace = true }
 photom = { workspace = true, features = ["serde"] }

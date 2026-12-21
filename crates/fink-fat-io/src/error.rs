@@ -11,6 +11,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use fink_fat_engine::{
     engine_config::error::ConfigError,
     error::{FrameError, SnapshotError},
+    seeding::intra_night::LinkPriorFileError,
 };
 use thiserror::Error;
 
@@ -35,6 +36,16 @@ pub enum IoError {
         /// The engine's encoding error.
         #[source]
         source: SnapshotError,
+    },
+
+    /// The link-prior file at `path` failed to encode or decode.
+    #[error("{path}: {source}")]
+    LinkPrior {
+        /// Link-prior file.
+        path: Utf8PathBuf,
+        /// The engine's encoding error.
+        #[source]
+        source: LinkPriorFileError,
     },
 
     /// A frame of the log at `path` failed to encode or decode.
@@ -82,6 +93,14 @@ impl IoError {
     /// Closure wrapping a [`SnapshotError`] on `path`, for `map_err`.
     pub(crate) fn snapshot(path: &Utf8Path) -> impl FnOnce(SnapshotError) -> Self + '_ {
         move |source| Self::Snapshot {
+            path: path.to_owned(),
+            source,
+        }
+    }
+
+    /// Closure wrapping a [`LinkPriorFileError`] on `path`, for `map_err`.
+    pub(crate) fn link_prior(path: &Utf8Path) -> impl FnOnce(LinkPriorFileError) -> Self + '_ {
+        move |source| Self::LinkPrior {
             path: path.to_owned(),
             source,
         }

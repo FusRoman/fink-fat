@@ -21,7 +21,11 @@
 //! See [`crate::topocentric_kf::kalman_bank::from_seeds::build_kf_bank_collection`] for the top-level entry
 //! point.
 
+pub mod config;
 pub mod error;
+pub mod intra_night;
 pub mod pairs;
+pub mod sky;
+pub mod tracklet;
 pub mod tracklet_linker;
 pub mod triplets;

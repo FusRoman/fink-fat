@@ -182,7 +182,7 @@ pub fn save(path: &Utf8Path, collection: &BranchCollection) -> Result<()> {
 
 /// Fsync the directory holding `path`, making a rename into it durable.
 #[cfg(unix)]
-fn sync_parent_dir(path: &Utf8Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(path: &Utf8Path) -> Result<()> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_str().is_empty() => parent,
         _ => Utf8Path::new("."),
@@ -195,7 +195,7 @@ fn sync_parent_dir(path: &Utf8Path) -> Result<()> {
 /// Directories cannot be opened for fsync outside Unix; the rename is still
 /// atomic, only its durability across a power loss is not guaranteed.
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Utf8Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(_path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
