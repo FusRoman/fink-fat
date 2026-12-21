@@ -2,11 +2,13 @@
 //!
 //! The tracklets are kept sorted by the declination of their first
 //! detection: a cone query is a binary search on the declination band, a
-//! right-ascension cut, then the caller's exact test.
+//! right-ascension cut, then the caller's exact test. The index also holds
+//! the night's reference epoch and the tube cells of its tracklets
+//! ([`crate::seeding::inter_night::tube`]).
 
 use nalgebra::Vector3;
 
-use crate::seeding::{sky::radec, tracklet::Tracklet};
+use crate::seeding::{inter_night::tube::night_cells, sky::radec, tracklet::Tracklet};
 
 /// Sky index of the tracklets of one night.
 ///
@@ -24,6 +26,12 @@ pub struct NightIndex {
     /// Largest distance between a tracklet's first epoch and `t_ref`, in
     /// days.
     max_dt: f64,
+    /// Rank of a tracklet whose first epoch is `t_ref`: the observer's state
+    /// at `t_ref` is that of its first detection. `None` without tracklets.
+    reference: Option<u32>,
+    /// `(cell, rank)` of each tracklet's first detection moved to `t_ref` by
+    /// its own rate, sorted: the candidates of a tube query.
+    cells: Vec<(u32, u32)>,
 }
 
 impl NightIndex {
@@ -38,20 +46,45 @@ impl NightIndex {
             })
             .collect();
         by_dec.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-        let mut epochs: Vec<f64> = tracklets.iter().map(|t| t.kinematics.first.epoch).collect();
-        epochs.sort_by(f64::total_cmp);
-        let (t_ref, max_dt) = match (epochs.first(), epochs.last()) {
-            (Some(&lo), Some(&hi)) => {
-                let t_ref = epochs[(epochs.len() - 1) / 2];
-                (t_ref, (t_ref - lo).max(hi - t_ref))
+        // (epoch, rank), sorted: the lower median is an exposure epoch, and
+        // its tracklet the reference one.
+        let mut epochs: Vec<(f64, u32)> = tracklets
+            .iter()
+            .enumerate()
+            .map(|(k, t)| (t.kinematics.first.epoch, k as u32))
+            .collect();
+        epochs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (t_ref, max_dt, reference) = match (epochs.first(), epochs.last()) {
+            (Some(&(lo, _)), Some(&(hi, _))) => {
+                let (t_ref, rank) = epochs[(epochs.len() - 1) / 2];
+                (t_ref, (t_ref - lo).max(hi - t_ref), Some(rank))
             }
-            _ => (f64::NAN, 0.0),
+            _ => (f64::NAN, 0.0, None),
+        };
+        let cells = if reference.is_some() {
+            night_cells(tracklets, t_ref)
+        } else {
+            Vec::new()
         };
         Self {
             by_dec,
             t_ref,
             max_dt,
+            reference,
+            cells,
         }
+    }
+
+    /// Rank of a tracklet whose first detection is at
+    /// [`NightIndex::t_ref`]; `None` without tracklets.
+    pub fn reference(&self) -> Option<u32> {
+        self.reference
+    }
+
+    /// `(cell, rank)` of the tracklets at [`NightIndex::t_ref`], sorted by
+    /// cell, for the tube queries.
+    pub(crate) fn cells(&self) -> &[(u32, u32)] {
+        &self.cells
     }
 
     /// Reference epoch of the night, MJD (TT); `NaN` without tracklets.
@@ -153,7 +186,10 @@ mod tests {
         ]));
         assert!((index.t_ref() - 60000.2).abs() < 1e-9);
         assert!((index.max_dt() - 0.2).abs() < 1e-9);
-        assert!(NightIndex::new(&[]).t_ref().is_nan());
+        assert_eq!(index.reference(), Some(2));
+        assert_eq!(index.cells().len(), 4);
+        let empty = NightIndex::new(&[]);
+        assert!(empty.t_ref().is_nan() && empty.reference().is_none());
     }
 
     #[test]

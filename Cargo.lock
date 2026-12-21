@@ -3076,6 +3076,7 @@ dependencies = [
  "camino",
  "cdshealpix",
  "config",
+ "fink-fat-orbit",
  "fink-fat-types",
  "hifitime",
  "nalgebra 0.34.2",

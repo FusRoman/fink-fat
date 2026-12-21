@@ -29,6 +29,14 @@ and uses [Semantic Versioning](https://semver.org/).
   of tracklets, with their sky index, their link state and the links waiting
   to become three-night chains. It is the seeding's only persistent state
   (`seeding::SeedingState`, carried by `BranchCollection`).
+- Inter-night search (`seeding::inter_night`): each tracklet of the window
+  is searched against the night being closed, band of distances by band:
+  candidates selected by a disk or by a tube around the image of the band,
+  the band's closest approach from a third-order Lagrange model (no
+  propagation), then a two-body fit through the four tracklet ends, kept on
+  its normalized χ. A first pass searches 1–100 au; a causal second pass
+  searches 0.05–1 au for the seeds the first one has not linked. Configured
+  by the new `seeding.inter_night` section.
 
 ### Changed
 
