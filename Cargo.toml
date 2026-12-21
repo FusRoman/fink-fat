@@ -1,6 +1,6 @@
 [workspace.package]
 edition = "2024"
-version = "1.2.0"
+version = "2.0.0"
 authors = ["Roman Le Montagner <roman.le-montagner@ijclab.in2p3.fr>"]
 categories = ["science"]
 keywords = ["astronomy", "asteroids", "tracking", "alerts"]
@@ -42,20 +42,28 @@ thiserror = "2.0.17"
 camino = "1.2.1"
 tempfile = "3.23.0"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tracing-subscriber = { version = "0.3", features = [
+    "env-filter",
+    "fmt",
+    "json",
+] }
 tracing-appender = "0.2"
 clap = { version = "4.5.60", features = ["cargo", "derive"] }
 chrono = "0.4"
-fink-fat-engine = { path = "crates/fink-fat-engine", version = "1.0.0" }
-fink-fat-ades = { path = "crates/fink-fat-ades", version = "1.0.0" }
-fink-fat-io = { path = "crates/fink-fat-io", version = "1.0.0" }
-fink-fat-sql = { path = "crates/fink-fat-sql", version = "1.0.0" }
-fink-fat-stream = { path = "crates/fink-fat-stream", version = "1.0.0" }
-fink-fat-types = { path = "crates/fink-fat-types", version = "1.0.0" }
+fink-fat-engine = { path = "crates/fink-fat-engine" }
+fink-fat-ades = { path = "crates/fink-fat-ades" }
+fink-fat-io = { path = "crates/fink-fat-io" }
+fink-fat-sql = { path = "crates/fink-fat-sql" }
+fink-fat-stream = { path = "crates/fink-fat-stream" }
+fink-fat-types = { path = "crates/fink-fat-types" }
 indicatif = "0.18.0"
 serde_yaml = "0.9.34"
 photom = { version = "1.1.0" }
-outfit = { version = "5.0.2", default-features = false, features = ["serde", "ephem-anise", "parallel"] }
+outfit = { version = "5.0.2", default-features = false, features = [
+    "serde",
+    "ephem-anise",
+    "parallel",
+] }
 polars = { version = "0.53.0", default-features = false, features = [
     "lazy",
     "dtype-u8",
@@ -66,7 +74,10 @@ polars = { version = "0.53.0", default-features = false, features = [
 ] }
 rkyv = "0.8.17"
 memmap2 = "0.9.10"
-hifitime = { version = "4.2.0", default-features = false, features = ["ut1", "std"] }
+hifitime = { version = "4.2.0", default-features = false, features = [
+    "ut1",
+    "std",
+] }
 # `with-chrono-0_4`: `fink-fat submit`'s eligibility check reads
 # `orbit_fits.fitted_at`/`orbit_fit_failures.attempted_at` (`TIMESTAMPTZ`) to
 # reproduce `fink_fat_types::quality_tier::assign_quality_tier`'s cascade —
@@ -75,7 +86,11 @@ hifitime = { version = "4.2.0", default-features = false, features = ["ut1", "st
 # `postgres::types::Json<T>` is the only `ToSql` impl that actually accepts
 # a JSON/JSONB column (see `submit::insert_submission_row`'s doc comment).
 # `with-uuid-1`: `fink_fat_sync_state.run_id` (`UUID`).
-postgres = { version = "0.19.10", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+postgres = { version = "0.19.10", features = [
+    "with-chrono-0_4",
+    "with-serde_json-1",
+    "with-uuid-1",
+] }
 # The `RunId` of a tracking run: drawn as a UUID v4 by `fink-fat-io`, stored
 # as a `UUID` by `fink-fat-sql`.
 uuid = { version = "1.18", features = ["v4"] }
@@ -83,7 +98,9 @@ uuid = { version = "1.18", features = ["v4"] }
 # `sql/migrations/V*.sql`), run on the synchronous `postgres::Client`.
 # `default-features = false` drops the `toml` feature, only used by
 # refinery's file-based `Config` / CLI.
-refinery = { version = "0.10.0", default-features = false, features = ["postgres"] }
+refinery = { version = "0.10.0", default-features = false, features = [
+    "postgres",
+] }
 # Live alert stream of `fink-fat stream` (Fink's Kafka livestream), behind
 # `fink-fat-stream`'s `kafka` feature. librdkafka is built from its bundled
 # sources with its own `./configure` (needs a C toolchain, make and the
@@ -93,7 +110,10 @@ refinery = { version = "0.10.0", default-features = false, features = ["postgres
 # authentication, which Fink uses, requires OpenSSL in librdkafka.
 # `default-features = false`: drops the `tokio` integration, the source is
 # synchronous (`BaseConsumer`).
-rdkafka = { version = "0.39.0", default-features = false, features = ["libz", "ssl"] }
+rdkafka = { version = "0.39.0", default-features = false, features = [
+    "libz",
+    "ssl",
+] }
 # Fink alerts are Avro: the writer schema in the message key, a schemaless
 # datum in the value.
 apache-avro = "0.23.0"
