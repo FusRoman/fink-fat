@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use fink_fat_engine::topocentric_kf::branching::BranchCollection;
 
-use crate::trajectory_processing::{MetricStats, fmt_stats, metric_stats};
+use crate::stats::{MetricStats, fmt_stats, metric_stats};
 
 /// `ObsId -> NightId` reverse lookup, built once from `obs_dataset` — there
 /// is no such accessor on `ObsDataset` itself (only `iter_night_id`/

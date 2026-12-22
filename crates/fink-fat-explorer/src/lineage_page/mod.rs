@@ -3,8 +3,6 @@ mod alert_cutouts;
 mod alert_cutouts_glossary;
 mod cross_match_controls;
 mod cross_match_panel;
-mod hypotheses_plot;
-mod hypotheses_plot_glossary;
 mod identity_card;
 mod kf_replay;
 mod light_curve_plot;
@@ -28,7 +26,7 @@ use ades_export_modal::AdesExportModal;
 use alert_cutouts::AlertCarousel;
 use cross_match_panel::CrossMatchPanel;
 use identity_card::{get_lineage_summary, IdentityCard};
-use kf_replay::{replay_kalman_branch, HypothesisSnapshot, KfStep};
+use kf_replay::{replay_kalman_branch, KfStep};
 use light_curve_plot::LightCurvePlot;
 use observations_table::{get_lineage_observations, ObservationRow, ObservationsTable};
 use orbit3d_tab::LineageOrbit3DTab;
@@ -132,10 +130,6 @@ pub fn LineagePage(lineage_id: String) -> Element {
         .collect();
     let replay: Vec<KfStep> = match &*replay_resource.read() {
         Some(Ok(result)) => result.steps.clone(),
-        _ => Vec::new(),
-    };
-    let hypotheses: Vec<HypothesisSnapshot> = match &*replay_resource.read() {
-        Some(Ok(result)) => result.hypotheses.clone(),
         _ => Vec::new(),
     };
     let replay_truncated_at: Option<String> = match &*replay_resource.read() {
@@ -491,7 +485,7 @@ pub fn LineagePage(lineage_id: String) -> Element {
                         if let Some(message) = &replay_truncated_at {
                             div { class: "alert alert-warning", "Replay stopped early: {message}" }
                         }
-                        PlotTabs { replay, hypotheses }
+                        PlotTabs { replay }
                     },
                     Some(Err(e)) => rsx! {
                         div { class: "alert alert-error", "Failed to replay the Kalman filter: {e}" }

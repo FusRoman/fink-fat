@@ -52,7 +52,7 @@
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     seeding::SeedingContext,
-    spacetime_bucket::healpix_binner::HealpixBinner,
+    sky_index::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         AdminCommand, AppliedCommand, BranchCollection, NightRefused, NightSession, VisitOutcome,
         visit::Visit,

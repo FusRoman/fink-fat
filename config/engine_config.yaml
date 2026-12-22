@@ -10,7 +10,6 @@ version: 1
 
 log_level: info
 storage_path: ./storage
-time_binner_width: 0.021
 healpix_depth: 8
 
 kalman_shared_context:
@@ -63,8 +62,6 @@ advance_params:
 
   limiting_magnitude: 21.0
   n_scan: 1
-  max_search_cones: 0
-  cone_half_arcsec: "30 arcmin"
   obs_noise:
     - 2.35e-13
     - 2.35e-13
@@ -72,10 +69,7 @@ advance_params:
   quick_reject_radius_rad: "5 arcmin"
   radius_strategy:
     Clamped:
-      inner: MixtureCovariance
       max_arcsec: "30 arcmin"
-  top_k:
-    WeightThreshold: 0.99
   visit_epoch_tolerance_days: 0.000011574074074074073
 
 # Lineage classes. A stale lineage is normally archived (or discarded) by the
@@ -90,118 +84,15 @@ lifecycle:
   # Distinct nights with a real update, the founding night included (>= 1).
   protected_min_nights: 2
 
-kfbank_config:
-  cap_schedule:
-    Logarithmic:
-      start: 100
-      end: 1
-      n_obs_full: 5
-
+lineage_filter:
   gate_chi2: 100.0
   search_region_chi2: 100.0
-
-  likelihood_window: 3
-  merge_position_au: 0.02
-  min_hypotheses: 1
-  weight_floor: 0.0001
 
   # IAU slope parameter G for the H-G phase correction; null disables it.
   # Without it, the absolute magnitude inferred from a detection depends on the
   # observing geometry rather than on the object, and two arcs seen months apart
   # disagree systematically.
   slope_parameter_g: 0.15
-
-# End-of-run fragment linkage. These values were retained by a ground-truth
-# sweep for their precision (about 99% of the merges are correct, with no wrong
-# merge on the NEO, Centaur, KBO and SDO populations).
-merge_params:
-  # Only converged arcs may predict. Short arcs are still indexed as candidates:
-  # their (ra, dec, ra_dot, dec_dot) is well determined even from two points.
-  min_arc_points: 6
-
-  # null = stage disabled. Photometry separates correct from wrong merges, but
-  # the two overlap too much to gain recall at this precision; the residual
-  # error is dominated by the distance rho, not by the phase angle.
-  max_delta_h: null
-  max_reduced_chi2: null
-  chi2_on_whole_walk: true
-
-  # The two criteria that carry the precision.
-  max_residual_arcsec: 300.0
-  max_rate_diff_rad_per_day: 8.726646259971648e-5   # 0.3 arcmin/day
-
-  # Caps recall directly: a shorter gap excludes many more true pairs.
-  max_gap_days: 60.0
-
-  # Linkage is transitive, so one wrong link merges two whole components.
-  # Past this size a component is a chain of errors, not a fragmented object.
-  max_component_size: 8
-
-  index_healpix_depth: 5
-  time_slice_days: 1.0
-  max_test_points: 5
-
-seeding_grid_config:
-  n_rho: 50
-  n_rho_dot: 15
-  populations:
-    - a_center: 1.5
-      a_sigma: 0.6
-      name: NEO
-      weight: 0.02
-    - a_center: 2.2
-      a_sigma: 0.15
-      name: MBA Inner
-      weight: 0.6
-    - a_center: 2.7
-      a_sigma: 0.15
-      name: MBA Middle
-      weight: 1.0
-    - a_center: 3.1
-      a_sigma: 0.15
-      name: MBA Outer
-      weight: 0.7
-    - a_center: 3.42
-      a_sigma: 0.1
-      name: Cybele
-      weight: 0.04
-    - a_center: 3.95
-      a_sigma: 0.15
-      name: Hilda
-      weight: 0.05
-    - a_center: 5.2
-      a_sigma: 0.3
-      name: Trojan
-      weight: 0.1
-    - a_center: 15.0
-      a_sigma: 5.0
-      name: Centaur
-      weight: 0.03
-    - a_center: 44.0
-      a_sigma: 2.0
-      name: KBO Cold
-      weight: 0.04
-    - a_center: 45.0
-      a_sigma: 8.0
-      name: KBO Hot
-      weight: 0.03
-    - a_center: 39.4
-      a_sigma: 1.0
-      name: KBO Resonant
-      weight: 0.02
-    - a_center: 70.0
-      a_sigma: 20.0
-      name: SDO
-      weight: 0.02
-    - a_center: 90.0
-      a_sigma: 10.0
-      name: Detached
-      weight: 0.01
-  rho_max: 100.0
-  rho_min: 0.1
-  sigma_pos_au_floor: 0.001
-  sigma_rho_dot_floor: 0.0001
-  weight_floor: 1e-6
 
 seeding:
   # Intra-night linking: detections of one night -> tracklets.

@@ -81,7 +81,7 @@ const MAX_LIKELIHOOD: f64 = 1e300;
 ///   [`LineageFilter::predictive_likelihood`](crate::topocentric_kf::lineage_filter::LineageFilter::predictive_likelihood).
 /// * `clutter_density` – Local alert density `λ_clutter` (alerts per
 ///   steradian), e.g. from
-///   [`local_clutter_density`](crate::spacetime_bucket::clutter_density::local_clutter_density).
+///   [`local_clutter_density`](crate::sky_index::clutter_density::local_clutter_density).
 ///
 /// # Returns
 /// The signed LLR delta: positive means the association is more plausible

@@ -34,7 +34,6 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub enum BuildStep {
     DataMarker,
     Branches,
-    HypothesisCount,
     ArchivedCount,
     Eligibility,
     LatestFits,
@@ -47,10 +46,9 @@ pub enum BuildStep {
 
 impl BuildStep {
     /// Every step, in label order.
-    pub const ALL: [BuildStep; 11] = [
+    pub const ALL: [BuildStep; 10] = [
         BuildStep::DataMarker,
         BuildStep::Branches,
-        BuildStep::HypothesisCount,
         BuildStep::ArchivedCount,
         BuildStep::Eligibility,
         BuildStep::LatestFits,
@@ -66,7 +64,6 @@ impl BuildStep {
         match self {
             BuildStep::DataMarker => "Checking the data version",
             BuildStep::Branches => "Reading branches",
-            BuildStep::HypothesisCount => "Counting hypotheses",
             BuildStep::ArchivedCount => "Counting archived trajectories",
             BuildStep::Eligibility => "Checking fit eligibility",
             BuildStep::LatestFits => "Reading the latest orbit fits",
@@ -339,7 +336,7 @@ mod tests {
     fn progress_labels_the_first_pending_step() {
         let mut done = [false; BuildStep::ALL.len()];
         done[BuildStep::DataMarker.index()] = true;
-        done[BuildStep::HypothesisCount.index()] = true;
+        done[BuildStep::ArchivedCount.index()] = true;
         let progress = progress_of(&done, Duration::from_millis(1500));
         assert_eq!(progress.done, 2);
         assert_eq!(progress.total, BuildStep::ALL.len() as u32);

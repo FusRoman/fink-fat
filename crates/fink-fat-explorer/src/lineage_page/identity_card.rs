@@ -204,14 +204,7 @@ pub async fn get_lineage_summary(
             COALESCE(agg.n_observations, 0) AS n_observations,
             bb.arc_length_days
         FROM best_branch bb
-        CROSS JOIN LATERAL (
-            SELECT hypothesis_id
-            FROM hypotheses h
-            WHERE h.branch_id = bb.branch_id
-            ORDER BY h.log_weight DESC
-            LIMIT 1
-        ) bh
-        JOIN kf_state ks ON ks.hypothesis_id = bh.hypothesis_id
+        JOIN kf_state ks ON ks.branch_id = bb.branch_id
         LEFT JOIN LATERAL (
             SELECT COUNT(*) AS n_observations
             FROM branch_observations bo

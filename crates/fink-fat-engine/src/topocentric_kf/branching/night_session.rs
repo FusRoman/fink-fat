@@ -41,10 +41,9 @@ use crate::{
     },
     error::EngineError,
     seeding::{SeedingContext, SeedingState},
-    spacetime_bucket::{bucket::build_alert_bucket_index, healpix_binner::HealpixBinner},
+    sky_index::{bucket::build_alert_bucket_index, healpix_binner::HealpixBinner},
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchCollection,
-        candidate_search::SingleBinTimeBinner,
         discovery::seed_new_lineages,
         lifecycle::{
             AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, TrashedLineage,
@@ -136,12 +135,12 @@ pub struct VisitOutcome {
 ///
 /// Converts into [`EngineError`] (dropping the collection) for callers that
 /// just propagate with `?`.
-pub struct NightRefused<'state_lf, 'bank_config> {
+pub struct NightRefused<'state_lf, 'filter_config> {
     /// Why the night was refused.
     pub error: EngineError,
     /// The collection passed to [`NightSession::begin`], unchanged (boxed
     /// to keep the `Result` small on the success path).
-    pub collection: Box<BranchCollection<'state_lf, 'bank_config>>,
+    pub collection: Box<BranchCollection<'state_lf, 'filter_config>>,
 }
 
 impl std::fmt::Debug for NightRefused<'_, '_> {
@@ -161,7 +160,7 @@ impl From<NightRefused<'_, '_>> for EngineError {
 
 /// In-flight state of one night being advanced visit by visit — see the
 /// [module doc](self).
-pub struct NightSession<'state_lf, 'bank_config> {
+pub struct NightSession<'state_lf, 'filter_config> {
     /// Night index being advanced (N-scan / staleness bookkeeping).
     current_step: usize,
     /// The night being advanced, when the caller named it (recorded on
@@ -172,7 +171,7 @@ pub struct NightSession<'state_lf, 'bank_config> {
     /// the caller did not name the night.
     last_closed_night_id: Option<NightId>,
     /// Live branches, replaced after every resolved visit.
-    branches: Vec<Branch<'state_lf, 'bank_config>>,
+    branches: Vec<Branch<'state_lf, 'filter_config>>,
     /// Pre-filter origins of the lineages that entered the night, built at
     /// the first visit whose observer state resolves (see
     /// [`PrefilterAnchor`]); `None` until then.
@@ -187,7 +186,7 @@ pub struct NightSession<'state_lf, 'bank_config> {
     run_id: Option<RunId>,
     /// The trash, taken from the collection: admin commands take lineages
     /// out of it, the stale purge at close adds to it.
-    trashed: Vec<TrashedLineage<'state_lf, 'bank_config>>,
+    trashed: Vec<TrashedLineage<'state_lf, 'filter_config>>,
     /// Applied admin commands not yet recorded by the database: those of
     /// the collection, then tonight's.
     pending_command_outcomes: Vec<AppliedCommand>,
@@ -210,7 +209,7 @@ pub struct NightSession<'state_lf, 'bank_config> {
     n_unresolved_visits: usize,
 }
 
-impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
+impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
     /// Open a night on top of `collection`.
     ///
     /// # Arguments
@@ -232,10 +231,10 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     /// untouched `collection`) when `night_id` is not after `collection`'s
     /// last closed night (see [`BranchCollection::is_night_closed`]).
     pub fn begin(
-        collection: BranchCollection<'state_lf, 'bank_config>,
+        collection: BranchCollection<'state_lf, 'filter_config>,
         night_id: Option<NightId>,
         current_step: usize,
-    ) -> Result<Self, NightRefused<'state_lf, 'bank_config>> {
+    ) -> Result<Self, NightRefused<'state_lf, 'filter_config>> {
         if let Some(night_id) = night_id
             && let Some(last_closed) = collection.last_closed_night_id
             && night_id <= last_closed
@@ -281,7 +280,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     }
 
     /// Live branches right now (after the last visit's cap).
-    pub fn branches(&self) -> &[Branch<'state_lf, 'bank_config>] {
+    pub fn branches(&self) -> &[Branch<'state_lf, 'filter_config>] {
         &self.branches
     }
 
@@ -296,7 +295,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     }
 
     /// Lineages in the trash right now.
-    pub fn trashed(&self) -> &[TrashedLineage<'state_lf, 'bank_config>] {
+    pub fn trashed(&self) -> &[TrashedLineage<'state_lf, 'filter_config>] {
         &self.trashed
     }
 
@@ -438,11 +437,8 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
 
         // Built once per VISIT, reused by every lineage's cheap pre-filter,
         // candidate search and clutter-density lookup this visit.
-        let visit_bucket_index = build_alert_bucket_index(
-            visit.observations.iter().copied(),
-            spatial_binner,
-            &SingleBinTimeBinner,
-        );
+        let visit_bucket_index =
+            build_alert_bucket_index(visit.observations.iter().copied(), spatial_binner);
 
         // Per-lineage work is independent within a visit (each lineage only
         // ever reads its own filter) and dominated by the two-body Kepler
@@ -457,7 +453,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         // `HashSet::extend`, not a bottleneck).
         let next_branch_id = AtomicU64::new(self.ids.next_branch_id);
         let current_step = self.current_step;
-        let outcomes: Vec<LineageOutcome<'state_lf, 'bank_config>> =
+        let outcomes: Vec<LineageOutcome<'state_lf, 'filter_config>> =
             std::mem::take(&mut self.branches)
                 .into_par_iter()
                 .map(|lineage| {
@@ -564,8 +560,8 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         night_obs: &[&Observation],
         kalman_context: &'state_lf KalmanContext,
         seeding_context: &SeedingContext,
-        engine_config: &'bank_config EngineConfig,
-    ) -> Result<BranchCollection<'state_lf, 'bank_config>, EngineError> {
+        engine_config: &'filter_config EngineConfig,
+    ) -> Result<BranchCollection<'state_lf, 'filter_config>, EngineError> {
         let params = &engine_config.advance_params;
 
         // N-scan stays at night granularity: one call, after every visit this
@@ -678,10 +674,10 @@ fn take_from_trash<'s, 'b>(
 /// gate record of the observations they consumed. Kept separate from
 /// mutating shared state directly so the per-lineage work in
 /// [`NightSession::advance_visit`] can run in parallel via rayon.
-enum LineageOutcome<'state_lf, 'bank_config> {
+enum LineageOutcome<'state_lf, 'filter_config> {
     /// Boxed: a branch carries its Kalman state inline.
-    Unchanged(Box<Branch<'state_lf, 'bank_config>>),
-    Spawned(Vec<Branch<'state_lf, 'bank_config>>, GateRecord),
+    Unchanged(Box<Branch<'state_lf, 'filter_config>>),
+    Spawned(Vec<Branch<'state_lf, 'filter_config>>, GateRecord),
 }
 
 /// Observations some lineage gated tonight (`consumed`) that ended up in no

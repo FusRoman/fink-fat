@@ -1,7 +1,29 @@
 use nalgebra::{Matrix6, Vector3, Vector6};
 use outfit::constants::ROT_ECLMJ2000_TO_EQUMJ2000;
 
-use crate::topocentric_kf::single_kalman::init::{unit_los, unit_los_dot};
+use outfit::constants::ROT_EQUMJ2000_TO_ECLMJ2000;
+
+use crate::seeding::sky::{east_north, unit};
+
+/// Unit line-of-sight vector `ρ̂` of the equatorial J2000 direction
+/// `(ra, dec)` (rad), expressed in the ecliptic mean J2000 frame:
+/// `ρ̂ = R_eq→ecl · (cos δ cos α, cos δ sin α, sin δ)ᵀ`, with `R_eq→ecl`
+/// [`ROT_EQUMJ2000_TO_ECLMJ2000`].
+pub fn unit_los(ra: f64, dec: f64) -> Vector3<f64> {
+    ROT_EQUMJ2000_TO_ECLMJ2000 * unit(ra, dec)
+}
+
+/// Time derivative `dρ̂/dt` of [`unit_los`] for the equatorial angular rates
+/// `(ra_dot, dec_dot)` (rad/day), in the ecliptic mean J2000 frame.
+///
+/// In equatorial axes, `∂ρ̂/∂α = cos δ · ê` and `∂ρ̂/∂δ = n̂`, with `ê` and
+/// `n̂` the local east and north unit vectors
+/// ([`east_north`]), so
+/// `dρ̂/dt = α̇ cos δ · ê + δ̇ · n̂`, then rotated into the ecliptic frame.
+pub fn unit_los_dot(ra: f64, dec: f64, ra_dot: f64, dec_dot: f64) -> Vector3<f64> {
+    let (east, north) = east_north(ra, dec);
+    ROT_EQUMJ2000_TO_ECLMJ2000 * (ra_dot * dec.cos() * east + dec_dot * north)
+}
 
 /// Heliocentric Cartesian state vector in the ecliptic J2000 frame.
 ///

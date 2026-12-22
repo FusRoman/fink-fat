@@ -21,8 +21,8 @@ use crate::{
     length_bin::LengthBin,
     obs_truth::{ObsTrajLookup, SeedPurity},
     population::Population,
+    stats::{MetricStats, fmt_stats, metric_stats},
     tracking_report::gold_trajectory::GoldTrajectoryTracker,
-    trajectory_processing::{MetricStats, fmt_stats, metric_stats},
 };
 
 /// Final classification of one ground-truth trajectory against the
@@ -139,10 +139,6 @@ pub struct ReconstructionEfficacy {
 ///
 /// Returned as an indexable `Vec` because [`compute_reconstruction_efficacy`]
 /// stores positions into it and re-reads them later.
-///
-/// Public so every consumer indexes the *same* pool in the *same* order —
-/// the fragment-linkage shadow study reports positions in this list, and they
-/// would be meaningless if it built its own ordering.
 pub fn all_reconstructions<'c>(collection: &'c BranchCollection<'_, '_>) -> Vec<&'c [ObsId]> {
     collection
         .branches
@@ -227,14 +223,9 @@ pub fn compute_reconstruction_efficacy(
     )
 }
 
-/// Same report, scored over an arbitrary set of reconstructions rather than
-/// over a collection's own.
-///
-/// Exists so fragment linkage can be evaluated on exactly the same footing as
-/// the raw run: merging produces a *different set of reconstructions*, and the
-/// only trustworthy way to judge it is to score both through identical code
-/// and read the difference line by line.
-pub fn compute_reconstruction_efficacy_for(
+/// [`compute_reconstruction_efficacy`] over an explicit list of
+/// reconstructions ([`all_reconstructions`] of the collection).
+fn compute_reconstruction_efficacy_for(
     reconstructions: &[&[ObsId]],
     ground_truth: &ObsTrajLookup,
     gold_tracker: &GoldTrajectoryTracker,

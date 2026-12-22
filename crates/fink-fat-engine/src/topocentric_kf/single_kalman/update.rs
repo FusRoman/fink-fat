@@ -3,10 +3,7 @@ use std::f64::consts::{PI, TAU};
 use nalgebra::{Matrix2, Matrix2x6, Matrix6, Matrix6x2, Vector2, Vector6};
 use photom::observation_dataset::observation::Observation;
 
-use crate::{
-    error::{KFUpdateError, ObservationJacobianError},
-    topocentric_kf::single_kalman::KFState,
-};
+use crate::{error::KFUpdateError, topocentric_kf::single_kalman::KFState};
 
 /// Smoothing factor for the exponential moving average (EMA) of the NIS.
 ///
@@ -56,24 +53,10 @@ pub fn wrap_angle(angle: f64) -> f64 {
 /// linearization error and $H$ depends neither on the current state nor on the
 /// observer geometry.
 ///
-/// # Arguments
-///
-/// * `_state` – Current attributable state. **Unused**; retained only for
-///   interface compatibility with the previous Cartesian formulation and with
-///   the call sites in [`KFState::sky_covariance`] and [`KFState::to_equ_coord`].
-/// * `_observer_pos` – Observer heliocentric position. **Unused**, for the same
-///   reason.
-///
-/// # Returns
-///
-/// Always `Ok(H)` with the constant selection matrix above. The `Result` return
-/// type is kept so existing callers using `?` continue to compile unchanged.
-pub(crate) fn observation_jacobian() -> Result<Matrix2x6<f64>, ObservationJacobianError> {
-    let mut jacobian = Matrix2x6::zeros();
-    jacobian[(0, 0)] = 1.0; // ∂α_obs / ∂α
-    jacobian[(1, 1)] = 1.0; // ∂δ_obs / ∂δ
-    Ok(jacobian)
-}
+pub(crate) const OBSERVATION_JACOBIAN: Matrix2x6<f64> = Matrix2x6::new(
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, // ∂α_obs / ∂x
+    0.0, 1.0, 0.0, 0.0, 0.0, 0.0, // ∂δ_obs / ∂x
+);
 
 /// Predicted measurement $h(\mathbf{x}^-) = (\alpha,\, \delta)$.
 ///
@@ -119,8 +102,8 @@ const SKY_COVARIANCE_JITTER_ABS: f64 = 1e-20;
 /// How confidently positive `det(S)` must be, relative to `trace(S)²`,
 /// before [`regularize_covariance_2x2`] considers a candidate matrix "safe"
 /// — i.e. safely above the floating-point round-off floor of the direct
-/// `a·d - b·b` computation any consumer (this module's [`update_kf`],
-/// [`super::hypothesis::compute_log_likelihood`]) will redo independently.
+/// `a·d - b·b` computation any consumer (this module's [`update_kf`], the
+/// lineage filter's gate) will redo independently.
 const MIN_RELATIVE_DET_RATIO: f64 = 1e-12;
 
 /// Escalation rounds [`regularize_covariance_2x2`] allows before giving up
@@ -139,22 +122,20 @@ const MAX_REGULARIZE_ROUNDS: u32 = 8;
 /// `S = H·P·Hᵀ + R` (the innovation covariance used for gating, the
 /// predictive log-likelihood, and the Kalman gain) is, mathematically,
 /// always symmetric positive semi-definite. But `H` is a pure row-selector
-/// (see [`observation_jacobian`]), so `H·P·Hᵀ` is literally the top-left 2×2
+/// (see [`OBSERVATION_JACOBIAN`]), so `H·P·Hᵀ` is literally the top-left 2×2
 /// block of the 6×6 state covariance `P` — and nothing in this crate's
-/// predict/update/merge path (`propagate_covariance`, [`update_kf`],
-/// `Hypothesis::moment_match_merge`) ever symmetrizes `P` or floors its
+/// predict/update path (`propagate_covariance`, [`update_kf`]) ever
+/// symmetrizes `P` or floors its
 /// eigenvalues. After enough real updates (observed in production after
 /// ~10-20+), `P` can shrink to a magnitude comparable to `f64` round-off, or
 /// become extremely ill-conditioned (RA/Dec correlation near ±1), at which
 /// point the extracted 2×2 block can come out **not even symmetric**, with
 /// a **negative** diagonal entry, or with a determinant that flickers
 /// across zero depending on which formula recomputes it — impossible for a
-/// true covariance, and fatal downstream: [`super::hypothesis::compute_log_likelihood`]
-/// and `nalgebra`'s `try_inverse()` both require a genuinely
-/// positive-definite `S`, so an unregularized `S` collapses the whole
-/// hypothesis (and, if it was the bank's only/protected one, the entire
-/// lineage) over what is actually just floating-point noise, not a real
-/// statistical inconsistency.
+/// true covariance, and fatal downstream: the gate and `nalgebra`'s
+/// `try_inverse()` both require a genuinely positive-definite `S`, so an
+/// unregularized `S` gates the whole lineage out over what is actually just
+/// floating-point noise, not a real statistical inconsistency.
 ///
 /// An earlier version of this function computed the eigenvalues once via
 /// `mid ± sqrt(half_diff² + b²)` and shifted analytically to a target
@@ -164,15 +145,15 @@ const MAX_REGULARIZE_ROUNDS: u32 = 8;
 /// delta` is itself a catastrophic-cancellation subtraction — on exactly
 /// the class of matrix this function targets. Worse, even a mathematically
 /// correct shift could still read back as non-positive once the *consumer*
-/// (`compute_log_likelihood`, `try_inverse()`) independently recomputes
+/// (the gate, `try_inverse()`) independently recomputes
 /// the determinant its own way. This version instead escalates a
 /// trace-proportional jitter and **directly checks the same `a·d - b·b`
 /// formula the consumers use** after each round, so the guarantee is
 /// empirical, not just analytical.
 ///
 /// This is called at both places `S = H·P·Hᵀ + R` is computed (this
-/// module's [`update_kf`] and `hypothesis::measurement_innovation`) so they
-/// stay consistent with each other.
+/// module's [`update_kf`] and the lineage filter's gate) so they stay
+/// consistent with each other.
 ///
 /// # What it does *not* do
 ///
@@ -441,7 +422,7 @@ fn apply_angular_variance_floor(covariance: &mut Matrix6<f64>, r_mat: &Matrix2<f
 /// # Update equations
 ///
 /// With the linear measurement model $h(\mathbf{x}) = (\alpha, \delta)$ and the
-/// constant Jacobian $H = [\,I_2 \;|\; 0\,]$ (see [`observation_jacobian`]):
+/// constant Jacobian $H = [\,I_2 \;|\; 0\,]$ (see [`OBSERVATION_JACOBIAN`]):
 ///
 /// $$\nu = \mathbf{z} - h(\mathbf{x}^-), \qquad
 ///   S = H P^- H^\top + R, \qquad
@@ -462,9 +443,6 @@ fn apply_angular_variance_floor(covariance: &mut Matrix6<f64>, r_mat: &Matrix2<f
 ///   responsible for propagating to `new_obs`'s epoch **before** calling this.
 /// * `new_obs` – The new astrometric observation, providing $(\alpha, \delta)$
 ///   and their 1-σ uncertainties (equatorial J2000).
-/// * `r_obs` – Observer heliocentric position. **Not used** by the attributable
-///   update; it is only forwarded to [`observation_jacobian`] for signature
-///   compatibility and has no effect on the result.
 ///
 /// # Returns
 ///
@@ -504,7 +482,7 @@ pub(crate) fn update_kf<'state_lf>(
     .emit();
 
     // ── Observation Jacobian H = [I₂ | 0] (constant) ───────────────────────
-    let h_mat = observation_jacobian().map_err(KFUpdateError::Jacobian)?;
+    let h_mat = OBSERVATION_JACOBIAN;
 
     // ── Measurement noise R = diag(σ_α², σ_δ²) ─────────────────────────────
     let r_mat = observation_noise(coord.ra_error, coord.dec_error);
@@ -621,7 +599,6 @@ pub(crate) fn update_kf<'state_lf>(
     Ok(KFState {
         state: updated_state,
         covariance: updated_covariance,
-        kalman_gain: Some(kalman_gain),
         nis_ema: Some(nis_ema),
         ..kf
     })
@@ -647,9 +624,8 @@ mod regularize_covariance_2x2_tests {
     // Exact innovation-covariance matrices dumped by `fink-fat-eval`'s
     // `mot_analysis` binary (see `MissReason::SearchedButNotMatched`/
     // `TruncationReason::CollapsedByPropagation` in `mot_analysis.rs`) and
-    // replayed via `hypothesis::repro_propagation_failure`'s test harness —
-    // all had `determinant() <= 0.0`, collapsing the hypothesis (and, being
-    // the bank's only hypothesis in each case, the whole lineage) over pure
+    // replayed through the filter's update — all had `determinant() <= 0.0`,
+    // collapsing the whole lineage over pure
     // floating-point round-off rather than a real statistical
     // inconsistency. See `regularize_covariance_2x2`'s doc for the root
     // cause (no symmetrization anywhere in the covariance pipeline).

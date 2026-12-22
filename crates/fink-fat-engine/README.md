@@ -31,20 +31,17 @@ all sit on top of both. See the
 2. [Pipeline at a glance](#pipeline-at-a-glance)
 3. [Data model](#data-model)
 4. [Seeding](#seeding)
-5. [Admissible-region seed grid](#admissible-region-seed-grid)
-6. [The topocentric Kalman filter](#the-topocentric-kalman-filter)
-7. [The lineage filter](#the-lineage-filter)
-8. [The Kalman filter bank (evaluation tools)](#the-kalman-filter-bank-evaluation-tools)
-9. [Predicted search region](#predicted-search-region)
-10. [Night-to-night multi-hypothesis tracking](#night-to-night-multi-hypothesis-tracking)
-11. [Fragment linkage](#fragment-linkage)
-12. [Persistence](#persistence)
-13. [Purity](#purity)
-14. [Configuration](#configuration)
-15. [Logging](#logging)
-16. [Parallelism and determinism](#parallelism-and-determinism)
-17. [Module map](#module-map)
-18. [Status and known limitations](#status-and-known-limitations)
+5. [The topocentric Kalman filter](#the-topocentric-kalman-filter)
+6. [The lineage filter](#the-lineage-filter)
+7. [Predicted search region](#predicted-search-region)
+8. [Night-to-night multi-hypothesis tracking](#night-to-night-multi-hypothesis-tracking)
+9. [Persistence](#persistence)
+10. [Purity](#purity)
+11. [Configuration](#configuration)
+12. [Logging](#logging)
+13. [Parallelism and determinism](#parallelism-and-determinism)
+14. [Module map](#module-map)
+15. [Status and known limitations](#status-and-known-limitations)
 
 ---
 
@@ -64,8 +61,6 @@ links back to its table.
 - Superscripts $^-$ / $^+$ mean "before" / "after" the Kalman update of the
   current observation.
 - $\Delta t$ is always a time difference in days (TT).
-- Index $i$ runs over the hypotheses of a bank (evaluation tools), index $p$
-  over the orbital populations of the prior.
 
 > **Overloaded symbols.** The notation follows the code and astronomy usage,
 > so a few letters have two meanings. The context always makes it clear:
@@ -77,7 +72,6 @@ links back to its table.
 > | $\Phi$ | state transition matrix (Kalman prediction) | H-G phase function $\Phi_{HG}$ |
 > | $r$ | heliocentric distance $\lvert\mathbf r\rvert$ | search radius (intra-night linking, search region) |
 > | $\lambda$ | covariance inflation factor | $\lambda_\mathrm{max}$: largest eigenvalue; $\lambda_\mathrm{clutter}$: alert density |
-> | $w$ | a weight: $w_i$, $w_p$ or $w(a)$ | width of the completeness curve (mag) |
 > | $\Delta$ | topocentric distance (= $\rho$) | $\Delta t$, and the LLR increments $\Delta_\mathrm{obs}$, $\Delta_\mathrm{phot}$, $\Delta_\mathrm{null}$ |
 
 ### Notation: sky positions and intra-night linking
@@ -106,7 +100,7 @@ links back to its table.
 | $t$, $\bar t$ | observation time, mean time of the track's points | day |
 | $S_{xx}$ | spread of the times, $\sum_k (t_k - \bar t)^2$ | day² |
 
-### Notation: orbital geometry and admissible region
+### Notation: orbital geometry
 
 | Symbol | Meaning | Unit |
 | --- | --- | --- |
@@ -116,15 +110,8 @@ links back to its table.
 | $\mathbf r$, $\mathbf v$ | heliocentric position and velocity of the object | au, au/day |
 | $r$ | heliocentric distance of the object, $\lvert\mathbf r\rvert$ | au |
 | $k$ | Gaussian gravitational constant ($k^2 = GM_\odot$) | au^1.5/day |
-| $\varepsilon$ | specific orbital energy; the orbit is bound (elliptic) when $\varepsilon < 0$ | au²/day² |
-| $\mathbf v_T$ | part of $\mathbf v$ that does not depend on $\dot\rho$ | au/day |
-| $D$ | discriminant of the quadratic in $\dot\rho$; no bound orbit when $D \le 0$ | au²/day² |
-| $a$ | semi-major axis of the orbit, $-k^2/(2\varepsilon)$ | au |
-| $a_p$, $\sigma_p$, $w_p$ | centre, width and weight of population $p$ in the prior | au, au, — |
-| $w(a)$ | prior weight given to a grid node of semi-major axis $a$ | — |
-| $\sigma_\rho$, $\sigma_{\dot\rho}$ | initial 1-σ uncertainty on $\rho$ and $\dot\rho$ | au, au/day |
 
-### Notation: Kalman filter and bank
+### Notation: Kalman filter
 
 | Symbol | Meaning | Unit |
 | --- | --- | --- |
@@ -150,13 +137,6 @@ links back to its table.
 | $S$ | innovation covariance (uncertainty on $\nu$) | rad² |
 | $K$ | Kalman gain | — |
 | $d^2$ | squared Mahalanobis distance of the observation, $\nu^\top S^{-1}\nu$ | — |
-| $\ell$ | log-likelihood of the observation for one hypothesis (bank) | — |
-| $w_i$ | weight of hypothesis $i$ in the bank (they sum to 1) | — |
-| $\bar\ell_h$ | mean of $\ell$ over the sliding window for hypothesis $h$ | — |
-| $n_\mathrm{steps}$ | number of observations the bank has absorbed | — |
-| $\mathrm{cap}(n)$ | maximum number of hypotheses after $n$ steps (`HypothesisCapSchedule`) | — |
-| $w_\mathrm{floor}$ | relative pruning threshold on the windowed likelihood (`weight_floor`) | — |
-| $N_\mathrm{min}$ | number of best hypotheses always kept (`min_hypotheses`) | — |
 
 ### Notation: photometry, search region and MHT scoring
 
@@ -167,11 +147,8 @@ links back to its table.
 | $\Delta$ | topocentric distance (equal to $\rho$) | au |
 | $\alpha$ | phase angle Sun–object–observer | rad |
 | $\Phi_{HG}(\alpha)$, $G$ | H-G phase function and its slope parameter | mag, — |
-| $P_i$ | covariance of hypothesis $i$ predicted to the visit epoch | — |
-| $S_i$ | sky-plane covariance of hypothesis $i$ | rad² |
-| $R_\mathrm{search}$ | measurement noise added when building the search region | rad² |
-| $\delta_i$ | offset of hypothesis $i$'s predicted position from the mixture mean | rad |
-| $S_\mathrm{mix}$ | covariance of the whole mixture (spread of each component + spread between them) | rad² |
+| $R_\mathrm{search}$ | measurement noise added when building the search region (`obs_noise`) | rad² |
+| $S_\mathrm{search}$ | sky-plane covariance of the search region, $HP^-H^\top + R_\mathrm{search}$ | rad² |
 | $\lambda_\mathrm{max}(\cdot)$ | largest eigenvalue of a matrix (semi-major axis² of the ellipse) | rad² |
 | $\chi^2$ | χ² threshold setting the size of the region (`search_region_chi2`) | — |
 | $L(z)$ | predictive likelihood $\mathcal N(z;\, H\mathbf x^-,\, S)$ of the lineage filter at the candidate position $z$ | 1/sr |
@@ -231,10 +208,9 @@ phase is simply skipped.
 | Filter state | `topocentric_kf::single_kalman::KFState` | One topocentric Kalman filter: 6-D attributable state, covariance, epoch, observer state, NIS EMA. `KFStateSnapshot` is its rkyv form. |
 | Lineage filter | `topocentric_kf::lineage_filter::LineageFilter` | One `KFState` with **one** association history (`track_ids`) and a running absolute-magnitude estimate. `LineageFilterSnapshot` is its rkyv form. |
 | Branch | `topocentric_kf::branching::Branch` | A `LineageFilter` with one specific association history, its cumulative LLR, and its ancestry (`lineage_id`, `branch_id`, `parent_branch_id`, N-scan anchor, last real update). |
-| Bank | `topocentric_kf::kalman_bank::KFBank` | A weighted population of `KFState` hypotheses over $(\rho,\dot\rho)$ that share one association history. Used only by the evaluation and replay tools (see [below](#the-kalman-filter-bank-evaluation-tools)). |
 | Lineage | `lineage_id: u64` | Identity of a candidate object, started by a seed orbit. Several branches can share a lineage. |
 | Collection | `topocentric_kf::branching::BranchCollection` | All live branches, the night counter, the IDs consumed then pruned last night, and the trajectories archived during the current night. |
-| Archived trajectory | `topocentric_kf::branching::archive::ArchivedTrajectory` | Result of a lineage that stopped being propagated: designation, `track_ids`, cumulative LLR, MAP state, H estimate. |
+| Archived trajectory | `topocentric_kf::branching::archive::ArchivedTrajectory` | Result of a lineage that stopped being propagated: designation, `track_ids`, cumulative LLR, final filter state (`map_state`), H estimate. |
 
 **Why branch on the association history?** A filter estimates the orbit
 from a fixed list of observations. A branch decides *which* observation that
@@ -292,71 +268,23 @@ prediction (widened by the night's sky motion) are tried through the
 filter's χ² gate, and the most likely one is taken and consumed. A tracklet
 goes to one lineage at most, the lowest RMS first. Single detections are
 not in the window, and nights older than the window are gone: neither is
-recovered. `seeding::iod::fit_arc` exposes the Gauss fit
-of one arc (error model, batch correction, RMS cut) to the evaluation tools,
-so they start a lineage exactly as the night loop does.
+recovered.
+
+Tools that follow an already-known association (the evaluation against
+ground truth, the explorer's replay of a lineage) start their filter with
+`lineage_filter::from_arc::filter_from_first_nights`: every detection of the
+arc's first three nights goes through the same Gauss fit
+(`seeding::iod::fit_arc`: error model, batch correction, RMS cut) and the
+same `filter_from_orbit`, so the filter is the one the night loop would have
+started.
 
 The state between nights is the window of tracklets and their links
 (`seeding::store::TrackletStore`), saved in the snapshot; the observer
 states of its detections are recomputed after a restart.
 
-## Admissible-region seed grid
-
-*Symbols: see [Notation](#notation-orbital-geometry-and-admissible-region).*
-
-> The night loop no longer uses the grid: a lineage starts from an orbit
-> (see [Seeding](#seeding)). `KFBank::from_grid` remains for the evaluation
-> and replay tools of `fink-fat-eval` and `fink-fat-explorer`.
-
-A tracklet constrains $(\alpha, \delta, \dot\alpha, \dot\delta)$ but not the
-topocentric range $\rho$ nor the range-rate $\dot\rho$. Instead of guessing
-one value, `kalman_bank::seed_grid::admissible_region_grid` samples the
-**admissible region**, the set of $(\rho, \dot\rho)$ values that give a bound
-heliocentric orbit:
-
-- **ρ nodes**: `n_rho` values spaced logarithmically in
-  `[rho_min, rho_max]`. Defaults: 28 nodes in 0.1 – 60 au.
-- **ρ̇ interval**: for each ρ, the orbit is bound
-  ($\varepsilon = \tfrac12|\mathbf v|^2 - k^2/r < 0$) only for $\dot\rho$
-  between the two roots of a quadratic:
-
-  $$\dot\rho \in \Big[-\mathbf v_T\negthinspace \cdot\hat{\mathbf u} - \sqrt{D},\thickspace  -\mathbf v_T\negthinspace \cdot\hat{\mathbf u} + \sqrt{D}\Big],\qquad D = (\mathbf v_T\negthinspace \cdot\hat{\mathbf u})^2 - \Big(|\mathbf v_T|^2 - \frac{2k^2}{r}\Big)$$
-
-  Here $\mathbf v_T = \mathbf v_\mathrm{obs} + \rho\thinspace \dot{\hat{\mathbf u}}$.
-  A ρ with $D \le 0$ is skipped. `n_rho_dot` (default 11) nodes are placed at
-  the centres of equal sub-intervals.
-- **Population prior**: every node with $\varepsilon < 0$ gets its semi-major
-  axis $a = -k^2/(2\varepsilon)$ and a weight from a Gaussian mixture in $a$:
-
-  $$w(a) = \sum_p w_p \exp\negthinspace \Big[-\tfrac12\Big(\frac{a - a_p}{\sigma_p}\Big)^2\Big]$$
-
-  Nodes below `weight_floor` (1e-6) are dropped.
-- **Initial covariance**: diagonal in attributable space. The angular blocks
-  come from the pair's astrometric errors. $\sigma_\rho$ is the half-width of
-  the log cell and $\sigma_{\dot\rho}$ is half the ρ̇ step, with floors
-  `sigma_pos_au_floor` and `sigma_rho_dot_floor`.
-
-Default populations (`engine_config::grid_population::default_populations`):
-
-| Population | $a_p$ (au) | $\sigma_p$ (au) | $w_p$ |
-| --- | --- | --- | --- |
-| NEO | 1.50 | 0.60 | 0.02 |
-| MBA inner / middle / outer | 2.20 / 2.70 / 3.10 | 0.15 | 0.60 / 1.00 / 0.70 |
-| Cybele | 3.42 | 0.10 | 0.04 |
-| Hilda | 3.95 | 0.15 | 0.05 |
-| Trojan | 5.20 | 0.30 | 0.10 |
-| Centaur | 15.0 | 5.0 | 0.03 |
-| KBO cold / hot / resonant | 44.0 / 45.0 / 39.4 | 2.0 / 8.0 / 1.0 | 0.04 / 0.03 / 0.02 |
-| SDO | 70.0 | 20.0 | 0.02 |
-| Detached | 90.0 | 10.0 | 0.01 |
-
-The populations are configurable. The prior is broad on purpose: rare
-populations (NEOs, Centaurs, TNOs) keep live hypotheses until the data rules
-them out.
-
 ## The topocentric Kalman filter
 
-*Symbols: see [Notation](#notation-kalman-filter-and-bank).*
+*Symbols: see [Notation](#notation-kalman-filter).*
 
 `topocentric_kf::single_kalman`.
 
@@ -425,7 +353,7 @@ Numerical safeguards:
 
 ## The lineage filter
 
-*Symbols: see [Notation](#notation-kalman-filter-and-bank).*
+*Symbols: see [Notation](#notation-kalman-filter).*
 
 `topocentric_kf::lineage_filter::LineageFilter`. Each branch carries one
 topocentric Kalman filter, started from the lineage's Gauss orbit. At each
@@ -440,8 +368,8 @@ visit it offers:
   the update fails (`Rejection::Failed`). Otherwise the filter is updated,
   the observation joins `track_ids` and the predictive likelihood
   $L(z) = \mathcal N(z;\, H\mathbf x^-,\, S)$ is returned for the LLR.
-  The gate always applies: unlike the bank, there is no protected
-  hypothesis.
+- **Diagnostics**, before any update: `predictive_likelihood` gives
+  $L(z)$ and `normalized_innovation_squared` the $d^2$ the gate tests.
 - **Null extension** (`branch_null`): the filter unchanged, for a missed
   detection.
 
@@ -453,77 +381,28 @@ This estimate drives the detection probability and the photometric score
 described below.
 
 The filter reads `gate_chi2`, `search_region_chi2` and `slope_parameter_g`
-from `kfbank_config`; the other keys of that section tune the bank only.
-
-## The Kalman filter bank (evaluation tools)
-
-*Symbols: see [Notation](#notation-kalman-filter-and-bank).*
-
-> The night loop no longer uses the bank: each branch carries one
-> [lineage filter](#the-lineage-filter). The bank remains for the
-> evaluation and replay tools of `fink-fat-eval` and `fink-fat-explorer`,
-> which start it from the [admissible-region grid](#admissible-region-seed-grid).
-
-`topocentric_kf::kalman_bank::KFBank`. One bank holds all the $(\rho,\dot\rho)$
-hypotheses of one association history. At each step (`step`):
-
-1. **Predict** every hypothesis to the observation epoch.
-2. **Gate**: compute $d^2 = \nu^\top S^{-1}\nu$ and reject the hypothesis if
-   $d^2 >$ `gate_chi2` (default 23.0). The `min_hypotheses` best hypotheses
-   (default 5) are **protected** from this gate. The gate's job is to thin a
-   large population, not to kill the best surviving estimate at the moment
-   it most needs to adapt. Non-finite $d^2$ is always rejected.
-3. **Weight**: Bayesian update in log space with the predictive likelihood,
-   $\ell = -\tfrac12(\ln\det S + d^2)$, so $\log w_i \leftarrow \log w_i + \ell_i$.
-   Weights are then normalised with log-sum-exp. Each $\ell$ also enters a
-   sliding window of length `likelihood_window` (default 3).
-4. **Kalman update** of every surviving hypothesis.
-5. **Cleanup**:
-   - *Smoothed pruning*: a hypothesis is dropped when the mean log-likelihood
-     over its window falls below $\max_h \bar\ell_h + \ln w_\mathrm{floor}$
-     ($w_\mathrm{floor}$ = `weight_floor`).
-     Averaging over the window means one bad epoch does not kill an
-     otherwise consistent hypothesis.
-   - *Scheduled cap*: keep the top
-     $\max(\mathrm{cap}(n_\mathrm{steps}),\ N_\mathrm{min})$
-     hypotheses by weight ($N_\mathrm{min}$ = `min_hypotheses`). `HypothesisCapSchedule` is one of `Fixed` (default
-     1000), `Linear`, `Logarithmic` or `Exponential` decay with the number of
-     observations.
-   - *Mode merging*: hypotheses whose Cartesian positions are closer than
-     `merge_position_au` (default 0.02 au) are merged by moment matching.
-
-The bank keeps the same absolute-magnitude estimate as the lineage filter,
-computed from its MAP hypothesis.
+from the `lineage_filter` section.
 
 ## Predicted search region
 
 *Symbols: see [Notation](#notation-photometry-search-region-and-mht-scoring).*
 
-`kalman_bank::ellipse_region_finder::search_region_from_mixture`. To find
-where a lineage expects its next detection, its filter is predicted to the
-visit epoch and becomes one 2-D Gaussian component
-$S = HP^-H^\top + R_\mathrm{search}$. The region is the same construction
-as the bank's, over a mixture of one component of weight 1, so the formulas
-below hold with $i$ taking a single value ($\delta_i = 0$). A bank keeps a
-subset of its predicted mixture (`top_k`, default `WeightThreshold(0.99)`:
-the smallest set of hypotheses holding 99 % of the weight), each kept
-hypothesis giving a component $S_i = HP_iH^\top + R_\mathrm{search}$.
+`topocentric_kf::search_region`, built by `LineageFilter::search_region`.
+To find where a lineage expects its next detection, its filter is predicted
+to the visit epoch and gives one 2-D Gaussian of the sky position,
+$S_\mathrm{search} = HP^-H^\top + R_\mathrm{search}$ (`SkyGaussian`).
 
-- **Centre**: the sky position of the MAP hypothesis (of the filter).
-- **Radius** (`RadiusStrategy`):
-  - `MixtureCovariance`:
-    $r = \sqrt{\chi^2\thinspace \lambda_\mathrm{max}(S_\mathrm{mix})}$ with
-    $S_\mathrm{mix} = \sum w_i(S_i + \delta_i\delta_i^\top)$.
-  - `MaxEllipse`: the largest component ellipse plus its offset from the mean.
-  - `Clamped`: either of the above, capped (default 30′).
-  - `AdaptiveConvergence`: switches between the two according to the number
-    of hypotheses (a lineage filter, of one component, always takes the
-    converged choice).
+- **Centre**: the predicted sky position $H\mathbf x^-$.
+- **Radius** (`RadiusStrategy`): the semi-major axis of the χ² ellipse,
+  $r = \sqrt{\chi^2\thinspace \lambda_\mathrm{max}(S_\mathrm{search})}$,
+  either unbounded (`Covariance`) or capped (`Clamped`, 30′ in the reference
+  configuration) so that a young or long-coasting lineage does not query
+  most of the visit. $\chi^2$ is `search_region_chi2` (default 400),
+  deliberately looser than the update gate.
 
-  $\chi^2$ is `search_region_chi2` (default 400).
-- **Multi-cone coverage**: when the radius is pinned at the clamp, a greedy
-  cover can split the region into several cones (`max_search_cones`,
-  disabled by default).
+The visit's HEALPix index is queried with one cone of that radius; the
+candidates it returns are then tested against the Gaussian itself (see
+below).
 
 ## Night-to-night multi-hypothesis tracking
 
@@ -546,7 +425,7 @@ At LSST cadence a night holds hundreds of visits.
 in batch). For each visit, every live
 lineage is processed in parallel:
 
-1. **Quick prefilter**: once per night, each lineage's MAP state is propagated
+1. **Quick prefilter**: once per night, each lineage's filter is propagated
    to an anchor epoch. A linear extrapolation from that anchor then decides
    whether the lineage can fall in the visit's HEALPix footprint. If not, the
    lineage is carried over unchanged.
@@ -574,7 +453,7 @@ lineage is processed in parallel:
    - $\lambda_\mathrm{clutter}$ is the local alert density, in alerts per
      steradian: the number of alerts in the candidate's HEALPix cell of the
      visit, divided by the pixel area
-     (`spacetime_bucket::clutter_density::local_clutter_density`).
+     (`sky_index::clutter_density::local_clutter_density`).
    - $m_\mathrm{pred} = H + 5\log_{10}(r\Delta) + \Phi_{HG}(\alpha)$.
    - The detection probability is a logistic completeness curve,
      $P_D = 1/(1 + e^{(m_\mathrm{pred} - m_\mathrm{lim})/w})$, with
@@ -627,30 +506,6 @@ returns starts a new lineage (`Branch::from_seed_orbit`). Observations
 consumed by a branch that was pruned the same night count as unclaimed, so
 they can seed again. A night without a night id seeds nothing.
 
-## Fragment linkage
-
-`branching::merge`. An object's arc often splits into several lineages: the
-association breaks (gate rejection, cadence gap) and the orphan detections
-are re-seeded, so a large share of the trackable trajectories end up
-fragmented, mostly into individually pure pieces. The merge module decides
-whether two arcs are the same object, through a cascade of tests:
-
-1. The predictor arc (the longer one) has converged (≥ `min_arc_points`,
-   default 6).
-2. The two arcs are disjoint in time, with a gap ≤ `max_gap_days`
-   (default 60).
-3. Their H estimates are compatible (`max_delta_h`, optional).
-4. **Sequential fit**: the predictor is propagated through each observation
-   of the other arc and absorbs it. Each residual must stay below
-   `max_residual_arcsec` (default 300″), with an optional reduced-χ² cut.
-
-Candidate pairs come from a space-time index (1-day slices, HEALPix depth 5)
-with a rate-difference cut. Accepted pairs are grouped by union-find.
-Components larger than `max_component_size` (default 8) are dissolved.
-
-> **Status:** the module is implemented and tested, but `advance_one_night`
-> does not call it yet.
-
 ## Persistence
 
 | File (under `storage_path`) | Content |
@@ -698,7 +553,7 @@ reads the file and the process environment and calls it:
 
 1. **Parse / merge**: the YAML text, then the environment variables prefixed
    with `FINK_FAT__` (`__` separates nesting levels, e.g.
-   `FINK_FAT__KFBANK_CONFIG__GATE_CHI2`). Environment values win.
+   `FINK_FAT__LINEAGE_FILTER__GATE_CHI2`). Environment values win.
 2. **Deserialise**: every struct is `#[serde(default, deny_unknown_fields)]`.
    Missing keys take Rust defaults and unknown keys are typos, reported as
    errors.
@@ -708,13 +563,11 @@ reads the file and the process environment and calls it:
 
 | Section | Type | Controls |
 | --- | --- | --- |
-| (root) | `EngineConfig` | `version` (1), `log_level`, `storage_path` (`./storage`), `healpix_depth`, `time_binner_width`, `log_retention_days` (5). |
+| (root) | `EngineConfig` | `version` (1), `log_level`, `storage_path` (`./storage`), `healpix_depth`, `log_retention_days` (5). |
 | `seeding` | `SeedingConfig` | `intra_night` (passes, gates, `min_span`, `prior_file`), `inter_night` (distance bands, disk and tube, `chi_max`), `iod` (error model, `max_normalized_rms`, `backfill_radius`, `lineage_prior`). |
 | `kalman_shared_context` | `KalmanContextConfig` | `ephem_file_name`, `ut1_file_version`, and under `config:` the single-filter tuning: `q0`, `dt_ref`, `solver_type`, `inflation_chi2_threshold`, `max_inflation`, `min_angular_variance_ratio`. |
-| `kfbank_config` | `KFBankConfig` | `gate_chi2`, `search_region_chi2`, `slope_parameter_g` (lineage filter and bank); `weight_floor`, `min_hypotheses`, `cap_schedule`, `likelihood_window`, `merge_position_au` (bank of the evaluation tools only). |
-| `seeding_grid_config` | `GridConfig` | ρ / ρ̇ grid bounds and resolution, populations, covariance floors (evaluation tools only). |
-| `advance_params` | `NightAdvanceParams` | Visits, prefilter, search region (`radius_strategy`, cones; `top_k` is read by the bank replays only), candidate filters, `branch_cap`, `n_scan`, stale / archive policy, photometric model (`limiting_magnitude`, `completeness_width_mag`, `photometric_sigma_mag`). |
-| `merge_params` | `MergeParams` | Fragment linkage thresholds. |
+| `lineage_filter` | `LineageFilterConfig` | `gate_chi2` (association gate), `search_region_chi2` (size of the search region), `slope_parameter_g` (H-G slope of the magnitude estimate). |
+| `advance_params` | `NightAdvanceParams` | Visits, prefilter, search region (`obs_noise`, `radius_strategy`), candidate filters, `branch_cap`, `n_scan`, stale / archive policy, photometric model (`limiting_magnitude`, `completeness_width_mag`, `photometric_sigma_mag`). |
 | `lifecycle` | `LifecycleConfig` | Protected lineages, trashed instead of dropped when stale: `protected_min_real_updates` (6), `protected_min_nights` (2). |
 | `healpix_depth` | `u8` | Spatial index depth (default 8, ≈ 13.7′ cells). |
 | `storage_path` | path | Snapshot, archive and log directory (default `./storage`). |
@@ -739,10 +592,9 @@ Each module defines a typed event enum with an `emit()` method on its own
 `tracing` target. `logging::registry::all_targets()` lists them for the CLI's
 `--list-log-targets`:
 
-`bank`, `candidate_search`, `collection`, `detection_probability`,
-`discovery`, `ellipse_region`, `init`, `lineage_filter`, `llr_score`,
-`orchestrate`, `propagation`, `pruning`, `seed_grid`, `spacetime_bucket`,
-`update`, `visit`.
+`candidate_search`, `collection`, `detection_probability`, `discovery`,
+`lineage_filter`, `llr_score`, `orchestrate`, `propagation`, `pruning`,
+`search_region`, `sky_index`, `update`, `visit`.
 
 The engine's own code only emits events. `logging::filter` builds the
 `EnvFilter` directive from the configuration and the `--log-target`
@@ -756,8 +608,7 @@ The library uses `rayon` for:
 - the per-night prefilter anchors;
 - the per-lineage loop inside each visit;
 - the inter-night search (per seed), the orbit determination (per chain)
-  and the start of the new lineages;
-- fragment-pair search and evaluation.
+  and the start of the new lineages.
 
 Results are merged sequentially in a fixed order. Designations and
 `track_ids` do not depend on thread scheduling. Only the numeric `branch_id`
@@ -771,8 +622,7 @@ src/
 ├── engine_config/        YAML schema, units, validation
 │   ├── main_config.rs    EngineConfig (root), parse + validate
 │   ├── kalman_context.rs, single_kalman_config.rs
-│   ├── kf_bank_config.rs, hypothesis_cap.rs
-│   ├── grid_population.rs, night_advance_params.rs
+│   ├── lineage_filter_config.rs, night_advance_params.rs, lifecycle_config.rs
 │   └── units.rs, validate_helpers.rs, log_level.rs, error.rs
 ├── seeding/              new objects: SeedingState, SeedingContext, config
 │   ├── intra_night/      detections of a night → tracklets (sweep, link prior)
@@ -780,17 +630,17 @@ src/
 │   ├── iod/              chains of three nights → Gauss orbits
 │   ├── store.rs          window of tracklets, links and chains
 │   └── tracklet.rs, sky.rs, state.rs, context.rs, error.rs
-├── spacetime_bucket/     (HEALPix cell, time bin) index, clutter density
+├── sky_index/            HEALPix index of a visit's alerts, clutter density
 ├── topocentric_kf/
-│   ├── conversion.rs, observer_state.rs, pairs_state.rs, constants.rs
+│   ├── conversion.rs, observer_state.rs, constants.rs
 │   ├── ut1.rs            EOP2 parsing, freshness policy of a kept copy
-│   ├── single_kalman/    KFState: init, propagate (Kepler + light time), update
-│   ├── lineage_filter/   LineageFilter (one Kalman per branch), from_orbit
-│   ├── kalman_bank/      KFBank (evaluation tools), hypotheses, seed grid, logging,
-│   │                     ellipse_region_finder/ (search region, radius strategy, top-k)
+│   ├── single_kalman/    KFState: propagate (Kepler + light time), update
+│   ├── lineage_filter/   LineageFilter (one Kalman per branch), from_orbit,
+│   │                     from_arc (start from a known arc)
+│   ├── search_region.rs  predicted sky Gaussian, search cone, radius strategy
 │   └── branching/        MHT: visit, night_session, orchestrate, candidate
 │                         search / filters, LLR, detection probability,
-│                         pruning, discovery, archive, merge, BranchCollection
+│                         pruning, discovery, archive, BranchCollection
 ├── logging/              LogTarget trait, target registry, filter directive
 ├── framed_log.rs         encoding of append-only length-prefixed rkyv logs
 └── error.rs              EngineError and shared error types
@@ -798,14 +648,14 @@ src/
 
 ## Status and known limitations
 
-- With the default configuration, the stale-lineage purge and archiving, the
-  candidate filters and multi-cone coverage are **disabled**. The reference
+- With the default configuration, the stale-lineage purge and archiving and
+  the candidate filters are **disabled**. The reference
   configuration (`config/engine_config.yaml`) sets the values actually used.
-- Fragment linkage (`merge`) is not yet called by the night loop.
+- Not implemented: linking the fragments of one object's arc split into
+  several lineages (the association breaks and the orphan detections are
+  seeded again).
 - Not implemented: inter-lineage deduplication ("promotion") and arbitration
   between overlapping lineages by orbital fit.
-- The root `time_binner_width` key is validated but not read by the
-  pipeline.
 - A lineage that fails to start from its orbit does not give its tracklets
   back to the seeding: they were consumed by the orbit determination.
 - The motion model has no annual aberration and no planetary perturbations

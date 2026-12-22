@@ -6,8 +6,8 @@ use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    stats::{MetricStats, fmt_stats, metric_stats},
     tracking_report::night_stats::NightTrackingStats,
-    trajectory_processing::{MetricStats, fmt_stats, metric_stats},
 };
 
 /// `100 * numerator / denominator`, or `NaN` when there is nothing to
@@ -37,15 +37,15 @@ pub struct AggregatedTrackingStats {
     pub n_nights: usize,
     pub total_observations: usize,
     pub total_branches_produced: usize,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub overall_recall_pct: f64,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub overall_loose_recall_pct: f64,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub overall_purity_pct: f64,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub final_completeness_pct: f64,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub final_completeness_relaxed_pct: f64,
     pub branches_per_lineage: MetricStats,
     pub cumulative_llr: MetricStats,

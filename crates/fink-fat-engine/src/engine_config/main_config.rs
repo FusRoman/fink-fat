@@ -1,21 +1,18 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{Config, Environment, File, FileFormat};
-use photom::MJDTT;
 use serde::{Deserialize, Serialize};
 
-use crate::{seeding::config::SeedingConfig, topocentric_kf::branching::merge::MergeParams};
+use crate::seeding::config::SeedingConfig;
 
 use crate::engine_config::{
     CONFIGURATION_VERSION, Validate,
     error::{ConfigError, FieldError, ValidationErrors, prefix_errors},
-    grid_population::GridConfig,
     kalman_context::KalmanContextConfig,
-    kf_bank_config::KFBankConfig,
     lifecycle_config::LifecycleConfig,
+    lineage_filter_config::LineageFilterConfig,
     log_level::LogLevel,
     night_advance_params::NightAdvanceParams,
-    units::de_time_days,
-    validate_helpers::{check_finite_positive, check_non_empty},
+    validate_helpers::check_non_empty,
 };
 
 /// Root configuration for the engine (serde-friendly).
@@ -32,18 +29,16 @@ use crate::engine_config::{
 /// ------
 /// - `version`: schema version. Must match the expected version in
 ///   [`EngineConfig::validate`].
-/// - `kalman_shared_context`: shared ephemeris/UT1 state and per-hypothesis
-///   Kalman tuning ([`KalmanContextConfig`]).
-/// - `kfbank_config`: hypothesis-bank pruning/merging tuning ([`KFBankConfig`]).
-/// - `seeding_grid_config`: `(ρ, ρ̇)` admissible-region seeding grid
-///   ([`GridConfig`]).
+/// - `kalman_shared_context`: shared ephemeris/UT1 state and Kalman
+///   propagation/update tuning ([`KalmanContextConfig`]).
+/// - `lineage_filter`: gate, search-region and photometric settings of the
+///   lineage filters ([`LineageFilterConfig`]).
 /// - `seeding`: the seeding of new objects ([`SeedingConfig`]).
-/// - `advance_params`: tuning for advancing all banks by one night
+/// - `advance_params`: tuning for advancing every lineage by one night
 ///   ([`NightAdvanceParams`]).
 /// - `lifecycle`: which lineages are protected from automatic removal
 ///   ([`LifecycleConfig`]).
 /// - `healpix_depth`: HEALPix tessellation depth for spatial binning.
-/// - `time_binner_width`: time bin width for temporal binning.
 /// - `storage_path`: root directory for on-disk artifacts produced by the pipeline.
 /// - `log_level`: minimum tracing/log level for the CLI subscriber.
 ///
@@ -59,34 +54,21 @@ pub struct EngineConfig {
     /// Schema version for forward compatibility.
     pub version: u32,
 
-    /// Shared ephemeris/UT1 state and per-hypothesis Kalman filter tuning,
+    /// Shared ephemeris/UT1 state and Kalman propagation/update tuning,
     /// built once at startup by `fink_fat_io::ephem::build_kalman_context`.
     /// See [`KalmanContextConfig`].
     pub kalman_shared_context: KalmanContextConfig,
 
-    /// Hypothesis-bank pruning, merging and search-region tuning. See
-    /// [`KFBankConfig`].
-    pub kfbank_config: KFBankConfig,
-
-    /// End-of-run fragment linkage: which arcs get stitched back together
-    /// into a single trajectory. See [`MergeParams`].
-    ///
-    /// Its own section rather than a corner of `kfbank_config` because it is
-    /// not bank tuning: it runs once over finished reconstructions and touches
-    /// no filter state.
-    #[serde(default)]
-    pub merge_params: MergeParams,
-
-    /// `(ρ, ρ̇)` admissible-region seeding grid and dynamical population
-    /// priors used to initialize new tracklet hypotheses. See [`GridConfig`].
-    pub seeding_grid_config: GridConfig,
+    /// Gate, search-region and photometric settings of the lineage
+    /// filters. See [`LineageFilterConfig`].
+    pub lineage_filter: LineageFilterConfig,
 
     /// The seeding of new objects: intra-night linking, inter-night search
     /// and initial orbit determination. See [`SeedingConfig`].
     pub seeding: SeedingConfig,
 
-    /// Tuning parameters for advancing all hypothesis banks by one night.
-    /// See [`NightAdvanceParams`].
+    /// Tuning parameters for advancing every lineage by one night. See
+    /// [`NightAdvanceParams`].
     pub advance_params: NightAdvanceParams,
 
     /// Lineage classes: which stale lineages go to the trash instead of
@@ -111,9 +93,9 @@ pub struct EngineConfig {
     ///
     /// Role in the engine
     /// ------------------
-    /// Used for:
-    /// - intra-night alert/seed spatial binning,
-    /// - spatial pre-filtering during inter-night edge construction.
+    /// Indexes each visit's detections, so that a lineage's cone query
+    /// ([`SearchRegion`](crate::topocentric_kf::search_region::SearchRegion))
+    /// only scans the cells it overlaps.
     ///
     /// Trade-off
     /// ---------
@@ -121,38 +103,7 @@ pub struct EngineConfig {
     /// - High depth → fine grid → better pruning but more indexing overhead.
     ///
     /// Typical values in astronomical use cases are between 5 and 12.
-    ///
-    /// Must remain consistent across pipeline stages to preserve deterministic
-    /// graph construction.
     pub healpix_depth: u8,
-
-    /// Time bin width (days, MJD TT) used for temporal binning.
-    ///
-    /// Overview
-    /// --------
-    /// Controls the resolution of the uniform time binning scheme
-    /// (`UniformTimeBinner`) used during inter-night edge construction.
-    ///
-    /// Time is partitioned into fixed-width bins:
-    /// - width = `time_binner_width` (days, MJD TT),
-    /// - bin index: `k = floor((t - t0) / dt)`.
-    ///
-    /// Role in the engine
-    /// ------------------
-    /// Used to:
-    /// - index seeds by time,
-    /// - restrict candidate searches to compatible temporal windows,
-    /// - reduce combinatorial explosion in edge generation.
-    ///
-    /// Trade-off
-    /// ---------
-    /// - Large width → coarse temporal grouping → more candidates per bin.
-    /// - Small width → finer pruning → more bins and indexing overhead.
-    ///
-    /// Must be strictly positive. Very small values increase index fragmentation
-    /// without significant gain beyond typical astrometric timing precision.
-    #[serde(deserialize_with = "de_time_days")]
-    pub time_binner_width: MJDTT,
 
     /// Root directory used for persistence (seeds, edges, trajectories, logs).
     ///
@@ -196,20 +147,17 @@ impl Default for EngineConfig {
     /// Defaults are chosen to be safe and conservative for typical pipelines:
     /// - version 1 schema,
     /// - the seeding settings validated on the Rubin simulation,
-    /// - defaults for the Kalman context, hypothesis-bank and seeding-grid
-    ///   sections as documented on their respective types,
+    /// - defaults for the Kalman context and lineage-filter sections as
+    ///   documented on their respective types,
     /// - `./storage` as the persistence root.
     fn default() -> Self {
         Self {
             version: CONFIGURATION_VERSION,
             kalman_shared_context: KalmanContextConfig::default(),
-            kfbank_config: KFBankConfig::default(),
-            merge_params: MergeParams::default(),
-            seeding_grid_config: GridConfig::default(),
+            lineage_filter: LineageFilterConfig::default(),
             seeding: SeedingConfig::default(),
             advance_params: NightAdvanceParams::default(),
             lifecycle: LifecycleConfig::default(),
-            time_binner_width: 0.021, // ~30 min in days
             healpix_depth: 8,
             storage_path: "./storage".to_string(),
             log_level: LogLevel::default(),
@@ -221,7 +169,8 @@ impl Default for EngineConfig {
 
 impl EngineConfig {
     /// Prefix of the environment variables that override the YAML file
-    /// (matched case-insensitively), e.g. `FINK_FAT__PAIRS__MAX_DT`.
+    /// (matched case-insensitively), e.g.
+    /// `FINK_FAT__LINEAGE_FILTER__GATE_CHI2`.
     pub const ENV_PREFIX: &'static str = "FINK_FAT";
 
     /// Separator after [`Self::ENV_PREFIX`] and between the nested keys of
@@ -294,12 +243,11 @@ impl EngineConfig {
     /// YAML (unlike an earlier version of this loader). Layering a
     /// `Config::try_from(&EngineConfig::default())` source ahead of the YAML
     /// made every externally-tagged enum field (e.g.
-    /// `kfbank_config.cap_schedule`, `advance_params.top_k`,
     /// `advance_params.radius_strategy`) impossible to override to a
     /// different variant: `config` merges nested tables key-by-key rather
     /// than replacing them wholesale, so the default's single-key table
-    /// (e.g. `{"Fixed": 1000}`) and the YAML override's single-key table
-    /// (e.g. `{"Logarithmic": {...}}`) would merge into a two-key table,
+    /// (e.g. `{"Clamped": {...}}`) and the YAML override's single-key table
+    /// would merge into a two-key table,
     /// which `config`'s enum deserializer rejects (it requires a table with
     /// exactly one key, or a bare string for unit variants).
     ///
@@ -357,11 +305,10 @@ impl Validate for EngineConfig {
     /// - Schema version: `version` must be `1`.
     /// - `storage_path`: must be non-empty and must not already exist as a file.
     /// - `healpix_depth`: must be `≤ 29`.
-    /// - `time_binner_width`: must be finite and strictly positive.
     /// - Every nested section, delegated to its own
     ///   [`Validate`] implementation and re-prefixed with the field name
-    ///   (`kalman_shared_context`, `merge_params`, `kfbank_config`,
-    ///   `seeding_grid_config`, `seeding`, `advance_params`, `lifecycle`).
+    ///   (`kalman_shared_context`, `lineage_filter`, `seeding`,
+    ///   `advance_params`, `lifecycle`).
     /// - `log_level`, `log_targets` and `log_retention_days` are not
     ///   validated here (`log_level` is checked by serde; the CLI resolves
     ///   `log_targets`).
@@ -410,25 +357,11 @@ impl Validate for EngineConfig {
             );
         }
 
-        if let Some(e) = check_finite_positive(
-            "time_binner_width",
-            self.time_binner_width,
-            "set time_binner_width to a strictly positive duration, e.g. 0.021 (~30 min, days)",
-        ) {
-            errors.push(e);
-        }
-
         if let Err(e) = self.kalman_shared_context.validate() {
             errors.extend(prefix_errors(e, "kalman_shared_context"));
         }
-        if let Err(e) = self.merge_params.validate() {
-            errors.extend(prefix_errors(e, "merge_params"));
-        }
-        if let Err(e) = self.kfbank_config.validate() {
-            errors.extend(prefix_errors(e, "kfbank_config"));
-        }
-        if let Err(e) = self.seeding_grid_config.validate() {
-            errors.extend(prefix_errors(e, "seeding_grid_config"));
+        if let Err(e) = self.lineage_filter.validate() {
+            errors.extend(prefix_errors(e, "lineage_filter"));
         }
         if let Err(e) = self.seeding.validate() {
             errors.extend(prefix_errors(e, "seeding"));
@@ -456,8 +389,7 @@ mod engine_config_tests {
     use approx::{assert_relative_eq, assert_ulps_eq};
     use proptest::prelude::*;
 
-    use crate::engine_config::hypothesis_cap::HypothesisCapSchedule;
-    use crate::topocentric_kf::kalman_bank::ellipse_region_finder::top_k::TopK;
+    use crate::topocentric_kf::search_region::RadiusStrategy;
 
     /* --------------------------------------------------------------------- */
     /*  Helpers                                                              */
@@ -630,58 +562,35 @@ seeding:
     #[test]
     fn yaml_can_override_enum_fields_to_a_non_default_variant() {
         // Regression test: overriding an externally-tagged enum field to a
-        // variant *other* than its Rust default used to fail with "value of
-        // enum ... should be represented by either string or table with
-        // exactly one key", because the configuration loader used to
-        // merge a `Config::try_from(&EngineConfig::default())` source ahead
-        // of the YAML file. `config` merges nested tables key-by-key rather
-        // than replacing them, so the default's single-key table (e.g.
-        // `{"Fixed": 1000}`) and the override's single-key table (e.g.
-        // `{"Logarithmic": {...}}`) merged into an invalid two-key table.
+        // variant *other* than its Rust default used to fail, because the
+        // configuration loader used to merge a
+        // `Config::try_from(&EngineConfig::default())` source ahead of the
+        // YAML file, and `config` merges nested tables key-by-key rather than
+        // replacing them.
         let cfg = load_from_yaml_str(
             r#"
 version: 1
-kfbank_config:
-  cap_schedule:
-    Logarithmic:
-      start: 500
-      end: 5
-      n_obs_full: 15
 advance_params:
-  top_k:
-    Best: 3
+  radius_strategy: Covariance
 "#,
         )
-        .expect("overriding cap_schedule/top_k to a non-default variant should load");
+        .expect("overriding radius_strategy to a non-default variant should load");
 
-        match cfg.kfbank_config.cap_schedule {
-            HypothesisCapSchedule::Logarithmic {
-                start,
-                end,
-                n_obs_full,
-            } => {
-                assert_eq!(start, 500);
-                assert_eq!(end, 5);
-                assert_eq!(n_obs_full, 15);
-            }
-            other => panic!("expected Logarithmic, got {other:?}"),
-        }
-
-        match cfg.advance_params.top_k {
-            TopK::Best(3) => {}
-            other => panic!("expected Best(3), got {other:?}"),
-        }
+        assert_eq!(
+            cfg.advance_params.radius_strategy,
+            RadiusStrategy::Covariance
+        );
 
         // Fields not present in the YAML section must still fall back to
         // their Rust defaults (purely via serde(default), with no merged
         // "defaults" source involved anymore).
-        assert_relative_eq!(cfg.kfbank_config.gate_chi2, 23.0, epsilon = 1e-15);
+        assert_relative_eq!(cfg.lineage_filter.gate_chi2, 23.0, epsilon = 1e-15);
     }
 
     #[test]
     fn validate_accumulates_every_error_across_the_whole_tree() {
         // Three independently-invalid fields at once: schema version, a
-        // seeding.* field, and a kfbank_config.* field. All three must show
+        // seeding.* field, and a lineage_filter.* field. All three must show
         // up in the same Err, not just the first one encountered.
         let err = load_from_yaml_str(
             r#"
@@ -689,7 +598,7 @@ version: 2
 seeding:
   iod:
     max_normalized_rms: -1.0
-kfbank_config:
+lineage_filter:
   gate_chi2: -5.0
 "#,
         )
@@ -704,7 +613,7 @@ kfbank_config:
                     "fields = {fields:?}"
                 );
                 assert!(
-                    fields.contains(&"kfbank_config.gate_chi2"),
+                    fields.contains(&"lineage_filter.gate_chi2"),
                     "fields = {fields:?}"
                 );
             }

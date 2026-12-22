@@ -9,20 +9,19 @@
 
 use photom::coordinates::equatorial::EquCoord;
 
-use crate::spacetime_bucket::{
-    bucket::{BucketIndex, SpacetimeBucketEvent},
+use crate::sky_index::{
+    bucket::{BucketIndex, SkyIndexEvent},
     healpix_binner::HealpixBinner,
     spatial_binner::SpatialBinner,
-    spatial_binner::SpatialKey,
 };
 
 /// Local alert density (alerts per steradian) around a sky position.
 ///
 /// # Arguments
-/// * `bucket_index` – Spatial(+time) index of the current night's alerts.
+/// * `bucket_index` – Spatial index of the current visit's detections.
 /// * `spatial_binner` – The same binner used to build `bucket_index`.
 /// * `center` – Sky position to estimate the density around (typically a
-///   [`SearchRegion`](crate::topocentric_kf::kalman_bank::ellipse_region_finder::SearchRegion)'s
+///   [`SearchRegion`](crate::topocentric_kf::search_region::SearchRegion)'s
 ///   center).
 ///
 /// # Returns
@@ -36,42 +35,21 @@ pub fn local_clutter_density<Object>(
     center: &EquCoord,
 ) -> f64 {
     let center_key = spatial_binner.key_for(center);
-    let alerts_in_cell = count_alerts_in_cell(bucket_index, center_key);
+    let alerts_in_cell = bucket_index
+        .buckets
+        .get(&center_key)
+        .map_or(0, |bucket| bucket.members.len());
     let density = if alerts_in_cell == 0 {
         0.0
     } else {
         alerts_in_cell as f64 / healpix_pixel_area_sr(spatial_binner.depth())
     };
-    SpacetimeBucketEvent::ClutterDensityEstimate {
+    SkyIndexEvent::ClutterDensityEstimate {
         alerts_in_cell,
         density_per_sr: density,
     }
     .emit();
     density
-}
-
-/// Total number of alerts across every time bin of a single HEALPix cell.
-///
-/// The clutter estimate is a purely spatial density: it sums alerts over all
-/// time bins sharing `space_key` rather than restricting to one bin, so the
-/// result does not depend on how the caller's `BucketIndex` is split in time.
-/// In the tracking loop the index is built **per visit** (one exposure, a
-/// single time bin; see `NightSession::advance_visit`), so the density
-/// is the number of alerts of that exposure in the cell.
-///
-/// Notes
-/// -----
-/// Scans every bucket of the index on each call (`O(#buckets)`).
-fn count_alerts_in_cell<Object>(
-    bucket_index: &BucketIndex<Object>,
-    space_key: SpatialKey,
-) -> usize {
-    bucket_index
-        .buckets
-        .iter()
-        .filter(|(key, _)| key.space_key == space_key)
-        .map(|(_, bucket)| bucket.members.len())
-        .sum()
 }
 
 /// HEALPix pixel area in steradians at a given order (depth).
@@ -84,9 +62,7 @@ pub fn healpix_pixel_area_sr(depth: u8) -> f64 {
 #[cfg(test)]
 mod clutter_density_tests {
     use super::*;
-    use crate::spacetime_bucket::{
-        bucket::build_alert_bucket_index, uniform_time_binner::UniformTimeBinner,
-    };
+    use crate::sky_index::bucket::build_alert_bucket_index;
     use photom::{
         observation_dataset::{ObsDataset, observation::ObservationInput},
         photometry::{Filter, Photometry},
@@ -121,9 +97,7 @@ mod clutter_density_tests {
     #[test]
     fn local_clutter_density_is_zero_for_empty_cell() {
         let spatial_binner = HealpixBinner::new(8);
-        let time_binner = UniformTimeBinner::new(60000.0, 1.0);
-        let bucket_index =
-            build_alert_bucket_index(std::iter::empty(), &spatial_binner, &time_binner);
+        let bucket_index = build_alert_bucket_index(std::iter::empty(), &spatial_binner);
 
         let center = EquCoord::new(1.0, 0.0, 0.2, 0.0);
         assert_eq!(
@@ -135,7 +109,6 @@ mod clutter_density_tests {
     #[test]
     fn local_clutter_density_scales_with_alert_count_in_cell() {
         let spatial_binner = HealpixBinner::new(8);
-        let time_binner = UniformTimeBinner::new(60000.0, 1.0);
 
         let center_ra = 1.0;
         let center_dec = 0.2;
@@ -145,8 +118,7 @@ mod clutter_density_tests {
             .collect();
         let alert_refs: Vec<&Observation> = alerts.iter().collect();
 
-        let bucket_index =
-            build_alert_bucket_index(alert_refs.iter().copied(), &spatial_binner, &time_binner);
+        let bucket_index = build_alert_bucket_index(alert_refs.iter().copied(), &spatial_binner);
 
         let center = EquCoord::new(center_ra, 0.0, center_dec, 0.0);
         let density = local_clutter_density(&bucket_index, &spatial_binner, &center);

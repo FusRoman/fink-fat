@@ -128,11 +128,11 @@ async fn get_http_client() -> &'static reqwest::Client {
 /// The engine's full validated configuration (same `config/engine_config.yaml`
 /// shape the main pipeline loads), read once from `KALMAN_CONFIG_PATH`. The
 /// lineage replay needs more than just the Kalman tuning from this file —
-/// it also needs `seeding_grid_config`/`kfbank_config`/`advance_params` to
-/// replicate the production multi-hypothesis bank rather than a single
-/// circular-orbit guess — so the whole `EngineConfig` is cached here instead
-/// of discarding everything but the derived `KalmanContext`. The path is
-/// required; there is no hard-coded fallback.
+/// it also needs `seeding.iod`, `lineage_filter` and `advance_params` to
+/// start and advance the filter the way production does — so the whole
+/// `EngineConfig` is cached here instead of discarding everything but the
+/// derived `KalmanContext`. The path is required; there is no hard-coded
+/// fallback.
 #[cfg(feature = "server")]
 static ENGINE_CONFIG: OnceCell<fink_fat_engine::engine_config::EngineConfig> =
     OnceCell::const_new();
@@ -157,8 +157,8 @@ async fn get_engine_config() -> &'static fink_fat_engine::engine_config::EngineC
 }
 
 /// Shared Kalman filter runtime (JPL ephemeris + UT1 provider, expensive to
-/// load) derived from [`get_engine_config`], used by every hypothesis in the
-/// lineage replay's bank.
+/// load) derived from [`get_engine_config`], used by the lineage replay's
+/// Kalman filter.
 #[cfg(feature = "server")]
 static KALMAN_CONTEXT: OnceCell<fink_fat_engine::engine_config::kalman_context::KalmanContext> =
     OnceCell::const_new();

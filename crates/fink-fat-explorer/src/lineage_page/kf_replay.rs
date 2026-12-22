@@ -1,30 +1,19 @@
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-// Radians -> arcsec, used throughout this file (inside `replay_kalman_branch`
-// below) to report angular quantities in a human-friendly unit. Reuses the
-// one canonical definition in `outfit::constants::RAD2ARC` rather than a
-// local copy — `outfit` is a server-only optional dependency in this crate
-// (see Cargo.toml), so the import itself is feature-gated even though every
-// use site is already inside a `#[server]` fn body the macro only compiles
-// under that same feature.
-#[cfg(feature = "server")]
-use outfit::constants::RAD2ARC;
-
-/// One real observation replayed through the bank's MAP (highest-weight)
-/// hypothesis: the state it predicted just *before* absorbing the
-/// observation (the "decision" the production pipeline made), the actual
-/// observation, and the resulting innovation/χ² and posterior state — plus
-/// bank-level diagnostics (hypothesis count, effective sample size, search
-/// region size) that only make sense for a multi-hypothesis replay.
+/// One real observation replayed through the lineage's Kalman filter: the
+/// state it predicted just *before* absorbing the observation (the
+/// "decision" the production pipeline made), the actual observation, the
+/// innovation and its χ², the search region the candidate search would
+/// have queried, and the resulting posterior range state.
 ///
 /// This is reconstructed on demand by [`replay_kalman_branch`] — the
 /// database only stores each branch's *final* state, not this per-step
-/// history (see the lineage page plan for why a replay is needed instead of
-/// a stored table).
+/// history.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct KfStep {
-    /// 1-based index among replayed (post-bootstrap) real observations.
+    /// 1-based index among the replayed observations, those after the arc
+    /// the filter was started from.
     pub step: i32,
     pub obs_id: i64,
     pub epoch: f64,
@@ -41,12 +30,13 @@ pub struct KfStep {
 
     pub residual_ra_arcsec: f64,
     pub residual_dec_arcsec: f64,
-    /// Raw angular separation between predicted and observed sky position.
+    /// Angular separation between predicted and observed sky position.
     pub separation_arcsec: f64,
-    /// Normalized Innovation Squared (χ², 2 d.o.f.) of the MAP hypothesis at
-    /// this step.
+    /// Normalized Innovation Squared (χ², 2 d.o.f.) of the observation
+    /// against the filter's *prediction*, before the update: the statistic
+    /// the association gate tests.
     pub nis: f64,
-    /// Gaussian log-likelihood of the innovation under the MAP hypothesis. A
+    /// Log of the predictive likelihood `N(z; μ, S)` of the observation. A
     /// proxy for the production `cumulative_llr` (which additionally scores
     /// against a clutter background and photometry) — useful to spot which
     /// points drove the fit, not a reproduction of the stored LLR value.
@@ -57,39 +47,19 @@ pub struct KfStep {
     pub posterior_rho_dot_au_per_day: f64,
     pub sigma_rho_dot_au_per_day: f64,
 
-    /// Number of hypotheses surviving in the bank after this step.
-    pub n_hypotheses: i32,
-    /// Effective sample size `1 / Σ wᵢ²` — close to 1 means one hypothesis
-    /// dominates, close to `n_hypotheses` means weights are near-uniform.
-    pub effective_sample_size: f64,
-    /// Conservative bounding radius of the pre-update mixture search region
-    /// (the "error box" the production candidate search would have queried
-    /// before absorbing this observation).
+    /// Radius of the search region (the "error box" the production
+    /// candidate search would have queried before absorbing this
+    /// observation).
     pub search_region_radius_arcsec: f64,
 }
 
-/// One hypothesis's predicted `(ρ, ρ̇)` at a given replay step, *before* that
-/// step's observation is absorbed — the raw material for a scatter plot of
-/// every surviving range/range-rate hypothesis over time, not just the MAP
-/// one already tracked in [`KfStep`].
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct HypothesisSnapshot {
-    pub step: i32,
-    pub rho_au: f64,
-    pub rho_dot_au_per_day: f64,
-    pub weight: f64,
-}
-
-/// Outcome of a replay: the steps successfully processed, every surviving
-/// hypothesis's `(ρ, ρ̇)` at each step, plus (if the bank collapsed — every
-/// hypothesis gated out or failed to propagate) a message explaining where
-/// and why it stopped early. `truncated_at` being `Some` is not a request
-/// failure: `steps`/`hypotheses` still hold everything processed before the
-/// stop.
+/// Outcome of a replay: the steps successfully processed, plus (if the
+/// filter could not be started, or stopped on an observation) a message
+/// explaining where and why. `truncated_at` being `Some` is not a request
+/// failure: `steps` still holds everything processed before the stop.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayResult {
     pub steps: Vec<KfStep>,
-    pub hypotheses: Vec<HypothesisSnapshot>,
     pub truncated_at: Option<String>,
 }
 
@@ -99,27 +69,28 @@ pub struct ReplayResult {
 #[cfg(feature = "server")]
 const DEDUPE_TOLERANCE_DAYS: f64 = 1e-6;
 
-/// Replay the lineage's best branch through a multi-hypothesis Kalman
-/// filter bank, real observation by real observation: seed a grid of
-/// `(ρ, ρ̇)` hypotheses from the first two observations (same bootstrap the
-/// production pipeline uses), then advance the whole bank — predict, gate,
-/// update, prune, merge — on each subsequent real observation, exactly like
-/// `fink-fat-engine`'s `topocentric_kf::kalman_bank::KFBank`. This replaces
-/// an earlier single-hypothesis version of this replay, which committed to
-/// one circular-orbit guess for ρ/ρ̇ with no way to recover once that guess
-/// turned out wrong — the actual cause of the divergences that motivated
-/// this rewrite (see the lineage page plan).
+/// Replay the lineage's best branch through its Kalman filter, real
+/// observation by real observation. The filter is started the way the
+/// seeding starts it — a Gauss orbit fitted to every detection of the
+/// branch's first nights
+/// ([`filter_from_first_nights`](fink_fat_engine::topocentric_kf::lineage_filter::from_arc::filter_from_first_nights))
+/// — then each later observation is predicted, scored and absorbed with the
+/// engine's own [`LineageFilter`](fink_fat_engine::topocentric_kf::lineage_filter::LineageFilter)
+/// (see [`step::replay_step`]).
 #[server]
 pub async fn replay_kalman_branch(
     lineage_designation: String,
 ) -> Result<ReplayResult, ServerFnError> {
-    use fink_fat_engine::topocentric_kf::kalman_bank::KFBank;
-    use nalgebra::Vector2;
+    use fink_fat_engine::topocentric_kf::lineage_filter::from_arc::{
+        filter_from_first_nights, ArcOrbitDetermination, ARC_NIGHTS,
+    };
+    use outfit::Gauss;
     use photom::{
         coordinates::equatorial::EquCoord,
         observation_dataset::{observation::ObservationInput, ObsDataset},
         observer::dataset::ObserverId,
         photometry::{Filter, Photometry},
+        NightId,
     };
 
     use std::collections::{HashMap, HashSet};
@@ -153,10 +124,9 @@ pub async fn replay_kalman_branch(
     observations.sort_by(|a, b| a.mjd_tt.total_cmp(&b.mjd_tt));
     observations.dedup_by(|a, b| (a.mjd_tt - b.mjd_tt).abs() < DEDUPE_TOLERANCE_DAYS);
 
-    if observations.len() < 2 {
+    if observations.is_empty() {
         return Ok(ReplayResult {
             steps: Vec::new(),
-            hypotheses: Vec::new(),
             truncated_at: None,
         });
     }
@@ -206,174 +176,89 @@ pub async fn replay_kalman_branch(
         .push_observation(inputs)
         .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let get_obs = |id: i64| {
-        obs_dataset
-            .get_observation(id as u64)
-            .expect("observation was just inserted under this id")
-    };
+    let trajectory: Vec<_> = observations
+        .iter()
+        .map(|row| {
+            obs_dataset
+                .get_observation(row.id as u64)
+                .expect("observation was just inserted under this id")
+                .clone()
+        })
+        .collect();
+    let night_of: HashMap<u64, NightId> = observations
+        .iter()
+        .filter_map(|row| Some((row.id as u64, NightId(u32::try_from(row.night_id).ok()?))))
+        .collect();
 
     let engine_config = get_engine_config().await;
     let kalman_context = get_kalman_context().await;
+    let iod = &engine_config.seeding.iod;
+    let error_model = iod
+        .build_error_model()
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
 
-    let mut bank = KFBank::from_grid(
-        &obs_dataset,
-        get_obs(observations[0].id),
-        get_obs(observations[1].id),
+    let arc = match filter_from_first_nights(
+        &trajectory,
+        |observation| night_of.get(observation.id()).copied(),
+        ArcOrbitDetermination {
+            gauss: &Gauss::default(),
+            error_model: &error_model,
+            iod,
+        },
         kalman_context,
-        &engine_config.seeding_grid_config,
-        &engine_config.kfbank_config,
-    )
-    .map_err(|e| ServerFnError::new(e.to_string()))?;
+        &engine_config.lineage_filter,
+    ) {
+        Ok(arc) => arc,
+        Err(error) => {
+            return Ok(ReplayResult {
+                steps: Vec::new(),
+                truncated_at: Some(format!(
+                    "no filter could be started from the first {ARC_NIGHTS} nights: {error}"
+                )),
+            })
+        }
+    };
 
-    if bank.is_empty() {
-        return Ok(ReplayResult {
-            steps: Vec::new(),
-            hypotheses: Vec::new(),
-            truncated_at: Some(
-                "bootstrap produced no admissible (ρ, ρ̇) hypotheses for this tracklet".into(),
-            ),
-        });
-    }
-
-    let total_steps = observations.len() - 2;
+    let total_steps = observations.len() - arc.n_arc_detections;
+    let mut filter = arc.filter;
     let mut steps = Vec::with_capacity(total_steps);
-    let mut hypotheses = Vec::new();
     let mut truncated_at: Option<String> = None;
 
-    for (step_idx, obs_row) in observations.iter().enumerate().skip(2) {
-        // Each fallible stage is tried in this closure rather than with `?`
-        // directly in the loop: a failure here (the whole bank gated out or
-        // failed to propagate) should truncate the replay, not fail the
-        // whole request.
-        let step_result: Result<(KfStep, Vec<HypothesisSnapshot>), String> = (|| {
-            let step_number = (step_idx - 1) as i32;
-            let observation = get_obs(obs_row.id);
-
-            let observer = obs_dataset
-                .get_observer(*observation.id())
-                .expect("observer resolved from mpc_code_obs at dataset build time");
-            let helio = kalman_context
-                .get_ephem()
-                .helio_observer_state(observer, obs_row.mjd_tt)
-                .map_err(|e| e.to_string())?;
-
-            // Every surviving hypothesis's pre-update predicted (ρ, ρ̇) — the
-            // raw material for the "ρ/ρ̇ of every hypothesis" plot, and the
-            // source of the MAP prediction used below (mirrors what the
-            // single-hypothesis replay used to compute from its lone `kf`).
-            let mixture =
-                bank.predicted_mixture(obs_row.mjd_tt, helio.helio_cart_pos, helio.helio_cart_vel);
-            if mixture.is_empty() {
-                return Err("no hypothesis could be propagated to this epoch".to_string());
-            }
-            let hyp_snapshots: Vec<HypothesisSnapshot> = mixture
-                .iter()
-                .map(|(weight, kf)| HypothesisSnapshot {
-                    step: step_number,
-                    rho_au: kf.state[4],
-                    rho_dot_au_per_day: kf.state[5],
-                    weight: *weight,
-                })
-                .collect();
-
-            let (_, best_pred_kf) = mixture
-                .iter()
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-                .expect("mixture is non-empty");
-
-            let equ_pred = best_pred_kf.to_equ_coord().map_err(|e| e.to_string())?;
-            let sigma_sky = best_pred_kf.sky_covariance().map_err(|e| e.to_string())?;
-
-            let obs_noise = Vector2::new(
-                obs_row.ra_err * obs_row.ra_err,
-                obs_row.dec_err * obs_row.dec_err,
-            );
-            let region = bank
-                .predict_search_region(
-                    obs_row.mjd_tt,
-                    helio.helio_cart_pos,
-                    helio.helio_cart_vel,
-                    obs_noise,
-                    engine_config.advance_params.top_k,
-                    engine_config.advance_params.radius_strategy,
+    for (index, (obs_row, observation)) in observations
+        .iter()
+        .zip(&trajectory)
+        .skip(arc.n_arc_detections)
+        .enumerate()
+    {
+        // A failure on one observation truncates the replay rather than
+        // failing the whole request.
+        let outcome = obs_dataset
+            .get_observer(*observation.id())
+            .ok_or_else(|| "the observation has no observer".to_string())
+            .and_then(|observer| {
+                kalman_context
+                    .get_ephem()
+                    .helio_observer_state(observer, obs_row.mjd_tt)
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|helio| {
+                step::replay_step(
+                    &filter,
+                    step::StepInput {
+                        step: index as i32 + 1,
+                        row: obs_row,
+                        observation,
+                        r_obs: helio.helio_cart_pos,
+                        v_obs: helio.helio_cart_vel,
+                    },
+                    &engine_config.advance_params,
                 )
-                .map_err(|e| e.to_string())?;
+            });
 
-            let residual_ra = fink_fat_engine::topocentric_kf::single_kalman::update::wrap_angle(
-                obs_row.ra - equ_pred.ra,
-            );
-            let residual_dec = obs_row.dec - equ_pred.dec;
-            let innovation = Vector2::new(residual_ra, residual_dec);
-
-            let r = nalgebra::Matrix2::from_diagonal(&obs_noise);
-            let s = sigma_sky + r;
-            let s_inv = s.try_inverse().unwrap_or_else(nalgebra::Matrix2::zeros);
-
-            let nis = (innovation.transpose() * s_inv * innovation)[(0, 0)];
-            let log_likelihood = -0.5
-                * (nis
-                    + (2.0 * std::f64::consts::PI * s)
-                        .determinant()
-                        .max(1e-300)
-                        .ln());
-
-            let separation_rad = (residual_ra * residual_dec.cos()).hypot(residual_dec).abs();
-
-            // Actually advance the bank: propagate + gate + score + update +
-            // prune + merge, all in one call. `r_obs`/`v_obs` are already
-            // resolved above, so `step_with_geometry` skips redoing that
-            // lookup internally.
-            let bank_step =
-                bank.step_with_geometry(helio.helio_cart_pos, helio.helio_cart_vel, observation);
-            if bank_step.collapsed {
-                return Err(
-                    "every hypothesis was gated out or failed to update on this observation"
-                        .to_string(),
-                );
-            }
-
-            let best_after = bank
-                .best()
-                .expect("bank.best() is Some when bank_step.collapsed is false");
-
-            let step = KfStep {
-                step: step_number,
-                obs_id: obs_row.id,
-                epoch: obs_row.mjd_tt,
-
-                predicted_ra_deg: equ_pred.ra.to_degrees(),
-                predicted_dec_deg: equ_pred.dec.to_degrees(),
-                sigma_pred_ra_arcsec: sigma_sky[(0, 0)].max(0.0).sqrt() * RAD2ARC,
-                sigma_pred_dec_arcsec: sigma_sky[(1, 1)].max(0.0).sqrt() * RAD2ARC,
-
-                observed_ra_deg: obs_row.ra.to_degrees(),
-                observed_dec_deg: obs_row.dec.to_degrees(),
-                sigma_obs_ra_arcsec: obs_row.ra_err * RAD2ARC,
-                sigma_obs_dec_arcsec: obs_row.dec_err * RAD2ARC,
-
-                residual_ra_arcsec: residual_ra * RAD2ARC,
-                residual_dec_arcsec: residual_dec * RAD2ARC,
-                separation_arcsec: separation_rad * RAD2ARC,
-                nis,
-                log_likelihood,
-
-                posterior_rho_au: best_after.kf.state[4],
-                sigma_rho_au: best_after.kf.covariance[(4, 4)].max(0.0).sqrt(),
-                posterior_rho_dot_au_per_day: best_after.kf.state[5],
-                sigma_rho_dot_au_per_day: best_after.kf.covariance[(5, 5)].max(0.0).sqrt(),
-
-                n_hypotheses: bank_step.n_after as i32,
-                effective_sample_size: bank_step.n_effective,
-                search_region_radius_arcsec: region.radius_rad * RAD2ARC,
-            };
-
-            Ok((step, hyp_snapshots))
-        })();
-
-        match step_result {
-            Ok((step, hyp_snapshots)) => {
+        match outcome {
+            Ok((step, updated)) => {
                 steps.push(step);
-                hypotheses.extend(hyp_snapshots);
+                filter = updated;
             }
             Err(message) => {
                 truncated_at = Some(format!(
@@ -387,7 +272,130 @@ pub async fn replay_kalman_branch(
 
     Ok(ReplayResult {
         steps,
-        hypotheses,
         truncated_at,
     })
+}
+
+/// One step of the replay, free of I/O: everything the server function
+/// resolved (observation, observer state) comes in as arguments.
+#[cfg(feature = "server")]
+mod step {
+    use fink_fat_engine::{
+        engine_config::night_advance_params::NightAdvanceParams,
+        topocentric_kf::{
+            lineage_filter::{LineageFilter, Rejection},
+            single_kalman::update::wrap_angle,
+        },
+    };
+    use nalgebra::Vector3;
+    use outfit::constants::RAD2ARC;
+    use photom::observation_dataset::observation::Observation;
+
+    use super::KfStep;
+    use crate::lineage_page::observations_table::ObservationRow;
+
+    /// The observation a [`replay_step`] absorbs, with the observer state
+    /// at its epoch.
+    pub(super) struct StepInput<'a> {
+        /// 1-based index of the step, see [`KfStep::step`].
+        pub step: i32,
+        /// The observation as stored in the database (radians, MJD TT).
+        pub row: &'a ObservationRow,
+        /// The same observation, as the engine reads it.
+        pub observation: &'a Observation,
+        /// Heliocentric observer position (AU, ecliptic J2000).
+        pub r_obs: Vector3<f64>,
+        /// Heliocentric observer velocity (AU/day, ecliptic J2000).
+        pub v_obs: Vector3<f64>,
+    }
+
+    /// Predict `filter` to the observation's epoch, measure the observation
+    /// against that prediction, then absorb it — the same calls the
+    /// production extension makes
+    /// ([`LineageFilter::predict_to`], [`LineageFilter::search_region`],
+    /// [`LineageFilter::branch_with`]).
+    ///
+    /// # Returns
+    ///
+    /// The step's diagnostics and the filter after the update.
+    ///
+    /// # Errors
+    ///
+    /// A message when the prediction fails, the innovation covariance is
+    /// singular, or the observation is gated out or fails to update.
+    pub(super) fn replay_step<'s, 'c>(
+        filter: &LineageFilter<'s, 'c>,
+        input: StepInput<'_>,
+        advance_params: &NightAdvanceParams,
+    ) -> Result<(KfStep, LineageFilter<'s, 'c>), String> {
+        let StepInput {
+            step,
+            row,
+            observation,
+            r_obs,
+            v_obs,
+        } = input;
+
+        let predicted = filter
+            .predict_to(row.mjd_tt, r_obs, v_obs)
+            .map_err(|e| format!("prediction failed: {e:?}"))?;
+        let equ_pred = predicted.kf().to_equ_coord();
+        let sigma_sky = predicted.kf().sky_covariance();
+        let region = predicted
+            .search_region(
+                advance_params.obs_noise.into(),
+                advance_params.radius_strategy,
+            )
+            .ok_or("the predicted sky covariance is not positive definite")?;
+        let nis = predicted
+            .normalized_innovation_squared(observation)
+            .ok_or("the innovation covariance is singular")?;
+        let log_likelihood = predicted
+            .predictive_likelihood(observation)
+            .max(f64::MIN_POSITIVE)
+            .ln();
+
+        let residual_ra = wrap_angle(row.ra - equ_pred.ra);
+        let residual_dec = row.dec - equ_pred.dec;
+        let separation_rad = (residual_ra * equ_pred.dec.cos()).hypot(residual_dec);
+
+        let (updated, _) =
+            predicted
+                .branch_with(observation)
+                .map_err(|rejection| match rejection {
+                    Rejection::Gated { d2 } => format!("gated out (d² = {d2:.2})"),
+                    Rejection::Failed => "the measurement update failed".to_string(),
+                })?;
+        let posterior = updated.kf();
+
+        let kf_step = KfStep {
+            step,
+            obs_id: row.id,
+            epoch: row.mjd_tt,
+
+            predicted_ra_deg: equ_pred.ra.to_degrees(),
+            predicted_dec_deg: equ_pred.dec.to_degrees(),
+            sigma_pred_ra_arcsec: sigma_sky[(0, 0)].max(0.0).sqrt() * RAD2ARC,
+            sigma_pred_dec_arcsec: sigma_sky[(1, 1)].max(0.0).sqrt() * RAD2ARC,
+
+            observed_ra_deg: row.ra.to_degrees(),
+            observed_dec_deg: row.dec.to_degrees(),
+            sigma_obs_ra_arcsec: row.ra_err * RAD2ARC,
+            sigma_obs_dec_arcsec: row.dec_err * RAD2ARC,
+
+            residual_ra_arcsec: residual_ra * RAD2ARC,
+            residual_dec_arcsec: residual_dec * RAD2ARC,
+            separation_arcsec: separation_rad * RAD2ARC,
+            nis,
+            log_likelihood,
+
+            posterior_rho_au: posterior.state[4],
+            sigma_rho_au: posterior.covariance[(4, 4)].max(0.0).sqrt(),
+            posterior_rho_dot_au_per_day: posterior.state[5],
+            sigma_rho_dot_au_per_day: posterior.covariance[(5, 5)].max(0.0).sqrt(),
+
+            search_region_radius_arcsec: region.radius_rad * RAD2ARC,
+        };
+        Ok((kf_step, updated))
+    }
 }

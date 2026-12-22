@@ -83,7 +83,8 @@ pub struct ArchivedTrajectory {
     ///
     /// Without it an archived arc is a bare list of `ObsId`s: it cannot be
     /// propagated, and `last_real_update_step` is a *night index*, not even
-    /// an epoch. This field is what makes fragment linkage possible.
+    /// an epoch. This field is what would let a later linkage reconnect the
+    /// fragments of one object's arc.
     pub map_state: KFStateSnapshot,
     /// Running absolute-magnitude (`H`) estimate carried over from the filter,
     /// `None` if the lineage never consumed a real observation.
@@ -91,7 +92,7 @@ pub struct ArchivedTrajectory {
     /// `H` is the object's *intrinsic* brightness, unlike apparent magnitude
     /// which varies with heliocentric distance and topocentric range, so it
     /// is the invariant two arcs of the same object must agree on. It includes
-    /// the H-G phase correction when `KFBankConfig::slope_parameter_g` is set
+    /// the H-G phase correction when `LineageFilterConfig::slope_parameter_g` is set
     /// (the default; see
     /// [`implied_absolute_magnitude`](super::detection_probability::implied_absolute_magnitude)).
     /// Comparisons across arcs still carry a systematic offset driven by the

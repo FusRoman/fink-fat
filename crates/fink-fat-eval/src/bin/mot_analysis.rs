@@ -2,7 +2,7 @@
 //!
 //! For every trajectory whose lineage can be started the way the seeding
 //! starts one (a Gauss orbit of its first nights, see
-//! [`fink_fat_eval::seed_arc`]) and that has at least one observation left
+//! [`filter_from_first_nights`]) and that has at least one observation left
 //! after that seed arc, this
 //! scans the dataset night by night and counts how many observations fall
 //! inside each visit's predicted search region — split into the true
@@ -23,12 +23,11 @@ use anyhow::Result;
 use clap::Parser;
 use fink_fat_engine::{
     engine_config::{
-        EngineConfig, kalman_context::KalmanContext, kf_bank_config::KFBankConfig,
+        EngineConfig, kalman_context::KalmanContext, lineage_filter_config::LineageFilterConfig,
         night_advance_params::NightAdvanceParams,
     },
-    error::{EngineError, FinkFatError},
     seeding::SeedingContext,
-    spacetime_bucket::{
+    sky_index::{
         bucket::{BucketIndex, build_alert_bucket_index},
         clutter_density::local_clutter_density,
         healpix_binner::HealpixBinner,
@@ -36,14 +35,14 @@ use fink_fat_engine::{
     topocentric_kf::{
         branching::{
             Branch,
-            candidate_search::{
-                SingleBinTimeBinner, find_candidates, find_candidates_multi_region,
-            },
+            candidate_search::find_candidates,
             orchestrate::{PrefilterAnchor, lineage_might_be_in_visit},
             visit::{Visit, group_observations_into_visits},
         },
-        kalman_bank::ellipse_region_finder::cover_if_clamped,
-        lineage_filter::{LineageFilter, Rejection},
+        lineage_filter::{
+            LineageFilter, Rejection,
+            from_arc::{ARC_NIGHTS, ArcOrbitDetermination, filter_from_first_nights},
+        },
         single_kalman::{KFState, update::wrap_angle},
     },
 };
@@ -53,10 +52,10 @@ use fink_fat_eval::{
         ShadowStats, default_filter_suite, evaluate_filters,
     },
     cli::{Cli, load_data},
-    kalman_traj::{ObserverGeometryCache, compute_predictive_nis, dedupe_by_epoch},
+    geometry_cache::ObserverGeometryCache,
+    obs_truth::{dedupe_by_epoch, materialize_contiguous_traj},
     population::Population,
-    seed_arc::seed_from_first_nights,
-    trajectory_processing::{MetricStats, fmt_stats, materialize_contiguous_traj, metric_stats},
+    stats::{MetricStats, fmt_stats, metric_stats},
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use photom::{
@@ -435,8 +434,6 @@ struct KFStateDump {
     r_obs: [f64; 3],
     v_obs: [f64; 3],
     universal_anomaly: Option<f64>,
-    /// 3x4 Kalman gain (12 entries) — see `covariance`'s doc for why `Vec`.
-    kalman_gain: Option<Vec<f64>>,
     nis_ema: Option<f64>,
 }
 
@@ -450,7 +447,6 @@ impl From<&KFState<'_>> for KFStateDump {
             r_obs: s.r_obs,
             v_obs: s.v_obs,
             universal_anomaly: s.universal_anomaly,
-            kalman_gain: s.kalman_gain.map(|k| k.to_vec()),
             nis_ema: s.nis_ema,
         }
     }
@@ -481,7 +477,7 @@ struct FailureCaseDump {
     predict_epoch: f64,
     predict_r_obs: [f64; 3],
     predict_v_obs: [f64; 3],
-    bank_config: serde_json::Value,
+    filter_config: serde_json::Value,
     /// One entry per real update this trajectory's lineage successfully
     /// consumed *before* the failure, in order — the filter's state right
     /// after each update. Lets a replay tool see the actual trend (did ρ/ρ̇
@@ -504,22 +500,14 @@ struct StateHistoryPoint {
     p_rho_au2: f64,
     /// `covariance[(5,5)]` — Var(ρ̇), same rationale as `p_rho_au2`.
     p_rho_dot_au2: f64,
-    /// Frobenius norm of the Kalman gain used in this update (0.0 if this
-    /// state was never updated, which shouldn't happen here since every
-    /// entry follows a real update). A norm spiking only at the diverging
-    /// step (while `p_rho_au2` stays reasonable) points at a bad gain/
-    /// Jacobian computation on that specific step rather than an
-    /// underestimated prior.
-    kalman_gain_norm: f64,
     /// Exponentially-smoothed NIS carried on the state. A gradual climb
     /// leading up to the jump is consistent with a genuine (if uncorrected)
     /// statistical drift rather than a single-step numerical bug.
     nis_ema: f64,
     /// `covariance[(4,0)]` — Cov(ρ, α). The Kalman gain's ρ row is
     /// `K[4,:] = P[4, 0:2] · S⁻¹`: it depends on this cross-term, not on
-    /// `p_rho_au2` (Var(ρ)) alone — a modest `p_rho_au2` next to a huge
-    /// `kalman_gain_norm` only makes sense if this (or the ρ↔δ term) is
-    /// itself disproportionately large.
+    /// `p_rho_au2` (Var(ρ)) alone, so a large ρ correction next to a modest
+    /// `p_rho_au2` points at this (or the ρ↔δ term).
     p_cross_rho_ra: f64,
     /// Largest absolute entry of `covariance - covariance.transpose()` —
     /// should be exactly 0 for a mathematically valid covariance. Nothing
@@ -708,7 +696,6 @@ fn precompute_nights<'o>(
                     let bucket_index = build_alert_bucket_index(
                         visit.observations.iter().copied(),
                         spatial_binner,
-                        &SingleBinTimeBinner,
                     );
                     PrecomputedVisit {
                         visit,
@@ -793,7 +780,7 @@ fn process_one_trajectory_mot(
     obs_dataset: &ObsDataset,
     engine_config: &EngineConfig,
     context: &KalmanContext,
-    bank_config: &KFBankConfig,
+    filter_config: &LineageFilterConfig,
     seeding_context: &SeedingContext,
     night_map: &AHashMap<ObsId, NightId>,
     traj_map: &AHashMap<ObsId, TrajId>,
@@ -804,9 +791,8 @@ fn process_one_trajectory_mot(
     dump_budgets: &DumpBudgets,
     filter_suite: &[Box<dyn CandidateFilter>],
 ) -> MotOutcome {
-    let traj = match materialize_contiguous_traj(obs_dataset, traj_id) {
-        Ok(t) => t,
-        Err(_) => return MotOutcome::MaterializeFailed,
+    let Some(traj) = materialize_contiguous_traj(obs_dataset, traj_id) else {
+        return MotOutcome::MaterializeFailed;
     };
     if traj.len() < 3 {
         return MotOutcome::TooShort;
@@ -818,7 +804,7 @@ fn process_one_trajectory_mot(
         obs_dataset,
         engine_config,
         context,
-        bank_config,
+        filter_config,
         seeding_context,
         night_map,
         traj_map,
@@ -841,7 +827,7 @@ fn process_all_trajectories_mot(
     obs_dataset: &ObsDataset,
     engine_config: &EngineConfig,
     context: &KalmanContext,
-    bank_config: &KFBankConfig,
+    filter_config: &LineageFilterConfig,
     seeding_context: &SeedingContext,
 ) -> (Vec<TrajStat>, MotCounters) {
     let traj_ids: Vec<TrajId> = obs_dataset
@@ -909,7 +895,7 @@ fn process_all_trajectories_mot(
                 obs_dataset,
                 engine_config,
                 context,
-                bank_config,
+                filter_config,
                 seeding_context,
                 &night_map,
                 &traj_map,
@@ -1109,7 +1095,7 @@ fn write_failure_dump_file(stats: &[TrajStat], reason: TruncationReason, path: &
 /// true observation and everything else ("bad" candidates).
 ///
 /// Returns `None` if the lineage could not be started from its seed arc
-/// (see [`seed_from_first_nights`]) or that arc left nothing to process.
+/// (see [`filter_from_first_nights`]) or that arc left nothing to process.
 #[allow(clippy::too_many_arguments)]
 fn study_kalman_asteroid(
     traj: &[Observation],
@@ -1117,7 +1103,7 @@ fn study_kalman_asteroid(
     obs_dataset: &ObsDataset,
     engine_config: &EngineConfig,
     context: &KalmanContext,
-    bank_config: &KFBankConfig,
+    filter_config: &LineageFilterConfig,
     seeding_context: &SeedingContext,
     night_map: &AHashMap<ObsId, NightId>,
     traj_map: &AHashMap<ObsId, TrajId>,
@@ -1136,9 +1122,20 @@ fn study_kalman_asteroid(
     );
     let traj = traj.as_slice();
 
-    let seeded =
-        seed_from_first_nights(traj, night_map, seeding_context, context, bank_config).ok()?;
-    let n_seed = seeded.n_seed_detections;
+    let orbit_determination = ArcOrbitDetermination {
+        gauss: seeding_context.gauss(),
+        error_model: seeding_context.error_model(),
+        iod: &seeding_context.config().iod,
+    };
+    let seeded = filter_from_first_nights(
+        traj,
+        |o| night_map.get(o.id()).copied(),
+        orbit_determination,
+        context,
+        filter_config,
+    )
+    .ok()?;
+    let n_seed = seeded.n_arc_detections;
 
     let observations_to_process = &traj[n_seed..];
     let n_obs = observations_to_process.len() as u32;
@@ -1168,7 +1165,7 @@ fn study_kalman_asteroid(
 
     let mut shadow = ShadowStats::new(filter_suite.len());
 
-    let mut branch = seeded.branch;
+    let mut branch = Branch::from_seed_orbit(seeded.filter, 0, 0, 0, ARC_NIGHTS);
     // Epoch `branch` was last updated with a *real* observation — the basis
     // for `dt_since_last_real_update`, which lets the report show whether
     // misses correlate with how stale the lineage's last real fix is (the
@@ -1332,44 +1329,24 @@ fn study_kalman_asteroid(
             else {
                 continue;
             };
-            let Ok(search_region) = predicted_filter.search_region(
+            let Some(search_region) = predicted_filter.search_region(
                 engine_config.advance_params.obs_noise.into(),
                 engine_config.advance_params.radius_strategy,
             ) else {
                 continue;
             };
 
-            // Same coarse-search decision as
-            // `orchestrate::spawn_branches_for_lineage` — shared via
-            // `cover_if_clamped` precisely so the two cannot drift, since any
-            // divergence would make `not_matched%` stop measuring the engine.
-            let candidates = if let Some(cover) = cover_if_clamped(
+            // Same candidate search as
+            // `orchestrate::spawn_branches_for_lineage`, so `not_matched%`
+            // measures the engine.
+            let candidates = find_candidates(
                 &search_region,
-                engine_config.advance_params.radius_strategy,
-                engine_config
-                    .advance_params
-                    .cone_half_rad(search_region.components.len()),
-                engine_config.advance_params.max_search_cones,
-            ) {
-                find_candidates_multi_region(
-                    &cover,
-                    &search_region,
-                    tmp_branch_visit.track_ids().to_vec(),
-                    &pv.bucket_index,
-                    spatial_binner,
-                    bank_config.gate_chi2,
-                    engine_config.advance_params.likelihood_threshold,
-                )
-            } else {
-                find_candidates(
-                    &search_region,
-                    tmp_branch_visit.track_ids().to_vec(),
-                    &pv.bucket_index,
-                    spatial_binner,
-                    bank_config.gate_chi2,
-                    engine_config.advance_params.likelihood_threshold,
-                )
-            };
+                tmp_branch_visit.track_ids().to_vec(),
+                &pv.bucket_index,
+                spatial_binner,
+                filter_config.gate_chi2,
+                engine_config.advance_params.likelihood_threshold,
+            );
 
             // Ground-truth flag per candidate (any observation of the same
             // trajectory counts as true — same rule as the contamination
@@ -1385,9 +1362,9 @@ fn study_kalman_asteroid(
             // `orchestrate::spawn_branches_for_lineage`) — reused here by
             // `TopKGate` to rank candidates one stage earlier.
             let region_center = EquCoord::new(
-                candidates.search_region.center_ra,
+                candidates.search_region.center_ra(),
                 0.,
-                candidates.search_region.center_dec,
+                candidates.search_region.center_dec(),
                 0.,
             );
             let clutter_density =
@@ -1418,7 +1395,7 @@ fn study_kalman_asteroid(
                 // on identity, which is exactly why "bad candidates" exist.
                 // The ground-truth comparison happens here instead, via
                 // `obs_id_to_slot` (built only from this trajectory's own
-                // real observations — see `VisitStat::from_bank_candidate`,
+                // real observations — see `VisitStat::from_masks`,
                 // just above, for the equivalent check used for the
                 // per-visit contamination counts).
                 for cand in candidates.matches.iter() {
@@ -1604,7 +1581,7 @@ fn study_kalman_asteroid(
                     predict_epoch: obs_epoch,
                     predict_r_obs: [obs_r.x, obs_r.y, obs_r.z],
                     predict_v_obs: [obs_v.x, obs_v.y, obs_v.z],
-                    bank_config: serde_json::to_value(bank_config)
+                    filter_config: serde_json::to_value(filter_config)
                         .unwrap_or(serde_json::Value::Null),
                     state_history: state_history.clone(),
                 };
@@ -1668,7 +1645,6 @@ fn study_kalman_asteroid(
                     ],
                     p_rho_au2: p[(4, 4)],
                     p_rho_dot_au2: p[(5, 5)],
-                    kalman_gain_norm: kf.kalman_gain.map(|k| k.norm()).unwrap_or(0.0),
                     nis_ema: kf.nis_ema.unwrap_or(f64::NAN),
                     p_cross_rho_ra: p[(4, 0)],
                     p_asymmetry: (p - p.transpose())
@@ -1773,25 +1749,22 @@ fn along_cross_track_arcsec(
 
 /// How far was `obs` (a real observation) from what `predicted_filter`
 /// (already predicted to `obs`'s epoch — see callers) expected? The search
-/// region is the engine's own ([`LineageFilter::search_region`]); the NIS
-/// reuses `kalman_traj`'s reduction, so the two binaries' numbers are
-/// directly comparable.
+/// region is the engine's own ([`LineageFilter::search_region`]), and so is
+/// the pre-update NIS ([`LineageFilter::normalized_innovation_squared`]).
 fn geometry_diagnostic(
     predicted_filter: &LineageFilter<'_, '_>,
     obs: &Observation,
     advance_params: &NightAdvanceParams,
 ) -> GeometryDiagnostic {
     let kf = predicted_filter.kf();
-    let nis = compute_predictive_nis(&[(1.0, kf.clone())], obs);
+    let nis = predicted_filter.normalized_innovation_squared(obs);
 
-    let region = predicted_filter
-        .search_region(
-            advance_params.obs_noise.into(),
-            advance_params.radius_strategy,
-        )
-        .ok();
+    let region = predicted_filter.search_region(
+        advance_params.obs_noise.into(),
+        advance_params.radius_strategy,
+    );
     let separation_arcsec = region.as_ref().map(|r| {
-        let center = EquCoord::new(r.center_ra, 0., r.center_dec, 0.);
+        let center = EquCoord::new(r.center_ra(), 0., r.center_dec(), 0.);
         center.angular_separation(obs.equ_coord()).to_degrees() * 3600.0
     });
     let region_radius_arcsec = region.as_ref().map(|r| r.radius_rad.to_degrees() * 3600.0);
@@ -1800,8 +1773,8 @@ fn geometry_diagnostic(
         .as_ref()
         .and_then(|r| {
             along_cross_track_arcsec(
-                r.center_ra,
-                r.center_dec,
+                r.center_ra(),
+                r.center_dec(),
                 obs,
                 kf.state[2],
                 kf.state[3],
@@ -1843,26 +1816,21 @@ fn count_same_night(
     n
 }
 
-// ── Trajectory materialization ──────────────────────────────────────────
+// ── Night materialization ───────────────────────────────────────────────
 
-/// Fetch the observations of `night_id` from `obs_dataset` as a contiguous
-/// slice, cloning only if the underlying storage has them split across
-/// non-adjacent memory.
-pub fn materialize_contiguous_night<'o>(
+/// The observations of `night_id` as a contiguous slice, cloned only when
+/// the dataset stores them split across non-adjacent memory; `None` when
+/// `obs_dataset` has no such night.
+fn materialize_contiguous_night<'o>(
     obs_dataset: &'o ObsDataset,
     night_id: &NightId,
-) -> Result<Cow<'o, [Observation]>, EngineError> {
-    match obs_dataset.materialize_night(night_id).ok_or_else(|| {
-        EngineError::FinkFat(FinkFatError::Message(format!(
-            "failed to materialize night with id: {}",
-            night_id
-        )))
-    })? {
-        MemLayoutObservations::Contiguous(slice) => Ok(Cow::Borrowed(slice)),
+) -> Option<Cow<'o, [Observation]>> {
+    Some(match obs_dataset.materialize_night(night_id)? {
+        MemLayoutObservations::Contiguous(slice) => Cow::Borrowed(slice),
         MemLayoutObservations::Split(vec_obs) => {
-            Ok(Cow::Owned(vec_obs.iter().map(|o| (*o).clone()).collect()))
+            Cow::Owned(vec_obs.iter().map(|o| (*o).clone()).collect())
         }
-    }
+    })
 }
 
 // ── Reporting ─────────────────────────────────────────────────────────────
@@ -1955,7 +1923,7 @@ fn print_truncation_reason_histogram(stats: &[TrajStat]) {
 
 /// Number of leading steps after the seed arc tracked individually by
 /// [`print_miss_reason_by_step`] before folding the rest into one overflow
-/// bucket — mirrors `trajectory_processing::NIS_STEP_BUCKET_DEPTH`.
+/// bucket.
 const MISS_REASON_STEP_BUCKET_DEPTH: usize = 30;
 
 /// Print [`MissReason`] counts bucketed by "steps since the seed arc"
@@ -2956,7 +2924,7 @@ fn main() -> Result<()> {
         &obs_dataset,
         &engine_config,
         &kalman_ctx,
-        &engine_config.kfbank_config,
+        &engine_config.lineage_filter,
         &seeding_context,
     );
 

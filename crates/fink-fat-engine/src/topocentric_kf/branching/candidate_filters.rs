@@ -1,8 +1,8 @@
 //! Post-gate candidate-filter cascade, applied to the candidates found in a
 //! lineage's predicted search region *before* any branch is spawned.
 //!
-//! [`candidate_search::filter_candidates`](super::candidate_search)'s gate
-//! (per-component Mahalanobis + mixture-likelihood threshold) is purely
+//! The gate of [`candidate_search`](super::candidate_search)
+//! (Mahalanobis + predictive-likelihood threshold) is purely
 //! astrometric and deliberately generous — see `NightAdvanceParams`'
 //! `gate_chi2`/`likelihood_threshold` docs. In real ZTF-cadence fields that
 //! leaves genuine contamination: multiple unrelated alerts inside one
@@ -17,14 +17,14 @@
 //! elsewhere), so this module changes nothing for any deployment that
 //! hasn't opted in.
 
-use nalgebra::{Matrix2, Vector2};
+use nalgebra::Vector2;
 use outfit::constants::RAD2ARC;
 
 use crate::engine_config::night_advance_params::NightAdvanceParams;
 use crate::topocentric_kf::branching::candidate_search::CandidateMatch;
 use crate::topocentric_kf::branching::llr_score::{observation_llr_delta, photometric_llr_delta};
-use crate::topocentric_kf::kalman_bank::ellipse_region_finder::SearchRegion;
 use crate::topocentric_kf::lineage_filter::LineageFilter;
+use crate::topocentric_kf::search_region::SearchRegion;
 use crate::topocentric_kf::single_kalman::update::wrap_angle;
 
 /// Run every enabled stage of the candidate-filter cascade, in order:
@@ -40,7 +40,7 @@ use crate::topocentric_kf::single_kalman::update::wrap_angle;
 ///   [`LineageFilter::predicted_apparent_magnitude`].
 /// * `clutter_density` – Local alert density at the region's center (alerts
 ///   per steradian), used only by the top-K stage's ranking score — see
-///   [`crate::spacetime_bucket::clutter_density::local_clutter_density`].
+///   [`crate::sky_index::clutter_density::local_clutter_density`].
 ///   Deliberately a single per-visit estimate at the region center rather
 ///   than a per-candidate one, matching what was validated offline.
 /// * `candidates` – Candidates that already passed the astrometric gate.
@@ -69,11 +69,12 @@ pub fn apply_candidate_filters<'obs>(
     {
         let limit = (params.candidate_cross_track_k_sigma * sigma_cross)
             .max(params.candidate_cross_track_floor_arcsec);
-        let cos_dec = region.center_dec.cos();
+        let (center_ra, center_dec) = (region.center_ra(), region.center_dec());
+        let cos_dec = center_dec.cos();
         candidates.retain(|c| {
             let coord = c.observation.equ_coord();
-            let dx = wrap_angle(coord.ra - region.center_ra) * cos_dec * RAD2ARC;
-            let dy = (coord.dec - region.center_dec) * RAD2ARC;
+            let dx = wrap_angle(coord.ra - center_ra) * cos_dec * RAD2ARC;
+            let dy = (coord.dec - center_dec) * RAD2ARC;
             let cross = -dx * uy + dy * ux;
             cross.abs() <= limit
         });
@@ -111,15 +112,12 @@ pub fn apply_candidate_filters<'obs>(
 /// `(ux, uy)`, plus the search region's 1-sigma cross-track extent (arcsec)
 /// — the shared inputs of the cross-track gate.
 ///
-/// `None` when the motion direction is degenerate (zero norm), or `region`
-/// has no components to measure a spread from.
+/// `None` when the motion direction is degenerate (zero norm), or the
+/// cross-track variance is not strictly positive.
 fn cross_track_direction_and_sigma(
     region: &SearchRegion,
     predicted_filter: &LineageFilter<'_, '_>,
 ) -> Option<(f64, f64, f64)> {
-    if region.components.is_empty() {
-        return None;
-    }
     let state = &predicted_filter.kf().state;
     let (ra_dot, dec_dot, mean_dec) = (state[2], state[3], state[1]);
     let vx = ra_dot * mean_dec.cos();
@@ -133,24 +131,10 @@ fn cross_track_direction_and_sigma(
     // Cross-track projection of a tangent-plane displacement is
     // `-dx·uy + dy·ux` with `dx = ΔRA·cosδ, dy = ΔDec`; applied to a *raw*
     // (ΔRA, ΔDec) covariance that is the row vector `a = (-uy·cosδ, ux)`.
-    let cos_dec = region.center_dec.cos();
-    let a = Vector2::new(-uy * cos_dec, ux);
-
-    let mut comp_total_weight = 0.0;
-    let mut var = 0.0;
-    for c in &region.components {
-        let s: &Matrix2<f64> = &c.s;
-        let comp_var = (a.transpose() * s * a)[(0, 0)];
-        let cx = wrap_angle(c.center_ra - region.center_ra) * cos_dec;
-        let cy = c.center_dec - region.center_dec;
-        let comp_cross = -cx * uy + cy * ux;
-        var += c.weight * (comp_var + comp_cross * comp_cross);
-        comp_total_weight += c.weight;
-    }
-    if !comp_total_weight.is_finite() || comp_total_weight <= 0.0 || !var.is_finite() || var <= 0.0
-    {
+    let a = Vector2::new(-uy * region.center_dec().cos(), ux);
+    let var = (a.transpose() * region.prediction.s * a)[(0, 0)];
+    if !var.is_finite() || var <= 0.0 {
         return None;
     }
-    let sigma_cross_arcsec = (var / comp_total_weight).sqrt() * RAD2ARC;
-    Some((ux, uy, sigma_cross_arcsec))
+    Some((ux, uy, var.sqrt() * RAD2ARC))
 }

@@ -1,8 +1,7 @@
 //! End-to-end test of the seeding: three nights of a synthetic Keplerian
 //! object, seen by Rubin (X05), become one orbit and one new lineage on the
-//! night that completes the chain, and not before. The lineage's filter is
-//! then checked against the one-hypothesis Kalman bank it replaced, on a
-//! later night of the same object.
+//! night that completes the chain, and not before. The lineage's filter
+//! then extends the lineage on a later night of the same object.
 //!
 //! The detections are exact astrometric positions (light time included) of
 //! a main-belt object near opposition, three per night, 20 minutes apart.
@@ -13,14 +12,7 @@
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     seeding::{SeedingContext, SeedingState, intra_night::LinkCost},
-    topocentric_kf::{
-        branching::BranchCollection,
-        kalman_bank::{
-            KFBank, KFBankSnapshot, ellipse_region_finder::top_k::TopK,
-            hypothesis::HypothesisSnapshot,
-        },
-        lineage_filter::LineageFilter,
-    },
+    topocentric_kf::{branching::BranchCollection, lineage_filter::LineageFilter},
 };
 use fink_fat_orbit::{ObserverGeometry, to_keplerian};
 use nalgebra::{Rotation3, Vector3};
@@ -285,37 +277,8 @@ fn three_nights_of_an_object_start_one_lineage_on_the_third() {
     assert_eq!(track, every);
 }
 
-/// Whether `a` and `b` agree to a relative `1e-12`.
-fn close(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-12 * a.abs().max(b.abs()).max(f64::MIN_POSITIVE)
-}
-
-/// The one-hypothesis Kalman bank of the tracking before the lineage
-/// filter: `filter`'s state, history and magnitude estimate.
-fn one_hypothesis_bank<'s, 'c>(
-    filter: &LineageFilter<'s, 'c>,
-    ctx: &'s KalmanContext,
-) -> KFBank<'s, 'c> {
-    KFBank::from_snapshot(
-        KFBankSnapshot {
-            hypotheses: vec![HypothesisSnapshot {
-                kf: filter.kf().to_snapshot(),
-                log_weight: 0.0,
-                id: 0,
-                recent_log_liks: Vec::new(),
-            }],
-            n_steps: filter.track_ids().len() - 1,
-            track_ids: filter.track_ids().to_vec(),
-            absolute_magnitude_estimate: filter.absolute_magnitude_estimate(),
-            absolute_magnitude_sample_count: filter.absolute_magnitude_sample_count(),
-        },
-        ctx,
-        filter.config(),
-    )
-}
-
 #[test]
-fn the_lineage_filter_extends_the_lineage_as_a_one_hypothesis_bank() {
+fn the_lineage_filter_extends_the_lineage_on_a_later_night() {
     let config = config();
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
@@ -325,7 +288,6 @@ fn the_lineage_filter_extends_the_lineage_as_a_one_hypothesis_bank() {
     let collection = advance_over_the_chain(&config, &ctx, &detections);
     assert_eq!(collection.branches.len(), 1);
     let filter = &collection.branches[0].filter;
-    let bank = one_hypothesis_bank(filter, &ctx);
 
     // The first detection of the later night, and its observer.
     let obs = night_detections(&detections, LATER_NIGHT)[0];
@@ -340,52 +302,33 @@ fn the_lineage_filter_extends_the_lineage_as_a_one_hypothesis_bank() {
     let r_obs = ROT_EQUMJ2000_TO_ECLMJ2000 * observer.position;
     let v_obs = ROT_EQUMJ2000_TO_ECLMJ2000 * observer.velocity;
 
-    // The prediction: the same Gaussian.
+    // The prediction reaches the detection's epoch, and the detection of
+    // the same object is well inside its search region and its gate.
     let predicted = filter
         .predict_to(obs.mjd_tt(), r_obs, v_obs)
         .expect("predict the filter");
-    let predicted_bank = bank.predict_to(obs.mjd_tt(), r_obs, v_obs);
-    assert_eq!(predicted_bank.len(), 1);
-    let bank_kf = &predicted_bank.hypotheses()[0].kf;
-    assert_eq!(predicted.kf().state, bank_kf.state);
-    assert_eq!(predicted.kf().covariance, bank_kf.covariance);
-
-    // The search region: the bank's, over its single hypothesis.
+    assert_eq!(predicted.kf().epoch, obs.mjd_tt());
     let params = &config.advance_params;
     let region = predicted
         .search_region(params.obs_noise.into(), params.radius_strategy)
         .expect("filter search region");
-    let bank_region = predicted_bank
-        .search_region(params.obs_noise.into(), TopK::All, params.radius_strategy)
-        .expect("bank search region");
-    assert_eq!(region.components.len(), 1);
-    assert_eq!(bank_region.components.len(), 1);
-    assert!(close(region.center_ra, bank_region.center_ra));
-    assert!(close(region.center_dec, bank_region.center_dec));
-    assert!(close(region.radius_rad, bank_region.radius_rad));
-    assert_eq!(region.components[0].s, bank_region.components[0].s);
+    assert!(region.radius_rad.is_finite() && region.radius_rad > 0.0);
+    let coord = obs.equ_coord();
+    let gate_chi2 = filter.config().gate_chi2;
+    assert!(region.prediction.contains(coord.ra, coord.dec, gate_chi2));
+    let nis = predicted
+        .normalized_innovation_squared(obs)
+        .expect("invertible innovation covariance");
+    assert!(nis <= gate_chi2, "NIS {nis} outside the gate");
 
-    // The extension: the likelihood of the one-component mixture, the same
-    // update and the same history.
+    // The extension: a positive likelihood, the detection appended to the
+    // history, and a sky uncertainty the update reduced.
     let (extended, likelihood) = predicted.branch_with(obs).expect("in the gate");
-    let (extended_bank, bank_likelihood) = predicted_bank.branch_with(obs).expect("in the gate");
     assert!(likelihood > 0.0);
-    assert!(
-        close(likelihood, bank_likelihood),
-        "{likelihood} vs {bank_likelihood}"
-    );
-    let bank_kf = &extended_bank.hypotheses()[0].kf;
-    assert_eq!(extended.kf().state, bank_kf.state);
-    assert_eq!(extended.kf().covariance, bank_kf.covariance);
-    assert_eq!(extended.track_ids(), extended_bank.track_ids());
-    assert_eq!(
-        extended.absolute_magnitude_estimate(),
-        extended_bank.absolute_magnitude_estimate()
-    );
-    assert_eq!(
-        extended.absolute_magnitude_sample_count(),
-        extended_bank.absolute_magnitude_sample_count()
-    );
+    let mut expected_track = filter.track_ids().to_vec();
+    expected_track.push(*obs.id());
+    assert_eq!(extended.track_ids(), expected_track.as_slice());
+    assert!(extended.kf().sky_covariance().trace() < predicted.kf().sky_covariance().trace());
 
     // The snapshot gives the same filter back.
     let back = LineageFilter::from_snapshot(extended.to_snapshot(), &ctx, filter.config());

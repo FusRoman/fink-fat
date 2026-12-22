@@ -8,12 +8,9 @@
 //!
 //! # Tables
 //!
-//! The 8 loaded tables, joined by `branch_id` / `hypothesis_id` / `id`:
-//! `observations`, the 6 trajectory tables (`branches`, `kf_bank`,
-//! `branch_observations`, `hypotheses`, `kf_state`, `branch_best_state` — a
-//! denormalized copy of each branch's best hypothesis state that the
-//! explorer's homepage reads instead of probing `hypotheses`/`kf_state`
-//! once per branch), and `archived_trajectories`. Every write of the
+//! The 5 loaded tables, joined by `branch_id` / `id`: `observations`, the 3
+//! trajectory tables (`branches`, `branch_observations`, and `kf_state`, the
+//! Kalman filter of each branch), and `archived_trajectories`. Every write of the
 //! trajectory tables also writes, in its transaction ([`lineage_tables`]):
 //! `lineage_status` and the completed `lineage_admin_commands`
 //! ([`lifecycle`]), the reports of the nights it publishes

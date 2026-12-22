@@ -29,7 +29,7 @@ use fink_fat_engine::{
     engine_config::{
         EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
     },
-    spacetime_bucket::healpix_binner::HealpixBinner,
+    sky_index::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         AdminAction, AdminCommand, AppliedCommand, ArchivedTrajectory, BranchCollection, BranchId,
         CommandOutcome, LifecycleMark, LineageClass, NightSession, lifecycle::classify_branch,
@@ -333,7 +333,7 @@ fn admin_commands_take_lineages_out_of_the_trash() {
     }
 }
 
-/// Digests of the 6 trajectory tables, `lineage_status` and
+/// Digests of the 3 trajectory tables, `lineage_status` and
 /// `lineage_overview`.
 fn published_digests(client: &mut Client) -> Vec<(i64, String)> {
     let mut digests = trajectory_digests(client);

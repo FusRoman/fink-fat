@@ -300,9 +300,8 @@ fn a_replay_publishes_what_convert_would_load() {
         collection.last_closed_night_id.map(|n| i64::from(n.0))
     );
     for (table, constraint) in [
-        ("kf_bank", "kf_bank_branch_id_fkey"),
         ("branch_observations", "branch_observations_obs_id_fkey"),
-        ("kf_state", "kf_state_hypothesis_id_fkey"),
+        ("kf_state", "kf_state_branch_id_fkey"),
     ] {
         assert_eq!(
             count(
@@ -321,10 +320,9 @@ fn a_replay_publishes_what_convert_would_load() {
             &mut client,
             "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname IN \
              ('idx_branches_lineage_designation', 'idx_branches_lineage_id', \
-              'idx_hypotheses_branch_log_weight', 'idx_branch_observations_obs_id', \
-              'idx_observations_object_id')"
+              'idx_branch_observations_obs_id', 'idx_observations_object_id')"
         ),
-        5
+        4
     );
 
     // The same state loaded by `convert` must give the same tables.
@@ -446,16 +444,12 @@ fn a_delta_repairs_diverging_tables() {
     };
     let (missing, moved) = (missing.branch_id as i64, moved.branch_id as i64);
 
-    // Diverge: one branch gone from the 6 tables, one anchor changed, one
+    // Diverge: one branch gone from the 3 tables, one anchor changed, one
     // branch the engine does not have.
     let mut transaction = client.transaction().expect("transaction");
     for statement in [
-        "DELETE FROM branch_best_state WHERE branch_id = $1",
-        "DELETE FROM kf_state WHERE hypothesis_id IN \
-             (SELECT hypothesis_id FROM hypotheses WHERE branch_id = $1)",
-        "DELETE FROM hypotheses WHERE branch_id = $1",
+        "DELETE FROM kf_state WHERE branch_id = $1",
         "DELETE FROM branch_observations WHERE branch_id = $1",
-        "DELETE FROM kf_bank WHERE branch_id = $1",
         "DELETE FROM branches WHERE branch_id = $1",
     ] {
         transaction.execute(statement, &[&missing]).expect("delete");
@@ -1049,6 +1043,105 @@ fn migrate_to(client: &mut Client, version: i32) {
         .expect("migrate to an older version");
 }
 
+/// `archived_trajectories` without the `kalman_gain` column V7 drops, as a
+/// subquery [`digest`] accepts: the digest of rows written before V7 then
+/// matches that of the same rows after it.
+fn archived_trajectories_without_kalman_gain(client: &mut Client) -> String {
+    let columns: Vec<String> = client
+        .query(
+            "SELECT quote_ident(column_name::text) FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = 'archived_trajectories' \
+               AND column_name <> 'kalman_gain' \
+             ORDER BY ordinal_position",
+            &[],
+        )
+        .expect("columns of archived_trajectories")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    format!("(SELECT {} FROM archived_trajectories)", columns.join(", "))
+}
+
+/// One branch as a V6 database held it: its bank summary, two hypotheses
+/// and their states. The second hypothesis has the larger `log_weight`.
+const V6_BRANCH_WITH_TWO_HYPOTHESES: &str = "\
+    INSERT INTO branches (branch_id, lineage_id, parent_branch_id, \
+        ancestor_at_scan_horizon, ancestor_creation_step, last_real_update_step, \
+        n_real_updates, cumulative_llr, lineage_designation, designation, \
+        arc_length_days, n_nights, median_inter_night_dt_days, n_observations, \
+        well_sampled_nights) \
+    VALUES (1, 1, 0, 0, 0, 0, 3, 0.0, 'L1', 'B1', 2.0, 2, 2.0, 4, 2); \
+    INSERT INTO kf_bank (branch_id, n_steps, absolute_magnitude_estimate, \
+        absolute_magnitude_sample_count) VALUES (1, 3, 15.5, 2); \
+    INSERT INTO hypotheses (hypothesis_id, branch_id, local_hyp_id, log_weight, \
+        recent_log_liks) VALUES (10, 1, 0, -2.0, '{}'), (11, 1, 1, -0.5, '{}'); \
+    INSERT INTO kf_state (hypothesis_id, ra, dec, ra_dot, dec_dot, rho, rho_dot, \
+        covariance, epoch, r_obs_x, r_obs_y, r_obs_z, v_obs_x, v_obs_y, v_obs_z, \
+        universal_anomaly, kalman_gain, nis_ema, dynamic_family, semi_major_axis, \
+        eccentricity) \
+    VALUES (10, 0.1, 0.0, 0.0, 0.0, 1.0, 0.0, '{1, 0}', 60000.0, 1.0, 0.0, 0.0, \
+            0.0, 0.017, 0.0, NULL, NULL, NULL, 'Unknown', 0.0, 0.0), \
+           (11, 0.2, 0.0, 0.0, 0.0, 2.0, 0.0, '{1, 0}', 60000.0, 1.0, 0.0, 0.0, \
+            0.0, 0.017, 0.0, NULL, '{0}', 1.0, 'MB>Inner', 2.5, 0.1);";
+
+/// V7 keeps, for each branch, the state of its best hypothesis (largest
+/// `log_weight`) with its bank summary, and drops the bank tables and the
+/// Kalman gain.
+#[test]
+fn v7_keeps_the_best_hypothesis_of_each_branch() {
+    let _database = lock_database();
+    let mut client = connect();
+    reset_database(&mut client);
+    migrate_to(&mut client, 6);
+    client
+        .batch_execute(V6_BRANCH_WITH_TWO_HYPOTHESES)
+        .expect("a V6 branch with two hypotheses");
+
+    fink_fat_sql::schema::migrate(&mut client).expect("migrate to the latest version");
+
+    let rows = client
+        .query(
+            "SELECT branch_id, n_steps, absolute_magnitude_estimate, \
+                    absolute_magnitude_sample_count, ra, rho, nis_ema, dynamic_family \
+             FROM kf_state",
+            &[],
+        )
+        .expect("kf_state");
+    assert_eq!(rows.len(), 1, "one state per branch");
+    let row = &rows[0];
+    assert_eq!(row.get::<_, i64>(0), 1);
+    assert_eq!(row.get::<_, i64>(1), 3, "n_steps from kf_bank");
+    assert_eq!(row.get::<_, Option<f64>>(2), Some(15.5));
+    assert_eq!(row.get::<_, i32>(3), 2);
+    assert_eq!(
+        row.get::<_, f64>(4),
+        0.2,
+        "the state of the larger log_weight"
+    );
+    assert_eq!(row.get::<_, f64>(5), 2.0);
+    assert_eq!(row.get::<_, Option<f64>>(6), Some(1.0));
+    assert_eq!(row.get::<_, String>(7), "MB>Inner");
+
+    assert_eq!(
+        count(
+            &mut client,
+            "SELECT count(*) FROM pg_class WHERE relname IN \
+             ('hypotheses', 'kf_bank', 'branch_best_state', 'kf_state_v6')"
+        ),
+        0,
+        "the bank tables are gone"
+    );
+    assert_eq!(
+        count(
+            &mut client,
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_schema = 'public' AND column_name = 'kalman_gain'"
+        ),
+        0,
+        "no table keeps the Kalman gain"
+    );
+}
+
 /// Create the trajectory tables as fink-fat did before V3, in `public` and
 /// in the former swap's staging schema, each with one branch referencing
 /// observation `obs_id` — the leftovers V3 replaces.
@@ -1118,9 +1211,10 @@ fn the_v3_migration_upgrades_a_v2_database_with_data() {
         .expect("a V2 sync record");
     transaction.commit().expect("commit");
     create_pre_v3_trajectory_tables(&mut client, observations[0].id);
+    let archived_before = archived_trajectories_without_kalman_gain(&mut client);
     let kept = [
         digest(&mut client, "observations"),
-        digest(&mut client, "archived_trajectories"),
+        digest(&mut client, &archived_before),
     ];
 
     // The stream restarts on the upgraded binary: migration, then a sync.

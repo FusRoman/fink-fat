@@ -8,15 +8,13 @@ use photom::observation_dataset::{ObsDataset, observation::Observation};
 
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
-    spacetime_bucket::{
+    sky_index::{
         bucket::{BucketIndex, build_alert_bucket_index},
         healpix_binner::HealpixBinner,
     },
     topocentric_kf::{
-        branching::candidate_search::{SingleBinTimeBinner, find_candidates},
-        kalman_bank::ellipse_region_finder::radius_strategy::largest_eigenvalue_2x2,
-        lineage_filter::LineageFilter,
-        observer_state::get_observer,
+        branching::candidate_search::find_candidates, lineage_filter::LineageFilter,
+        observer_state::get_observer, search_region::largest_eigenvalue_2x2,
     },
 };
 
@@ -51,11 +49,7 @@ pub fn build_next_night_context<'obs>(
         .helio_observer_state(observer, epoch)
         .ok()?;
 
-    let bucket_index = build_alert_bucket_index(
-        next_night_obs.iter().copied(),
-        spatial_binner,
-        &SingleBinTimeBinner,
-    );
+    let bucket_index = build_alert_bucket_index(next_night_obs.iter().copied(), spatial_binner);
 
     Some(NextNightContext {
         bucket_index,
@@ -95,8 +89,7 @@ pub fn predictive_error_box(
         .search_region(
             advance_params.obs_noise.into(),
             advance_params.radius_strategy,
-        )
-        .ok()?;
+        )?;
 
     let radius_arcsec = region.radius_rad.to_degrees() * 3600.0;
     if !radius_arcsec.is_finite() {
@@ -108,7 +101,7 @@ pub fn predictive_error_box(
         filter.track_ids().to_vec(),
         &next_night.bucket_index,
         spatial_binner,
-        engine_config.kfbank_config.gate_chi2,
+        engine_config.lineage_filter.gate_chi2,
         advance_params.likelihood_threshold,
     );
 
@@ -134,11 +127,10 @@ pub const MAX_ERROR_BOX_RADIUS_ARCSEC: f64 = 1800.0;
 ///
 /// # Returns
 ///
-/// `None` when the sky covariance is unavailable (degenerate Jacobian) or
-/// not finite, or the radius exceeds [`MAX_ERROR_BOX_RADIUS_ARCSEC`]
+/// `None` when the sky covariance is not finite, or the radius exceeds [`MAX_ERROR_BOX_RADIUS_ARCSEC`]
 /// (numerically ill-conditioned, not a real uncertainty).
 pub fn error_box_radius_arcsec(filter: &LineageFilter) -> Option<f64> {
-    let covariance = filter.kf().sky_covariance().ok()?;
+    let covariance = filter.kf().sky_covariance();
     if !covariance.iter().all(|x| x.is_finite()) {
         return None;
     }

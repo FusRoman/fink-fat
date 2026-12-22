@@ -21,7 +21,7 @@ use crate::{
         prior::Population,
         track_fit::TrackFit,
     },
-    spacetime_bucket::{
+    sky_index::{
         healpix_binner::HealpixBinner,
         spatial_binner::{SpatialBinner, SpatialKey},
     },

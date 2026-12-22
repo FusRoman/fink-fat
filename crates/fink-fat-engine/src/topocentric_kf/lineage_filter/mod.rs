@@ -16,8 +16,8 @@
 //!   apparent magnitude for the photometric terms of the LLR and the
 //!   detection probability of the null branch;
 //! - the settings of the χ² gate and of the search region
-//!   ([`KFBankConfig::gate_chi2`], [`KFBankConfig::search_region_chi2`],
-//!   [`KFBankConfig::slope_parameter_g`]).
+//!   ([`LineageFilterConfig::gate_chi2`], [`LineageFilterConfig::search_region_chi2`],
+//!   [`LineageFilterConfig::slope_parameter_g`]).
 //!
 //! One cycle per visit:
 //!
@@ -29,6 +29,7 @@
 //!    candidate, and returns the predictive likelihood `N(z; μ, S)` the LLR
 //!    is scored with.
 
+pub mod from_arc;
 pub mod from_orbit;
 
 use nalgebra::{Matrix2, Vector2, Vector3};
@@ -38,18 +39,14 @@ use photom::{
 };
 
 use crate::{
-    engine_config::{kalman_context::KalmanContext, kf_bank_config::KFBankConfig},
-    error::ObservationJacobianError,
+    engine_config::{kalman_context::KalmanContext, lineage_filter_config::LineageFilterConfig},
     logging::LogTarget,
     topocentric_kf::{
         branching::detection_probability::{
             implied_absolute_magnitude, phase_correction, predicted_apparent_magnitude,
             update_running_magnitude_estimate,
         },
-        kalman_bank::ellipse_region_finder::{
-            SearchComponent, SearchRegion, radius_strategy::RadiusStrategy,
-            search_region_from_mixture,
-        },
+        search_region::{RadiusStrategy, SearchRegion, SkyGaussian},
         single_kalman::{
             KFState, KFStateSnapshot,
             propagate::PropagateError,
@@ -64,8 +61,6 @@ use crate::{
 pub enum LineageFilterEvent {
     /// The propagation to the visit's epoch failed.
     PredictionFailed { epoch: f64, error: String },
-    /// The innovation could not be computed.
-    InnovationFailed { error: String },
     /// The innovation covariance is not invertible.
     InnovationCovarianceNotInvertible,
     /// The candidate is outside the χ² gate (or its distance is not finite).
@@ -90,9 +85,6 @@ impl LineageFilterEvent {
             PredictionFailed { epoch, error } => tracing::trace!(
                 target: LineageFilterEvent::TARGET, epoch, error, "Lineage filter prediction failed"
             ),
-            InnovationFailed { error } => tracing::trace!(
-                target: LineageFilterEvent::TARGET, error, "Innovation failed"
-            ),
             InnovationCovarianceNotInvertible => tracing::trace!(
                 target: LineageFilterEvent::TARGET, "Innovation covariance not invertible"
             ),
@@ -113,7 +105,7 @@ impl LineageFilterEvent {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rejection {
     /// The candidate's squared Mahalanobis distance `d2` is above the gate
-    /// ([`KFBankConfig::gate_chi2`]), or not finite.
+    /// ([`LineageFilterConfig::gate_chi2`]), or not finite.
     Gated {
         /// Squared Mahalanobis distance of the innovation.
         d2: f64,
@@ -131,7 +123,7 @@ pub struct LineageFilter<'state_lf, 'config> {
     /// Filter state, attributable coordinates.
     kf: KFState<'state_lf>,
     /// Gate, search-region and photometric settings.
-    config: &'config KFBankConfig,
+    config: &'config LineageFilterConfig,
     /// Ids of every observation associated so far, in order.
     track_ids: Vec<ObsId>,
     /// Running mean of the absolute magnitude `H` implied by every
@@ -145,7 +137,7 @@ pub struct LineageFilter<'state_lf, 'config> {
 
 /// Owned, borrow-free snapshot of a [`LineageFilter`], for persisting a
 /// [`BranchCollection`](crate::topocentric_kf::branching::BranchCollection)
-/// across nights. The [`KalmanContext`] and the [`KFBankConfig`] are not
+/// across nights. The [`KalmanContext`] and the [`LineageFilterConfig`] are not
 /// stored: [`LineageFilter::from_snapshot`] takes them back from the caller.
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct LineageFilterSnapshot {
@@ -162,7 +154,7 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
     /// The photometry of `first` is not folded into the magnitude estimate:
     /// [`from_orbit::filter_from_orbit`] starts from the orbit's state, whose
     /// distance is only a prior until the arc's other detections refine it.
-    pub fn new(kf: KFState<'state_lf>, config: &'config KFBankConfig, first: ObsId) -> Self {
+    pub fn new(kf: KFState<'state_lf>, config: &'config LineageFilterConfig, first: ObsId) -> Self {
         Self {
             kf,
             config,
@@ -178,7 +170,7 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
     }
 
     /// The gate, search-region and photometric settings.
-    pub fn config(&self) -> &'config KFBankConfig {
+    pub fn config(&self) -> &'config LineageFilterConfig {
         self.config
     }
 
@@ -213,7 +205,7 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
     pub fn from_snapshot(
         snapshot: LineageFilterSnapshot,
         shared_ctx: &'state_lf KalmanContext,
-        config: &'config KFBankConfig,
+        config: &'config LineageFilterConfig,
     ) -> Self {
         Self {
             kf: snapshot.kf.into_kf_state(shared_ctx),
@@ -253,13 +245,10 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
     }
 
     /// Sky region where the next detection is looked for, at the filter's
-    /// current epoch (call [`Self::predict_to`] first).
-    ///
-    /// The single-component case of
-    /// [`search_region_from_mixture`]: an ellipse of innovation covariance
-    /// `S = H P Hᵀ + diag(obs_noise)` and χ² size
-    /// [`KFBankConfig::search_region_chi2`] (deliberately looser than the
-    /// update gate, see that function's docs), bounded by `radius_strategy`.
+    /// current epoch (call [`Self::predict_to`] first): the predicted
+    /// Gaussian `N(μ, S)`, `S = H P Hᵀ + diag(obs_noise)`, and a cone of χ²
+    /// size [`LineageFilterConfig::search_region_chi2`] (deliberately looser
+    /// than the update gate) bounded by `radius_strategy`.
     ///
     /// # Arguments
     ///
@@ -267,20 +256,24 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
     ///   rad².
     /// - `radius_strategy` — how the region's radius is bounded.
     ///
-    /// # Errors
+    /// # Returns
     ///
-    /// [`PropagateError`] if the sky covariance cannot be formed.
+    /// `None` when `S` is not positive definite.
     pub fn search_region(
         &self,
         obs_noise: Vector2<f64>,
         radius_strategy: RadiusStrategy,
-    ) -> Result<SearchRegion, PropagateError> {
-        search_region_from_mixture(
-            &[(1.0, self.kf.clone())],
-            obs_noise,
-            radius_strategy,
+    ) -> Option<SearchRegion> {
+        let prediction = SkyGaussian::new(
+            self.kf.state[0],
+            self.kf.state[1],
+            self.kf.sky_covariance() + Matrix2::from_diagonal(&obs_noise),
+        )?;
+        Some(SearchRegion::new(
+            prediction,
             self.config.search_region_chi2,
-        )
+            radius_strategy,
+        ))
     }
 
     /// Predictive likelihood `N(z; μ, S)` of `obs` under the filter, before
@@ -292,21 +285,27 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
     /// `0` when `S` is singular, which scores the candidate as clutter.
     pub fn predictive_likelihood(&self, obs: &Observation) -> f64 {
         let coord = obs.equ_coord();
-        self.kf
-            .sky_covariance()
-            .ok()
-            .and_then(|sky| {
-                SearchComponent::new(
-                    1.0,
-                    self.kf.state[0],
-                    self.kf.state[1],
-                    sky + observation_noise_matrix(coord),
-                    0.0,
-                )
-            })
-            .map_or(0.0, |component| {
-                component.weighted_density(coord.ra, coord.dec)
-            })
+        SkyGaussian::new(
+            self.kf.state[0],
+            self.kf.state[1],
+            self.kf.sky_covariance() + observation_noise_matrix(coord),
+        )
+        .map_or(0.0, |prediction| prediction.density(coord.ra, coord.dec))
+    }
+
+    /// Normalized innovation squared `d² = νᵀ S⁻¹ ν` of `obs` against the
+    /// filter's prediction, before any update: `ν` the sky residual, `S`
+    /// the innovation covariance of [`Self::predictive_likelihood`]. It is
+    /// the statistic the χ² gate of [`Self::branch_with`] tests; for a
+    /// consistent filter it follows χ²(2).
+    ///
+    /// The filter must already be at `obs`'s epoch ([`Self::predict_to`]).
+    ///
+    /// `None` when `S` is singular.
+    pub fn normalized_innovation_squared(&self, obs: &Observation) -> Option<f64> {
+        let (nu, s) = measurement_innovation(&self.kf, obs);
+        let s_inv = try_invert_2x2(&s)?;
+        Some((nu.transpose() * s_inv * nu)[(0, 0)])
     }
 
     /// Associate `obs` with the filter: the "observation branch" of the
@@ -326,22 +325,15 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
     /// # Errors
     ///
     /// [`Rejection::Gated`] when `obs` is outside the gate,
-    /// [`Rejection::Failed`] when the innovation or the update fails.
+    /// [`Rejection::Failed`] when the innovation covariance is singular or
+    /// the update fails.
     pub fn branch_with(&self, obs: &Observation) -> Result<(Self, f64), Rejection> {
         let likelihood = self.predictive_likelihood(obs);
 
-        let (nu, s) = measurement_innovation(&self.kf, obs).map_err(|error| {
-            LineageFilterEvent::InnovationFailed {
-                error: format!("{error:?}"),
-            }
-            .emit();
-            Rejection::Failed
-        })?;
-        let s_inv = try_invert_2x2(&s).ok_or_else(|| {
+        let d2 = self.normalized_innovation_squared(obs).ok_or_else(|| {
             LineageFilterEvent::InnovationCovarianceNotInvertible.emit();
             Rejection::Failed
         })?;
-        let d2 = (nu.transpose() * s_inv * nu)[(0, 0)];
         if !d2.is_finite() || d2 > self.config.gate_chi2 {
             LineageFilterEvent::GateRejected {
                 d2,
@@ -420,14 +412,11 @@ impl<'state_lf, 'config> LineageFilter<'state_lf, 'config> {
 /// Innovation `ν = z − h(x)` (RA wrapped into `(−π, π]`) and its covariance
 /// `S = H P Hᵀ + R`, regularized (symmetrized and eigenvalue-floored) so
 /// that f64 round-off after many updates does not gate a lineage out.
-fn measurement_innovation(
-    kf: &KFState,
-    obs: &Observation,
-) -> Result<(Vector2<f64>, Matrix2<f64>), ObservationJacobianError> {
+fn measurement_innovation(kf: &KFState, obs: &Observation) -> (Vector2<f64>, Matrix2<f64>) {
     let coord = obs.equ_coord();
     let nu = Vector2::new(wrap_angle(coord.ra - kf.state[0]), coord.dec - kf.state[1]);
-    let s = regularize_covariance_2x2(kf.sky_covariance()? + observation_noise_matrix(coord));
-    Ok((nu, s))
+    let s = regularize_covariance_2x2(kf.sky_covariance() + observation_noise_matrix(coord));
+    (nu, s)
 }
 
 /// Diagonal astrometric noise `R` of a detection, rad².

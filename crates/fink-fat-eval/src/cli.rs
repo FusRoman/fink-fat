@@ -64,25 +64,16 @@ pub struct Cli {
     #[arg(short, long, value_name = "OUTPUT_DIR")]
     pub output_result: Option<Utf8PathBuf>,
 
-    /// Path to a ground-truth topocentric-state Parquet file, used to compute
-    /// NEES/RMSE metrics against the true trajectory. If omitted, those
-    /// metrics are skipped.
+    /// Path to the ground-truth Parquet file of the simulated objects, whose
+    /// `true_a_au` / `true_q_au` columns give the orbital population of each
+    /// trajectory for the per-population metrics. If omitted, every
+    /// trajectory is of an unknown population.
     #[arg(long, value_name = "GROUND_TRUTH_FILE")]
     pub ground_truth: Option<Utf8PathBuf>,
 
-    /// Path to write a per-step metrics Parquet file (one row per Kalman
-    /// filter step across all processed trajectories).
-    #[arg(long, value_name = "STEPS_PARQUET_FILE")]
-    pub steps_parquet_out: Option<Utf8PathBuf>,
-
-    /// Path to write a per-trajectory summary metrics Parquet file.
-    #[arg(long, value_name = "SUMMARY_PARQUET_FILE")]
-    pub summary_parquet_out: Option<Utf8PathBuf>,
-
     /// Override every observation's ra_err/dec_err (arcsec) with this single
     /// uniform value, without regenerating the source Parquet file — used to
-    /// sweep candidate astrometric-noise assumptions against dataset-wide
-    /// NIS/NEES calibration.
+    /// sweep candidate astrometric-noise assumptions.
     #[arg(long, value_name = "ARCSEC")]
     pub override_obs_error_arcsec: Option<f64>,
 }

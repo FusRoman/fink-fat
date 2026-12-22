@@ -1,12 +1,12 @@
 #[cfg(target_arch = "wasm32")]
-use super::kf_replay::{HypothesisSnapshot, KfStep};
+use super::kf_replay::KfStep;
 #[cfg(target_arch = "wasm32")]
 use super::observations_table::ObservationRow;
 
 /// Explanation of the `Steps`/`Days`/`Date` selector, for the glossary
 /// popover of every lineage-page plot it drives (`trajectory_plot.rs`,
 /// `light_curve_plot.rs`, and every mini-plot in `metrics_plot.rs`/
-/// `rho_evolution_plot.rs`/`hypotheses_plot.rs`) — written once here, next
+/// `rho_evolution_plot.rs`) — written once here, next
 /// to [`XAxisUnit`] itself, so each glossary includes it rather than
 /// restating it with independently-drifting wording.
 pub(super) const X_AXIS_UNIT_CONCEPT: (&str, &str) = (
@@ -17,8 +17,8 @@ pub(super) const X_AXIS_UNIT_CONCEPT: (&str, &str) = (
 );
 
 /// Which quantity the x-axis of the replay plots represents. Shared by every
-/// mini-plot in `metrics_plot.rs`/`rho_evolution_plot.rs`/`hypotheses_plot.rs`
-/// via a single selector in `plot_tabs.rs`, so switching it redraws every
+/// mini-plot in `metrics_plot.rs`/`rho_evolution_plot.rs` via a single
+/// selector in `plot_tabs.rs`, so switching it redraws every
 /// plot consistently rather than per-tab.
 #[derive(Clone, Copy, PartialEq)]
 pub enum XAxisUnit {
@@ -79,42 +79,6 @@ pub fn x_values_for_steps(unit: XAxisUnit, replay: &[KfStep]) -> XAxisValues {
         XAxisUnit::IsoUtcDate => {
             XAxisValues::Date(replay.iter().map(|s| epoch_to_iso_utc(s.epoch)).collect())
         }
-    }
-}
-
-/// Same as [`x_values_for_steps`], but for [`HypothesisSnapshot`]s, which
-/// only carry a `step` index — the corresponding epoch is looked up in
-/// `replay` by matching `step`.
-#[cfg(target_arch = "wasm32")]
-pub fn x_values_for_hypotheses(
-    unit: XAxisUnit,
-    hypotheses: &[HypothesisSnapshot],
-    replay: &[KfStep],
-) -> XAxisValues {
-    if let XAxisUnit::ObservationIndex = unit {
-        return XAxisValues::Numeric(hypotheses.iter().map(|h| h.step as f64).collect());
-    }
-
-    let epoch_by_step: std::collections::HashMap<i32, f64> =
-        replay.iter().map(|s| (s.step, s.epoch)).collect();
-    let first_epoch = replay.first().map(|s| s.epoch).unwrap_or(0.0);
-
-    match unit {
-        XAxisUnit::ObservationIndex => unreachable!(),
-        XAxisUnit::DaysSinceFirst => XAxisValues::Numeric(
-            hypotheses
-                .iter()
-                .map(|h| epoch_by_step.get(&h.step).copied().unwrap_or(first_epoch) - first_epoch)
-                .collect(),
-        ),
-        XAxisUnit::IsoUtcDate => XAxisValues::Date(
-            hypotheses
-                .iter()
-                .map(|h| {
-                    epoch_to_iso_utc(epoch_by_step.get(&h.step).copied().unwrap_or(first_epoch))
-                })
-                .collect(),
-        ),
     }
 }
 

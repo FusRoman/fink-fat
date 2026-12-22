@@ -40,7 +40,7 @@ const READER_LOCK_TIMEOUT: &str = "100ms";
 /// `lock_timeout` (1 min), which a sync waiting for a reader would reach.
 const SYNC_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Digests of the 6 trajectory tables, by row count and content.
+/// Digests of the 3 trajectory tables, by row count and content.
 type Digests = Vec<(i64, String)>;
 
 /// `fink_fat_sync_state.sync_generation`, `0` before the first write.
@@ -163,7 +163,7 @@ fn a_sync_never_waits_for_an_open_reader() {
     }
 
     // An explorer query left open: its snapshot, and its share locks on the
-    // 6 tables, last until it ends.
+    // 3 tables, last until it ends.
     let mut reader_client = connect();
     let mut reader = snapshot_reader(&mut reader_client);
     let seen = trajectory_digests(&mut reader);

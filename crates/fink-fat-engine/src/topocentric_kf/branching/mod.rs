@@ -56,7 +56,6 @@ pub mod detection_probability;
 pub mod discovery;
 pub mod lifecycle;
 pub mod llr_score;
-pub mod merge;
 pub mod night_report;
 pub mod night_session;
 pub mod orchestrate;

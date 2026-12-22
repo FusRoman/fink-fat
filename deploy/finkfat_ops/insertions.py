@@ -27,10 +27,12 @@ PROPERTY_PREFIX = "ffat_inserted_"
 REBUILT_TABLES = frozenset(
     {
         "branches",
-        "kf_bank",
         "branch_observations",
-        "hypotheses",
         "kf_state",
+        # Dropped by migration V7, still present in databases and snapshots of
+        # an older schema, so they stay listed.
+        "kf_bank",
+        "hypotheses",
         "branch_best_state",
         "lineage_status",
         "lineage_overview",
@@ -38,7 +40,8 @@ REBUILT_TABLES = frozenset(
         "refinery_schema_history",
     }
 )
-"""Tables that a restore may lose: rebuilt every night, or bookkeeping."""
+"""Tables that a restore may lose: rebuilt every night, or bookkeeping, including those of
+an older schema."""
 
 
 def command(config: Path) -> Command:

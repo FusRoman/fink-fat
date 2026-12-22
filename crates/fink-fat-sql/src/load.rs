@@ -1,5 +1,5 @@
 //! Bulk loads: the full reload of `convert` ([`write_bulk_tables`]), its
-//! load of the 6 trajectory tables ([`load_trajectory_tables`]), and the
+//! load of the 3 trajectory tables ([`load_trajectory_tables`]), and the
 //! `COPY` of their rows it shares with the nightly sync
 //! ([`copy_trajectory_rows`]).
 
@@ -23,10 +23,10 @@ use crate::{
 
 /// Empties every table `convert` loads, in one statement: the foreign keys
 /// between them need no `CASCADE` when all are truncated together.
-const TRUNCATE_LOADED_TABLES: &str = "TRUNCATE TABLE branch_best_state, kf_state, hypotheses, \
-     branch_observations, kf_bank, branches, archived_trajectories, observations;";
+const TRUNCATE_LOADED_TABLES: &str = "TRUNCATE TABLE kf_state, branch_observations, branches, \
+     archived_trajectories, observations;";
 
-/// Loads `rows` into the 6 (empty) trajectory tables, `convert`'s bulk
+/// Loads `rows` into the 3 (empty) trajectory tables, `convert`'s bulk
 /// path.
 ///
 /// # Steps
@@ -41,7 +41,7 @@ const TRUNCATE_LOADED_TABLES: &str = "TRUNCATE TABLE branch_best_state, kf_state
 ///    ([`schema::restore_trajectory_constraints`]). This validates
 ///    `branch_observations.obs_id` against `observations`, which must
 ///    therefore already hold every referenced observation.
-/// 4. `ANALYZE` the 6 tables.
+/// 4. `ANALYZE` the 3 tables.
 ///
 /// # Arguments
 ///
@@ -68,9 +68,7 @@ pub fn load_trajectory_tables(
     Ok(())
 }
 
-/// `COPY`s `rows` into the 6 trajectory tables, parents first. Each `kf_state` row's dynamical family is
-/// classified once (in parallel) and shared by `kf_state` and
-/// `branch_best_state`.
+/// `COPY`s `rows` into the 3 trajectory tables, parents first.
 ///
 /// Leaves the tables' indexes and foreign keys alone: `convert`'s bulk load
 /// drops them around this call ([`load_trajectory_tables`]); the nightly
@@ -93,18 +91,8 @@ pub fn copy_trajectory_rows(
     pb: &ProgressBar,
 ) -> Result<(), SqlError> {
     copy::copy_branches(transaction, &rows.branches, pb)?;
-    copy::copy_kf_bank(transaction, &rows.kf_bank, pb)?;
     copy::copy_branch_observations(transaction, &rows.branch_observations, pb)?;
-    copy::copy_hypotheses(transaction, &rows.hypotheses, pb)?;
-    let classifications = copy::classify_kf_state_rows(&rows.kf_state);
-    copy::copy_kf_state(transaction, &rows.kf_state, &classifications, pb)?;
-    copy::copy_branch_best_state(
-        transaction,
-        &rows.best_state,
-        &rows.kf_state,
-        &classifications,
-        pb,
-    )?;
+    copy::copy_kf_state(transaction, &rows.kf_state, pb)?;
     Ok(())
 }
 
@@ -125,13 +113,13 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 }
 
 /// Full reload: loads `branch_collection` and `observation_rows` into the
-/// Postgres database at `database_url`, replacing whatever the 8 loaded
+/// Postgres database at `database_url`, replacing whatever the 5 loaded
 /// tables, `lineage_status` and `lineage_overview` held.
 ///
 /// # Steps
 /// 0. Migrate the persistent tables to the latest schema version
 ///    ([`schema::migrate`], its own transaction).
-/// 1. `TRUNCATE` the 8 loaded tables.
+/// 1. `TRUNCATE` the 5 loaded tables.
 /// 2. Drop `observations`' secondary index.
 /// 3. `COPY` `observations` — before the trajectory tables, so that
 ///    `branch_observations.obs_id`'s foreign key is satisfied when it is
@@ -171,8 +159,6 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 /// # Errors
 ///
 /// [`SqlError::Migration`] when step 0 fails (see [`schema::migrate`]).
-/// [`SqlError::HypothesisIdOverflow`] when a `branch_id` is too large (see
-/// [`TrajectoryRows::build_for`]).
 /// [`SqlError::Postgres`] when connecting to Postgres or any statement
 /// within the transaction fails. The transaction is never explicitly rolled
 /// back on error: dropping it without a `commit()` is enough for Postgres to
@@ -192,7 +178,7 @@ pub fn write_bulk_tables(
         .map(|r| (r.id, (r.night_id, r.mjd_tt)))
         .collect();
 
-    let trajectory_rows = TrajectoryRows::build(branch_collection, &obs_index)?;
+    let trajectory_rows = TrajectoryRows::build(branch_collection, &obs_index);
     let archived_rows = build::build_archived_rows(&branch_collection.archived);
 
     let total_rows = observation_rows.len() + trajectory_rows.len() + archived_rows.len();

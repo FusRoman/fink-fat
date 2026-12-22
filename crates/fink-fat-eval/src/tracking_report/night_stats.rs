@@ -13,12 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
-    spacetime_bucket::healpix_binner::HealpixBinner,
+    sky_index::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{Branch, BranchCollection},
 };
 
 use crate::{
     obs_truth::{ObsTrajLookup, SeedPurity},
+    stats::{MetricStats, metric_stats},
     tracking_report::{
         contamination_origin::ContaminationOriginStats,
         error_box::{
@@ -28,7 +29,6 @@ use crate::{
         gold_trajectory::GoldTrajectoryTracker,
         lineage_lifecycle::LineageTracker,
     },
-    trajectory_processing::{MetricStats, metric_stats},
 };
 
 /// Full tracking-quality digest for one night.
@@ -55,11 +55,11 @@ pub struct NightTrackingStats {
     pub n_objects_recalled_tonight: usize,
     pub n_objects_touched_tonight: usize,
     pub n_branches_pure: usize,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub recall_pct_tonight: f64,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub loose_recall_pct_tonight: f64,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub purity_pct: f64,
 
     /// Cumulative completeness: of every gold trajectory that is
@@ -70,7 +70,7 @@ pub struct NightTrackingStats {
     /// none extra).
     pub n_trackable_objects_so_far: usize,
     pub n_objects_complete_so_far: usize,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub completeness_pct_so_far: f64,
 
     /// Relaxed cumulative completeness: same purity requirement as
@@ -81,7 +81,7 @@ pub struct NightTrackingStats {
     /// along the way as long as it hasn't been contaminated by another
     /// object.
     pub n_objects_complete_relaxed_so_far: usize,
-    #[serde(with = "crate::trajectory_processing::finite_f64")]
+    #[serde(with = "crate::stats::finite_f64")]
     pub completeness_relaxed_pct_so_far: f64,
 
     /// Per-category breakdown of trackable objects'

@@ -143,16 +143,16 @@ impl DiscoveryEvent {
 /// [`EngineError::Seeding`] when the seeding fails (see
 /// [`SeedingState::close_night`]).
 #[allow(clippy::too_many_arguments)]
-pub fn seed_new_lineages<'state_lf, 'bank_config>(
+pub fn seed_new_lineages<'state_lf, 'filter_config>(
     leftovers: &[&Observation],
     night_id: Option<NightId>,
     seeding: &mut SeedingState,
     seeding_context: &SeedingContext,
     kalman_context: &'state_lf KalmanContext,
-    engine_config: &'bank_config EngineConfig,
+    engine_config: &'filter_config EngineConfig,
     ids: &mut IdCounters,
     current_step: usize,
-) -> Result<Vec<Branch<'state_lf, 'bank_config>>, EngineError> {
+) -> Result<Vec<Branch<'state_lf, 'filter_config>>, EngineError> {
     let Some(night_id) = night_id else {
         DiscoveryEvent::NoNightId.emit();
         return Ok(Vec::new());
@@ -277,7 +277,7 @@ impl<'s, 'c> LineageStarter<'_, 's, 'c> {
             &arc,
             &nights,
             self.kalman_context,
-            &self.engine_config.kfbank_config,
+            &self.engine_config.lineage_filter,
             self.prior,
         )?;
         Ok(StartedLineage {

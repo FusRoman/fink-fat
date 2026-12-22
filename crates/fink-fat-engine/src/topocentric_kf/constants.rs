@@ -5,7 +5,7 @@
 /// topocentric range `ρ` into a light-time delay `τ = ρ / c`.
 pub const C_AU_PER_DAY: f64 = 173.144_632_674_240_57;
 
-/// Sane lower bound on a hypothesis's topocentric range estimate ρ (AU),
+/// Sane lower bound on a filter's topocentric range estimate ρ (AU),
 /// used to reject covariance propagation before `jacobian_attr_to_cart`
 /// becomes numerically ill-conditioned.
 ///
@@ -16,21 +16,9 @@ pub const C_AU_PER_DAY: f64 = 173.144_632_674_240_57;
 /// orders of magnitude. Wide guard-rail, not a tight physical bound: SSOs
 /// in a typical survey's tracked population range roughly 0.5-10 AU, so
 /// `1e-4` AU is already many orders of magnitude below any real target and
-/// only ever triggers on numerically drifted hypotheses.
+/// only ever triggers on numerically drifted states.
 pub const MIN_RHO_AU: f64 = 1e-4;
 
 /// Sane upper bound on ρ (AU) — same rationale as [`MIN_RHO_AU`], the other
 /// side of the same ill-conditioning mechanism.
 pub const MAX_RHO_AU: f64 = 1e6;
-
-/// Ceiling on `det(S)` (rad⁴) before taking its logarithm — mirrors
-/// `llr_score::MAX_LIKELIHOOD`'s rationale: an extreme determinant
-/// (from a near-singular/ill-conditioned innovation covariance, e.g. a
-/// long-surviving lineage's drifting range estimate — see
-/// `single_kalman::propagate::PropagateError::IllConditionedRange`) must
-/// not produce an unbounded `log_weight`, which would otherwise corrupt
-/// downstream `KFBank::effective_sample_size()`. `1e20` rad⁴ is already
-/// many orders of magnitude above a healthy covariance (~1e-18 rad⁴ at
-/// arcsec scale), so this only ever engages on already-pathological
-/// hypotheses.
-pub const MAX_INNOVATION_DET: f64 = 1e20;

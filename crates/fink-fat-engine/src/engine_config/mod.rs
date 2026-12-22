@@ -14,8 +14,8 @@
 //!    deliberately no separate "Rust defaults" source merged in ahead of the
 //!    YAML file — see that function's doc for why (short version: `config`
 //!    merges nested tables key-by-key, which breaks overriding
-//!    externally-tagged enum fields like `kfbank_config.cap_schedule` to a
-//!    different variant than the default).
+//!    externally-tagged enum fields like `advance_params.radius_strategy` to
+//!    a different variant than the default).
 //! 2. **Deserialize** — every nested section uses `#[serde(default,
 //!    deny_unknown_fields)]` so missing keys fall back to Rust defaults
 //!    (purely at the serde level, independent of `config`'s own source
@@ -30,26 +30,23 @@
 //! Submodules
 //! ----------
 //! - [`kalman_context`] / [`single_kalman_config`]: shared ephemeris state
-//!   and per-hypothesis Kalman filter tuning.
-//! - [`kf_bank_config`] / [`hypothesis_cap`]: hypothesis-bank pruning/merging
-//!   and the live-hypothesis-count decay schedule.
-//! - [`grid_population`]: the `(ρ, ρ̇)` admissible-region seeding grid and
-//!   its dynamical population priors.
-//! - [`night_advance_params`]: tuning for advancing all banks by one night.
+//!   and Kalman propagation/update tuning.
+//! - [`lineage_filter_config`]: gate, search-region and photometric settings
+//!   of the lineage filters.
+//! - [`night_advance_params`]: tuning for advancing every lineage by one
+//!   night.
 //! - [`lifecycle_config`]: which lineages are protected (moved to the trash
 //!   instead of being dropped when stale).
 //! - [`log_level`]: the engine's tracing verbosity setting.
 //! - [`error`]: the error types returned by the load/validate pipeline.
 //! - [`units`]: human-friendly YAML unit parsing shared by the fields above
-//!   (e.g. `"35 arcmin/day"`, `"86.4 min"`, `"0.02 au"`) — see that module's
+//!   (e.g. `"35 arcmin/day"`, `"86.4 min"`, `"0.02 au/day"`) — see that module's
 //!   doc for the full list of supported quantities and unit tokens.
 
 pub mod error;
-pub mod grid_population;
-pub mod hypothesis_cap;
 pub mod kalman_context;
-pub mod kf_bank_config;
 pub mod lifecycle_config;
+pub mod lineage_filter_config;
 pub mod log_level;
 pub mod main_config;
 pub mod night_advance_params;

@@ -8,10 +8,12 @@ use dioxus::prelude::*;
 use super::x_axis::X_AXIS_UNIT_CONCEPT;
 
 /// A short description of the tab, shown above the glossary.
-pub(super) const PLOT_DESCRIPTION: &str = "How consistently the single (MAP) Kalman filter's \
+pub(super) const PLOT_DESCRIPTION: &str = "How consistently the lineage's Kalman filter \
     predictions matched each real observation as they were absorbed, one point per observation: \
-    a statistical goodness-of-fit (χ²), a physical distance (angular separation), and a running \
-    evidence score (log-likelihood).";
+    a statistical goodness-of-fit (χ²), a physical distance (angular separation, next to the \
+    search-region radius), and a running evidence score (log-likelihood). The filter is started \
+    from a Gauss orbit fitted to the lineage's first three nights, as the seeding does; the \
+    replay begins with the first observation after them.";
 
 /// Core plot-reading concepts, shown before the glossary. The χ² gate value
 /// is asserted against `metrics_plot::CHI2_GATE_95` by a test, so this text
@@ -20,15 +22,15 @@ pub(super) const CONCEPTS: &[(&str, &str)] = &[
     (
         "χ² (NIS)",
         "Normalized Innovation Squared: how far the observation fell from the filter's \
-         prediction, in units of the predicted uncertainty (2 degrees of freedom, since a sky \
+         prediction, before the filter absorbed it, in units of the predicted uncertainty (2 degrees of freedom, since a sky \
          position has 2 components). Low and roughly constant is a healthy fit.",
     ),
     (
         "Covariance-inflation threshold (dashed line)",
         "Set at 5.991 (the 95% χ² value for 2 d.o.f.). When the smoothed χ² crosses it, the \
-         single filter inflates its own covariance to stay consistent with the data — this is \
-         *not* the multi-hypothesis bank's discard gate (a separate, much looser threshold used \
-         only on the Hypothesis bank tab).",
+         filter inflates its own covariance to stay consistent with the data — this is *not* \
+         the association gate, a separate and much looser threshold above which an observation \
+         is not linked to the lineage at all.",
     ),
     (
         "Separation",
@@ -37,9 +39,15 @@ pub(super) const CONCEPTS: &[(&str, &str)] = &[
          statistical one.",
     ),
     (
+        "Search-region radius (dashed line)",
+        "Radius (arcsec) of the sky region the candidate search queried around the prediction \
+         before this observation: a separation above it means the production search would not \
+         have looked that far.",
+    ),
+    (
         "Cumulative log-likelihood",
-        "Running sum of the single-hypothesis Gaussian log-likelihood of each observation's \
-         innovation. A proxy for the production Cumulative LLR score (which additionally scores \
+        "Running sum of the log predictive likelihood of each observation under the filter's \
+         prediction. A proxy for the production Cumulative LLR score (which additionally scores \
          against a clutter background and photometry) — useful for spotting which observations \
          drove the fit, not a reproduction of the stored value.",
     ),

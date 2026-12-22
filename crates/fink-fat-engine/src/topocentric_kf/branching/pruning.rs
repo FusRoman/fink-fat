@@ -91,10 +91,10 @@ impl PruningEvent {
 ///
 /// # Returns
 /// The surviving branches.
-pub fn cap_top_b_per_lineage<'state_lf, 'bank_config>(
-    branches: Vec<Branch<'state_lf, 'bank_config>>,
+pub fn cap_top_b_per_lineage<'state_lf, 'filter_config>(
+    branches: Vec<Branch<'state_lf, 'filter_config>>,
     cap: usize,
-) -> Vec<Branch<'state_lf, 'bank_config>> {
+) -> Vec<Branch<'state_lf, 'filter_config>> {
     let n_before = branches.len();
     let by_lineage = group_in_first_seen_order(branches, |branch| branch.lineage_id);
     let n_lineages = by_lineage.len();
@@ -141,11 +141,11 @@ pub fn cap_top_b_per_lineage<'state_lf, 'bank_config>(
 /// Surviving branches: one per `(lineage_id, ancestor_at_scan_horizon)`
 /// group, with the horizon rolled forward for groups that reached the
 /// window.
-pub fn apply_n_scan_pruning<'state_lf, 'bank_config>(
-    branches: Vec<Branch<'state_lf, 'bank_config>>,
+pub fn apply_n_scan_pruning<'state_lf, 'filter_config>(
+    branches: Vec<Branch<'state_lf, 'filter_config>>,
     n_scan: usize,
     current_step: usize,
-) -> Vec<Branch<'state_lf, 'bank_config>> {
+) -> Vec<Branch<'state_lf, 'filter_config>> {
     let n_before = branches.len();
     let by_horizon_node = group_in_first_seen_order(branches, |branch| {
         (branch.lineage_id, branch.ancestor_at_scan_horizon)
@@ -240,14 +240,14 @@ pub fn stale_reason(
 }
 
 /// What [`purge_stale_lineages`] did with the night's branches.
-pub struct StalePurge<'state_lf, 'bank_config> {
+pub struct StalePurge<'state_lf, 'filter_config> {
     /// Branches still propagated.
-    pub survivors: Vec<Branch<'state_lf, 'bank_config>>,
+    pub survivors: Vec<Branch<'state_lf, 'filter_config>>,
     /// Reconstructions of the stale seeds and young lineages credible enough
     /// to keep.
     pub archived: Vec<ArchivedTrajectory>,
     /// The stale protected lineages, moved to the trash.
-    pub trashed: Vec<TrashedLineage<'state_lf, 'bank_config>>,
+    pub trashed: Vec<TrashedLineage<'state_lf, 'filter_config>>,
 }
 
 /// Stop propagating every lineage whose freshest branch hasn't consumed a
@@ -310,12 +310,12 @@ pub struct StalePurge<'state_lf, 'bank_config> {
 /// The [`StalePurge`]: the branches still propagated (every branch of a
 /// lineage not stale, unchanged), the archived reconstructions and the
 /// trashed lineages.
-pub fn purge_stale_lineages<'state_lf, 'bank_config>(
-    branches: Vec<Branch<'state_lf, 'bank_config>>,
+pub fn purge_stale_lineages<'state_lf, 'filter_config>(
+    branches: Vec<Branch<'state_lf, 'filter_config>>,
     params: &NightAdvanceParams,
     lifecycle: &LifecycleConfig,
     now: LifecycleMark,
-) -> StalePurge<'state_lf, 'bank_config> {
+) -> StalePurge<'state_lf, 'filter_config> {
     let max_lifetime_nights = params.max_lineage_lifetime_nights;
     let hard_stale_nights = params.hard_stale_nights;
     let current_step = now.step;
@@ -470,9 +470,9 @@ where
 /// Pick the branch with the highest `cumulative_llr` from a non-empty
 /// group, the first on a tie: N-scan's own choice of a scan node's survivor
 /// (a lineage's representative follows [`take_best_branch`] instead).
-fn best_by_cumulative_llr<'state_lf, 'bank_config>(
-    branches: Vec<Branch<'state_lf, 'bank_config>>,
-) -> Branch<'state_lf, 'bank_config> {
+fn best_by_cumulative_llr<'state_lf, 'filter_config>(
+    branches: Vec<Branch<'state_lf, 'filter_config>>,
+) -> Branch<'state_lf, 'filter_config> {
     branches
         .into_iter()
         .reduce(|best, candidate| {

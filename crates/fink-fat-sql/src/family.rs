@@ -1,6 +1,6 @@
 //! Dynamical-family classification of an orbit, stored in the
 //! `dynamic_family` / `semi_major_axis` / `eccentricity` columns of
-//! `kf_state`, `branch_best_state` and `archived_trajectories`.
+//! `kf_state` and `archived_trajectories`.
 //!
 //! Pure functions only: [`DynamicalFamily::classify`] from `(a, e)`, and
 //! [`classify_from_attributable_state`] from a topocentric attributable

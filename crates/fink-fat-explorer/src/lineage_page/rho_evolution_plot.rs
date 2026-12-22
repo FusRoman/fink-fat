@@ -2,28 +2,22 @@ use dioxus::prelude::*;
 
 #[cfg(target_arch = "wasm32")]
 use plotly::{
-    common::{ErrorData, ErrorType, Marker, Mode, Title},
+    common::{Fill, HoverInfo, Line, Marker, Mode, Title},
     layout::{Axis, AxisType, Layout, Margin},
     Plot, Scatter,
 };
 
-use super::kf_replay::{HypothesisSnapshot, KfStep};
+use super::kf_replay::KfStep;
 use super::rho_evolution_plot_glossary::RhoEvolutionPlotGlossary;
 use super::x_axis::XAxisUnit;
 #[cfg(target_arch = "wasm32")]
-use super::x_axis::{x_values_for_hypotheses, x_values_for_steps, XAxisValues};
+use super::x_axis::{x_values_for_steps, XAxisValues};
 
 /// Evolution of the posterior topocentric range ρ and range-rate ρ̇ of the
-/// MAP hypothesis as real observations are absorbed, each with its own 1σ
-/// error bar from the filter's posterior covariance — plus a scatter of
-/// *every* surviving hypothesis's pre-update (ρ, ρ̇), to see the range
-/// ambiguity collapse over time rather than only its final winner.
+/// lineage filter as real observations are absorbed, each drawn as a curve
+/// inside its ±1σ band from the filter's posterior covariance.
 #[component]
-pub fn RhoEvolutionPlot(
-    replay: Vec<KfStep>,
-    hypotheses: Vec<HypothesisSnapshot>,
-    x_axis_unit: XAxisUnit,
-) -> Element {
+pub fn RhoEvolutionPlot(replay: Vec<KfStep>, x_axis_unit: XAxisUnit) -> Element {
     rsx! {
         div { class: "card bg-base-100 shadow-sm flex-1",
             div { class: "card-body gap-4",
@@ -31,270 +25,134 @@ pub fn RhoEvolutionPlot(
                     h2 { class: "card-title", "ρ / ρ̇ evolution" }
                     RhoEvolutionPlotGlossary {}
                 }
-                RhoPlot { replay: replay.clone(), x_axis_unit }
-                RhoDotPlot { replay: replay.clone(), x_axis_unit }
-                HypothesisRhoScatterPlot { hypotheses, replay, x_axis_unit }
-            }
-        }
-    }
-}
-
-#[component]
-fn RhoPlot(replay: Vec<KfStep>, x_axis_unit: XAxisUnit) -> Element {
-    let mut is_mounted = use_signal(|| false);
-    #[cfg(target_arch = "wasm32")]
-    let mut drawn = use_signal(|| false);
-
-    use_effect(use_reactive!(|(replay, x_axis_unit)| {
-        // Drawn client-side only: the server build merely subscribes to the
-        // same reactive inputs.
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (replay, x_axis_unit);
-        #[cfg(target_arch = "wasm32")]
-        {
-            if !is_mounted() {
-                return;
-            }
-
-            let rho: Vec<f64> = replay.iter().map(|s| s.posterior_rho_au).collect();
-            let sigma_rho: Vec<f64> = replay.iter().map(|s| s.sigma_rho_au).collect();
-
-            let mut plot = Plot::new();
-            let mut x_axis = Axis::new().title(Title::from(x_axis_unit.axis_title()));
-            let trace_x = x_values_for_steps(x_axis_unit, &replay);
-            if let XAxisValues::Date(_) = trace_x {
-                x_axis = x_axis.type_(AxisType::Date);
-            }
-            match trace_x {
-                XAxisValues::Numeric(x) => plot.add_trace(
-                    Scatter::new(x, rho)
-                        .name("ρ (posterior)")
-                        .mode(Mode::LinesMarkers)
-                        .marker(Marker::new().color("#8d2dd2"))
-                        .error_y(
-                            ErrorData::new(ErrorType::Data)
-                                .array(sigma_rho)
-                                .symmetric(true),
-                        ),
-                ),
-                XAxisValues::Date(x) => plot.add_trace(
-                    Scatter::new(x, rho)
-                        .name("ρ (posterior)")
-                        .mode(Mode::LinesMarkers)
-                        .marker(Marker::new().color("#8d2dd2"))
-                        .error_y(
-                            ErrorData::new(ErrorType::Data)
-                                .array(sigma_rho)
-                                .symmetric(true),
-                        ),
-                ),
-            }
-
-            let layout = Layout::new()
-                .height(200)
-                .margin(Margin::new().top(10).right(10).bottom(30))
-                .x_axis(x_axis)
-                .y_axis(Axis::new().title(Title::from("ρ (AU)")));
-            plot.set_layout(layout);
-
-            spawn(async move {
-                if *drawn.peek() {
-                    plotly::bindings::react("lineage-rho-plot", &plot).await;
-                } else {
-                    plotly::bindings::new_plot("lineage-rho-plot", &plot).await;
-                    drawn.set(true);
+                RangeComponentPlot {
+                    replay: replay.clone(),
+                    x_axis_unit,
+                    component: RangeComponent::Rho,
                 }
-            });
-        }
-    }));
-
-    rsx! {
-        div {
-            id: "lineage-rho-plot",
-            style: "width: 100%;",
-            onmounted: move |_| is_mounted.set(true),
+                RangeComponentPlot { replay, x_axis_unit, component: RangeComponent::RhoDot }
+            }
         }
     }
 }
 
-#[component]
-fn RhoDotPlot(replay: Vec<KfStep>, x_axis_unit: XAxisUnit) -> Element {
-    let mut is_mounted = use_signal(|| false);
+/// Which range component of the posterior state a [`RangeComponentPlot`]
+/// draws. Carries every per-component constant (values, colours, titles,
+/// element id) so both plots share one drawing routine.
+#[derive(Clone, Copy, PartialEq)]
+enum RangeComponent {
+    /// Topocentric range ρ, in AU.
+    Rho,
+    /// Topocentric range-rate ρ̇, in AU/day.
+    RhoDot,
+}
+
+impl RangeComponent {
+    /// The id of the `div` the plot is drawn into.
+    fn element_id(self) -> &'static str {
+        match self {
+            RangeComponent::Rho => "lineage-rho-plot",
+            RangeComponent::RhoDot => "lineage-rho-dot-plot",
+        }
+    }
+
+    /// The posterior value and its 1σ uncertainty at one replay step.
     #[cfg(target_arch = "wasm32")]
-    let mut drawn = use_signal(|| false);
-
-    use_effect(use_reactive!(|(replay, x_axis_unit)| {
-        // Drawn client-side only: the server build merely subscribes to the
-        // same reactive inputs.
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (replay, x_axis_unit);
-        #[cfg(target_arch = "wasm32")]
-        {
-            if !is_mounted() {
-                return;
-            }
-
-            let rho_dot: Vec<f64> = replay
-                .iter()
-                .map(|s| s.posterior_rho_dot_au_per_day)
-                .collect();
-            let sigma_rho_dot: Vec<f64> =
-                replay.iter().map(|s| s.sigma_rho_dot_au_per_day).collect();
-
-            let mut plot = Plot::new();
-            let mut x_axis = Axis::new().title(Title::from(x_axis_unit.axis_title()));
-            let trace_x = x_values_for_steps(x_axis_unit, &replay);
-            if let XAxisValues::Date(_) = trace_x {
-                x_axis = x_axis.type_(AxisType::Date);
-            }
-            match trace_x {
-                XAxisValues::Numeric(x) => plot.add_trace(
-                    Scatter::new(x, rho_dot)
-                        .name("ρ̇ (posterior)")
-                        .mode(Mode::LinesMarkers)
-                        .marker(Marker::new().color("#d2642d"))
-                        .error_y(
-                            ErrorData::new(ErrorType::Data)
-                                .array(sigma_rho_dot)
-                                .symmetric(true),
-                        ),
-                ),
-                XAxisValues::Date(x) => plot.add_trace(
-                    Scatter::new(x, rho_dot)
-                        .name("ρ̇ (posterior)")
-                        .mode(Mode::LinesMarkers)
-                        .marker(Marker::new().color("#d2642d"))
-                        .error_y(
-                            ErrorData::new(ErrorType::Data)
-                                .array(sigma_rho_dot)
-                                .symmetric(true),
-                        ),
-                ),
-            }
-
-            let layout = Layout::new()
-                .height(200)
-                .margin(Margin::new().top(10).right(10).bottom(30))
-                .x_axis(x_axis)
-                .y_axis(Axis::new().title(Title::from("ρ̇ (AU/day)")));
-            plot.set_layout(layout);
-
-            spawn(async move {
-                if *drawn.peek() {
-                    plotly::bindings::react("lineage-rho-dot-plot", &plot).await;
-                } else {
-                    plotly::bindings::new_plot("lineage-rho-dot-plot", &plot).await;
-                    drawn.set(true);
-                }
-            });
+    fn value_and_sigma(self, step: &KfStep) -> (f64, f64) {
+        match self {
+            RangeComponent::Rho => (step.posterior_rho_au, step.sigma_rho_au),
+            RangeComponent::RhoDot => (
+                step.posterior_rho_dot_au_per_day,
+                step.sigma_rho_dot_au_per_day,
+            ),
         }
-    }));
+    }
 
-    rsx! {
-        div {
-            id: "lineage-rho-dot-plot",
-            style: "width: 100%;",
-            onmounted: move |_| is_mounted.set(true),
+    /// The legend name of the central curve.
+    #[cfg(target_arch = "wasm32")]
+    fn trace_name(self) -> &'static str {
+        match self {
+            RangeComponent::Rho => "ρ (posterior)",
+            RangeComponent::RhoDot => "ρ̇ (posterior)",
+        }
+    }
+
+    /// The y-axis title, with its unit.
+    #[cfg(target_arch = "wasm32")]
+    fn y_axis_title(self) -> &'static str {
+        match self {
+            RangeComponent::Rho => "ρ (AU)",
+            RangeComponent::RhoDot => "ρ̇ (AU/day)",
+        }
+    }
+
+    /// The colour of the central curve.
+    #[cfg(target_arch = "wasm32")]
+    fn line_color(self) -> &'static str {
+        match self {
+            RangeComponent::Rho => "#8d2dd2",
+            RangeComponent::RhoDot => "#d2642d",
+        }
+    }
+
+    /// The translucent fill of the ±1σ band, the line colour at low alpha.
+    #[cfg(target_arch = "wasm32")]
+    fn band_color(self) -> &'static str {
+        match self {
+            RangeComponent::Rho => "rgba(141, 45, 210, 0.2)",
+            RangeComponent::RhoDot => "rgba(210, 100, 45, 0.2)",
         }
     }
 }
 
-/// Scatter of every surviving hypothesis's pre-update (ρ, ρ̇) at each replay
-/// step — shows the range/range-rate ambiguity narrowing over time, rather
-/// than only the MAP hypothesis [`RhoPlot`]/[`RhoDotPlot`] already track.
+/// One range component of the posterior state against the shared x-axis:
+/// its value as a line with markers, inside a shaded ±1σ band.
 #[component]
-fn HypothesisRhoScatterPlot(
-    hypotheses: Vec<HypothesisSnapshot>,
+fn RangeComponentPlot(
     replay: Vec<KfStep>,
     x_axis_unit: XAxisUnit,
+    component: RangeComponent,
 ) -> Element {
     let mut is_mounted = use_signal(|| false);
     #[cfg(target_arch = "wasm32")]
     let mut drawn = use_signal(|| false);
 
-    use_effect(use_reactive!(|(hypotheses, replay, x_axis_unit)| {
+    use_effect(use_reactive!(|(replay, x_axis_unit, component)| {
         // Drawn client-side only: the server build merely subscribes to the
         // same reactive inputs.
         #[cfg(not(target_arch = "wasm32"))]
-        let _ = (hypotheses, replay, x_axis_unit);
+        let _ = (replay, x_axis_unit, component);
         #[cfg(target_arch = "wasm32")]
         {
             if !is_mounted() {
                 return;
             }
 
-            let rho: Vec<f64> = hypotheses.iter().map(|h| h.rho_au).collect();
-            let rho_dot: Vec<f64> = hypotheses.iter().map(|h| h.rho_dot_au_per_day).collect();
-
-            let axis_title = Title::from(x_axis_unit.axis_title());
-            let trace_x = x_values_for_hypotheses(x_axis_unit, &hypotheses, &replay);
-            let is_date = matches!(trace_x, XAxisValues::Date(_));
-
-            let mut rho_plot = Plot::new();
-            let mut rho_dot_plot = Plot::new();
-            match trace_x {
-                XAxisValues::Numeric(x) => {
-                    rho_plot.add_trace(
-                        Scatter::new(x.clone(), rho)
-                            .name("hypotheses")
-                            .mode(Mode::Markers)
-                            .marker(Marker::new().color("#8d2dd2").opacity(0.35).size(5)),
-                    );
-                    rho_dot_plot.add_trace(
-                        Scatter::new(x, rho_dot)
-                            .name("hypotheses")
-                            .mode(Mode::Markers)
-                            .marker(Marker::new().color("#d2642d").opacity(0.35).size(5)),
-                    );
-                }
+            let mut plot = Plot::new();
+            let mut x_axis = Axis::new().title(Title::from(x_axis_unit.axis_title()));
+            match x_values_for_steps(x_axis_unit, &replay) {
+                XAxisValues::Numeric(x) => add_band_traces(&mut plot, x, &replay, component),
                 XAxisValues::Date(x) => {
-                    rho_plot.add_trace(
-                        Scatter::new(x.clone(), rho)
-                            .name("hypotheses")
-                            .mode(Mode::Markers)
-                            .marker(Marker::new().color("#8d2dd2").opacity(0.35).size(5)),
-                    );
-                    rho_dot_plot.add_trace(
-                        Scatter::new(x, rho_dot)
-                            .name("hypotheses")
-                            .mode(Mode::Markers)
-                            .marker(Marker::new().color("#d2642d").opacity(0.35).size(5)),
-                    );
+                    x_axis = x_axis.type_(AxisType::Date);
+                    add_band_traces(&mut plot, x, &replay, component);
                 }
             }
 
-            let mut rho_x_axis = Axis::new().title(axis_title.clone());
-            let mut rho_dot_x_axis = Axis::new().title(axis_title);
-            if is_date {
-                rho_x_axis = rho_x_axis.type_(AxisType::Date);
-                rho_dot_x_axis = rho_dot_x_axis.type_(AxisType::Date);
-            }
-
-            rho_plot.set_layout(
+            plot.set_layout(
                 Layout::new()
                     .height(200)
                     .margin(Margin::new().top(10).right(10).bottom(30))
                     .show_legend(false)
-                    .x_axis(rho_x_axis)
-                    .y_axis(Axis::new().title(Title::from("ρ, all hypotheses (AU)"))),
-            );
-            rho_dot_plot.set_layout(
-                Layout::new()
-                    .height(200)
-                    .margin(Margin::new().top(10).right(10).bottom(30))
-                    .show_legend(false)
-                    .x_axis(rho_dot_x_axis)
-                    .y_axis(Axis::new().title(Title::from("ρ̇, all hypotheses (AU/day)"))),
+                    .x_axis(x_axis)
+                    .y_axis(Axis::new().title(Title::from(component.y_axis_title()))),
             );
 
+            let element_id = component.element_id();
             spawn(async move {
                 if *drawn.peek() {
-                    plotly::bindings::react("lineage-hypothesis-rho-plot", &rho_plot).await;
-                    plotly::bindings::react("lineage-hypothesis-rho-dot-plot", &rho_dot_plot).await;
+                    plotly::bindings::react(element_id, &plot).await;
                 } else {
-                    plotly::bindings::new_plot("lineage-hypothesis-rho-plot", &rho_plot).await;
-                    plotly::bindings::new_plot("lineage-hypothesis-rho-dot-plot", &rho_dot_plot)
-                        .await;
+                    plotly::bindings::new_plot(element_id, &plot).await;
                     drawn.set(true);
                 }
             });
@@ -303,10 +161,47 @@ fn HypothesisRhoScatterPlot(
 
     rsx! {
         div {
-            id: "lineage-hypothesis-rho-plot",
+            id: component.element_id(),
             style: "width: 100%;",
             onmounted: move |_| is_mounted.set(true),
         }
-        div { id: "lineage-hypothesis-rho-dot-plot", style: "width: 100%;" }
     }
+}
+
+/// Adds to `plot` the three traces of a value-with-band curve: the lower
+/// bound (an invisible line), the upper bound (filled down to the lower
+/// bound, which draws the band) and the central value on top.
+#[cfg(target_arch = "wasm32")]
+fn add_band_traces<X>(plot: &mut Plot, x: Vec<X>, replay: &[KfStep], component: RangeComponent)
+where
+    X: serde::Serialize + Clone + 'static,
+{
+    let (values, sigmas): (Vec<f64>, Vec<f64>) = replay
+        .iter()
+        .map(|step| component.value_and_sigma(step))
+        .unzip();
+    let lower: Vec<f64> = values.iter().zip(&sigmas).map(|(v, s)| v - s).collect();
+    let upper: Vec<f64> = values.iter().zip(&sigmas).map(|(v, s)| v + s).collect();
+
+    plot.add_trace(
+        Scatter::new(x.clone(), lower)
+            .mode(Mode::Lines)
+            .line(Line::new().width(0.0))
+            .hover_info(HoverInfo::Skip),
+    );
+    plot.add_trace(
+        Scatter::new(x.clone(), upper)
+            .mode(Mode::Lines)
+            .line(Line::new().width(0.0))
+            .fill(Fill::ToNextY)
+            .fill_color(component.band_color())
+            .hover_info(HoverInfo::Skip),
+    );
+    plot.add_trace(
+        Scatter::new(x, values)
+            .name(component.trace_name())
+            .mode(Mode::LinesMarkers)
+            .marker(Marker::new().color(component.line_color()))
+            .line(Line::new().color(component.line_color())),
+    );
 }

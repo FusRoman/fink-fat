@@ -185,19 +185,8 @@ RISKS = (
     ),
     Risk(
         ENGINE_FILE,
-        ("kfbank_config.slope_parameter_g",),
+        ("lineage_filter.slope_parameter_g",),
         "the absolute magnitudes saved with the live lineages used the previous value",
-    ),
-    Risk(
-        ENGINE_FILE,
-        (
-            "kfbank_config.cap_schedule",
-            "kfbank_config.weight_floor",
-            "kfbank_config.min_hypotheses",
-            "kfbank_config.merge_position_au",
-            "kfbank_config.likelihood_window",
-        ),
-        "applies to every live lineage: hypotheses it prunes cannot be recovered",
     ),
     Risk(
         ENGINE_FILE,
@@ -230,8 +219,8 @@ RISKS = (
     ),
     Risk(STREAM_FILE, ("database",), "changes whether or how Postgres is fed"),
 )
-"""Risky parameters. The binning ones (``healpix_depth``, ``time_binner_width``) are not: the
-bins are rebuilt every night and never saved."""
+"""Risky parameters. The binning one (``healpix_depth``) is not: the sky index is rebuilt
+every night and never saved."""
 
 
 def flatten(data: Any, prefix: str = "") -> dict[str, Any]:

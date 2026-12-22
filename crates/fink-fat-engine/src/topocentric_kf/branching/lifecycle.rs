@@ -48,7 +48,7 @@ use crate::engine_config::lifecycle_config::LifecycleConfig;
 use crate::topocentric_kf::branching::branch::{Branch, BranchSnapshot};
 use crate::topocentric_kf::branching::branch_id::BranchId;
 use crate::{
-    engine_config::{kalman_context::KalmanContext, kf_bank_config::KFBankConfig},
+    engine_config::{kalman_context::KalmanContext, lineage_filter_config::LineageFilterConfig},
     topocentric_kf::branching::pruning::StaleReason,
 };
 
@@ -128,10 +128,10 @@ pub fn classify_lineage(
 /// whole until an admin deletes or reactivates it (see the
 /// [module doc](self#the-trash)).
 #[derive(Clone)]
-pub struct TrashedLineage<'state_lf, 'bank_config> {
+pub struct TrashedLineage<'state_lf, 'filter_config> {
     /// The lineage's best protected branch at trashing time, filter included:
     /// a reactivation resumes tracking from it.
-    pub branch: Branch<'state_lf, 'bank_config>,
+    pub branch: Branch<'state_lf, 'filter_config>,
     /// When the lineage was trashed.
     pub trashed_at: LifecycleMark,
     /// Why the engine judged it stale.
@@ -149,7 +149,7 @@ pub struct TrashedLineageSnapshot {
     pub reason: StaleReason,
 }
 
-impl<'state_lf, 'bank_config> TrashedLineage<'state_lf, 'bank_config> {
+impl<'state_lf, 'filter_config> TrashedLineage<'state_lf, 'filter_config> {
     /// Convert to an owned snapshot (see [`Branch::to_snapshot`]).
     pub fn to_snapshot(&self) -> TrashedLineageSnapshot {
         TrashedLineageSnapshot {
@@ -164,7 +164,7 @@ impl<'state_lf, 'bank_config> TrashedLineage<'state_lf, 'bank_config> {
     pub fn from_snapshot(
         snapshot: TrashedLineageSnapshot,
         shared_ctx: &'state_lf KalmanContext,
-        config: &'bank_config KFBankConfig,
+        config: &'filter_config LineageFilterConfig,
     ) -> Self {
         Self {
             branch: Branch::from_snapshot(snapshot.branch, shared_ctx, config),

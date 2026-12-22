@@ -1,7 +1,6 @@
 use dioxus::prelude::*;
 
-use super::hypotheses_plot::HypothesesPlot;
-use super::kf_replay::{HypothesisSnapshot, KfStep};
+use super::kf_replay::KfStep;
 use super::metrics_plot::MetricsPlot;
 use super::rho_evolution_plot::RhoEvolutionPlot;
 use super::x_axis::XAxisUnit;
@@ -10,7 +9,6 @@ use super::x_axis::XAxisUnit;
 enum Tab {
     FilterMetrics,
     Rho,
-    Hypotheses,
 }
 
 impl Tab {
@@ -18,18 +16,17 @@ impl Tab {
         match self {
             Tab::FilterMetrics => "Filter metrics",
             Tab::Rho => "ρ / ρ̇",
-            Tab::Hypotheses => "Hypotheses",
         }
     }
 }
 
-const ALL_TABS: [Tab; 3] = [Tab::FilterMetrics, Tab::Rho, Tab::Hypotheses];
+const ALL_TABS: [Tab; 2] = [Tab::FilterMetrics, Tab::Rho];
 
 /// One plot group visible at a time behind a tab bar — the replay produces
-/// more plots (filter-consistency metrics, ρ/ρ̇ evolution, hypothesis-bank
-/// diagnostics) than are useful to show all at once.
+/// more plots (filter-consistency metrics, ρ/ρ̇ evolution) than are useful
+/// to show all at once.
 #[component]
-pub fn PlotTabs(replay: Vec<KfStep>, hypotheses: Vec<HypothesisSnapshot>) -> Element {
+pub fn PlotTabs(replay: Vec<KfStep>) -> Element {
     let mut active = use_signal(|| Tab::FilterMetrics);
     let mut x_axis_unit = use_signal(|| XAxisUnit::ObservationIndex);
 
@@ -65,10 +62,7 @@ pub fn PlotTabs(replay: Vec<KfStep>, hypotheses: Vec<HypothesisSnapshot>) -> Ele
                     MetricsPlot { replay, x_axis_unit: x_axis_unit() }
                 },
                 Tab::Rho => rsx! {
-                    RhoEvolutionPlot { replay, hypotheses, x_axis_unit: x_axis_unit() }
-                },
-                Tab::Hypotheses => rsx! {
-                    HypothesesPlot { replay, x_axis_unit: x_axis_unit() }
+                    RhoEvolutionPlot { replay, x_axis_unit: x_axis_unit() }
                 },
             }
         }

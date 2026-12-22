@@ -118,7 +118,7 @@ its source of truth:
 | --- | --- | --- |
 | accepted alerts → `observations` | every batch | queued in `sql_outbox.v2.rkyvlog` (fsynced before the batch is acknowledged), then inserted idempotently when Postgres is reachable |
 | archived trajectories → `archived_trajectories` | every night close | same queue |
-| live and trashed branches → the 6 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands`, the night's report → `night_summary` / `night_lineage_updates`, best branch per lineage → `lineage_overview` | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README); the night reports wait in the snapshot until a sync writes them |
+| live and trashed branches → the 3 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands`, the night's report → `night_summary` / `night_lineage_updates`, best branch per lineage → `lineage_overview` | every night close | delta of the night's changes, or full rewrite / reset on request (see `fink-fat-sql`'s README); the night reports wait in the snapshot until a sync writes them |
 | pending admin commands ← `lineage_admin_commands` | every night open | read, then applied by the engine before the night's first visit; if Postgres is unreachable, read again at the next opening |
 
 Postgres failures are logged and counted, never fatal:

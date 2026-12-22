@@ -30,11 +30,11 @@ use crate::{
         Validate,
         error::FieldError,
         kalman_context::KalmanContext,
-        kf_bank_config::KFBankConfig,
+        lineage_filter_config::LineageFilterConfig,
         units::{de_ang_speed_rad_per_day, de_angle_rad, de_speed_au_per_day},
         validate_helpers::{check_finite_nonneg, check_finite_positive},
     },
-    seeding::sky::unit,
+    seeding::sky::{ARCSEC, unit},
     topocentric_kf::{
         conversion::{CartesianState, cartesian_to_attributable},
         lineage_filter::{LineageFilter, Rejection},
@@ -42,8 +42,6 @@ use crate::{
     },
 };
 
-/// One arcsecond, in radians.
-const ARCSEC: f64 = std::f64::consts::PI / (180.0 * 3600.0);
 /// Light-time iterations.
 const LIGHT_TIME_ITERATIONS: usize = 3;
 
@@ -255,7 +253,7 @@ pub fn filter_from_orbit<'s, 'c>(
     orbit: &OrbitalElements,
     arc: &[ArcDetection<'_>],
     context: &'s KalmanContext,
-    config: &'c KFBankConfig,
+    config: &'c LineageFilterConfig,
     prior: &OrbitPrior,
 ) -> Result<LineageFilter<'s, 'c>, FromOrbitError> {
     filter_from_orbit_with_backfill(orbit, arc, &[], context, config, prior).map(|f| f.filter)
@@ -296,7 +294,7 @@ pub fn filter_from_orbit_with_backfill<'s, 'c>(
     arc: &[ArcDetection<'_>],
     backfill: &[BackfillNight<'_>],
     context: &'s KalmanContext,
-    config: &'c KFBankConfig,
+    config: &'c LineageFilterConfig,
     prior: &OrbitPrior,
 ) -> Result<BackfilledFilter<'s, 'c>, FromOrbitError> {
     let (&(first, ref first_state), rest) = arc.split_first().ok_or(FromOrbitError::EmptyArc)?;
@@ -310,7 +308,6 @@ pub fn filter_from_orbit_with_backfill<'s, 'c>(
         r_obs,
         v_obs,
         universal_anomaly: None,
-        kalman_gain: None,
         nis_ema: None,
         shared_ctx: context,
     };

@@ -228,7 +228,7 @@ fn every_published_night_has_its_report() {
 }
 
 /// What a run published, without the ids a run allocates (`branch_id`,
-/// `hypothesis_id`, `lineage_id`: they depend on the run, see
+/// `lineage_id`: they depend on the run, see
 /// [`common::branch_hash`]). A branch is named by its designation instead.
 /// Compared row by row, so that a failure names the rows that differ.
 #[derive(Debug)]

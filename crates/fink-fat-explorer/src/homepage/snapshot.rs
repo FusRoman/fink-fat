@@ -7,11 +7,11 @@
 //! an in-memory scan.
 //!
 //! The build itself reads two narrow tables the writers (the streaming
-//! pipeline's nightly sync, `fink-fat convert`) prepare for it: `branches` (with its precomputed observation statistics) and
-//! `branch_best_state` (each branch's best hypothesis state), so the build
-//! never does a per-branch lookup into the large `kf_state` table. The
-//! remaining queries (fits, failures,
-//! cross-matches, counts) are small and run concurrently.
+//! pipeline's nightly sync, `fink-fat convert`) prepare for it: `branches`
+//! (with its precomputed observation statistics) and `kf_state` (the Kalman
+//! filter state of each branch), one row per branch each. The remaining
+//! queries (fits, failures, cross-matches, counts) are small and run
+//! concurrently.
 //!
 //! The data changes when a writer updates the trajectory tables (every
 //! nightly sync of the streaming pipeline, every `fink-fat convert`), and
@@ -97,12 +97,9 @@ struct SnapshotRow {
 }
 
 /// The one query the whole homepage is built from: every branch, joined to its
-/// best hypothesis' state, precomputed by `fink-fat convert` in
-/// `branch_best_state` (one row per branch, so this is a hash join of two
-/// sequential scans), and to its lineage's class and status in
-/// `lineage_status` (one row per lineage). A branch without any hypothesis has no
-/// `branch_best_state` row and is left out, as the former per-branch
-/// best-hypothesis lookup did.
+/// Kalman filter state in `kf_state` (one row per branch, so this is a hash
+/// join of two sequential scans that never reads the covariance), and to its
+/// lineage's class and status in `lineage_status` (one row per lineage).
 const SNAPSHOT_QUERY: &str = "
     SELECT b.branch_id, b.lineage_id, b.designation, b.lineage_designation,
            b.cumulative_llr, b.n_real_updates,
@@ -112,7 +109,7 @@ const SNAPSHOT_QUERY: &str = "
            s.ra, s.dec, s.ra_dot, s.dec_dot, s.rho, s.rho_dot, s.epoch,
            s.r_obs_x, s.r_obs_y, s.r_obs_z, s.v_obs_x, s.v_obs_y, s.v_obs_z
     FROM branches b
-    JOIN branch_best_state s ON s.branch_id = b.branch_id
+    JOIN kf_state s ON s.branch_id = b.branch_id
     LEFT JOIN lineage_status ls ON ls.lineage_designation = b.lineage_designation
 ";
 
@@ -134,13 +131,6 @@ fn class_of(column: Option<&str>) -> LineageClass {
         .and_then(LineageClass::from_column)
         .unwrap_or(LineageClass::Seed)
 }
-
-/// The hypothesis count shown in the navbar, from the planner's row estimate
-/// rather than a `COUNT(*)` over tens of millions of rows. `fink-fat convert`
-/// runs `ANALYZE` at the end of every load, so the estimate is exact right
-/// after a convert; `GREATEST` covers a never-analyzed table (`-1`).
-const HYPOTHESIS_COUNT_QUERY: &str =
-    "SELECT GREATEST(reltuples, 0)::bigint FROM pg_class WHERE oid = 'hypotheses'::regclass";
 
 /// Cheap fingerprint of everything the snapshot is built from, see
 /// [`DataMarker`].
@@ -240,7 +230,7 @@ struct BestOrbitFitRow {
 
 /// Runs [`best_orbit_fit_query`] into a `branch_id -> OrbitCandidate` map. A
 /// branch with no `orbit_fits` row at all is simply absent — [`assemble`]
-/// falls back to the Kalman-bank state
+/// falls back to the Kalman filter state
 /// (`SnapshotRow::semi_major_axis`/`::eccentricity`) for those, same as the
 /// lineage page does when `best_orbit_fit` returns `None`.
 ///
@@ -518,7 +508,6 @@ pub struct Snapshot {
     /// before the first published night.
     pub latest_night: Option<i64>,
     pub n_branches: i64,
-    pub n_hypotheses: i64,
     pub n_lineages: i64,
     pub n_archived: i64,
     /// Increments on every successful build. The homepage's refresh button
@@ -676,7 +665,6 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
 
     let (
         rows,
-        n_hypotheses,
         n_archived,
         eligible,
         latest_fit,
@@ -688,10 +676,6 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
         tracked(
             BuildStep::Branches,
             sqlx::query_as::<_, SnapshotRow>(SNAPSHOT_QUERY).fetch_all(pool)
-        ),
-        tracked(
-            BuildStep::HypothesisCount,
-            sqlx::query_scalar::<_, i64>(HYPOTHESIS_COUNT_QUERY).fetch_one(pool)
         ),
         tracked(
             BuildStep::ArchivedCount,
@@ -720,7 +704,6 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
         tokio::task::spawn_blocking(move || {
             assemble(
                 rows,
-                n_hypotheses,
                 n_archived,
                 &quality,
                 &best_orbits,
@@ -740,7 +723,7 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
 ///
 /// * `best_orbits` — see [`build_best_orbit_index`]; fed through
 ///   [`crate::best_orbit::resolve_best_orbit`] to prefer a branch's best
-///   `orbit_fits` row over its Kalman-bank state for the (a, e) plot's
+///   `orbit_fits` row over its Kalman filter state for the (a, e) plot's
 ///   position and the family badge, matching the identity card's own
 ///   n-body-over-IOD-over-Kalman priority.
 /// * `latest_night` — the latest night and its lineages, see
@@ -752,7 +735,6 @@ pub(crate) async fn build() -> Result<Snapshot, SnapshotBuildError> {
 /// [`SeriesWireError`] if the (a, e) plot series cannot be encoded.
 fn assemble(
     rows: Vec<SnapshotRow>,
-    n_hypotheses: i64,
     n_archived: i64,
     quality: &QualityIndex,
     best_orbits: &HashMap<i64, crate::best_orbit::OrbitCandidate>,
@@ -763,7 +745,7 @@ fn assemble(
         .into_iter()
         .map(|row| {
             // Prefer this branch's best `orbit_fits` row (n-body over
-            // IOD-only) over the Kalman-bank state already joined into
+            // IOD-only) over the Kalman filter state already joined into
             // `row`, via the same shared cascade the identity card uses.
             // Family is re-derived from whichever (a, e) wins rather than
             // trusting `row.dynamic_family` (which is only ever
@@ -871,7 +853,6 @@ fn assemble(
         series,
         latest_night: latest_night.night_id,
         n_branches,
-        n_hypotheses,
         n_lineages,
         n_archived,
         version: NEXT_VERSION.fetch_add(1, Ordering::SeqCst),
@@ -1196,11 +1177,10 @@ mod tests {
     /// [`assemble`] with every branch defaulted to [`QualityTier::NotFitted`]
     /// (see [`all_not_fitted`]) — the call every pre-existing test (family
     /// grouping, sorting, search, paging) uses.
-    fn assemble_default(rows: Vec<SnapshotRow>, n_hypotheses: i64, n_archived: i64) -> Snapshot {
+    fn assemble_default(rows: Vec<SnapshotRow>, n_archived: i64) -> Snapshot {
         let quality = all_not_fitted(&rows);
         assemble(
             rows,
-            n_hypotheses,
             n_archived,
             &quality,
             &HashMap::new(),
@@ -1218,7 +1198,6 @@ mod tests {
                 row(2, 10, 5.0, "Trojan", None),
                 row(3, 10, 3.0, "Centaur", None),
             ],
-            0,
             0,
         );
 
@@ -1248,7 +1227,6 @@ mod tests {
                 row(4, 20, -1.0, "MB>Inner", None),
             ],
             0,
-            0,
         );
 
         // Best of lineage 10 is the real 2.0, not the NaN.
@@ -1276,7 +1254,6 @@ mod tests {
                 row(3, 30, 0.0, "MB>Inner", Some(1.0)),
                 row(4, 40, 0.0, "MB>Inner", None),
             ],
-            0,
             0,
         );
 
@@ -1308,7 +1285,6 @@ mod tests {
                 row(4, 40, 0.0, "MB>Inner", None),
             ],
             0,
-            0,
         );
 
         let asc = ids(&snap, &query(Some(SortColumn::Family), false, &[], ""));
@@ -1326,7 +1302,6 @@ mod tests {
                 row(3, 20, 5.0, "MB>Inner", None),
             ],
             0,
-            0,
         );
 
         let hidden = [DynamicalFamily::MbInner];
@@ -1343,7 +1318,7 @@ mod tests {
         rows[0].lineage_designation = "FF25aBcD".to_string();
         rows.push(row(2, 20, 0.0, "MB>Inner", None));
 
-        let snap = assemble_default(rows, 0, 0);
+        let snap = assemble_default(rows, 0);
 
         assert_eq!(ids(&snap, &query(None, false, &[], "abc")), vec![10]);
         assert_eq!(ids(&snap, &query(None, false, &[], "l20")), vec![20]);
@@ -1361,7 +1336,6 @@ mod tests {
                 row(3, 20, 0.0, "MB>Inner", None),
             ],
             0,
-            0,
         );
 
         assert_eq!(ids(&snap, &query(None, false, &[], "")), vec![10, 20, 30]);
@@ -1373,7 +1347,7 @@ mod tests {
         let rows: Vec<SnapshotRow> = (0..10)
             .map(|i| row(i, i, i as f64, "MB>Inner", None))
             .collect();
-        let snap = assemble_default(rows, 0, 0);
+        let snap = assemble_default(rows, 0);
 
         let mut q = query(Some(SortColumn::CumulativeLlr), true, &[], "");
         q.offset = 3;
@@ -1397,7 +1371,6 @@ mod tests {
                 row(2, 20, 0.0, "NEA>Apollo", None),
                 row(3, 30, 0.0, "NEA>Apollo", None),
             ],
-            0,
             0,
         );
 
@@ -1438,7 +1411,6 @@ mod tests {
         };
         let snap = assemble(
             rows,
-            0,
             0,
             &quality,
             &HashMap::new(),
@@ -1498,7 +1470,6 @@ mod tests {
         let snap = assemble(
             rows,
             0,
-            0,
             &quality,
             &HashMap::new(),
             &LatestNight::default(),
@@ -1528,7 +1499,7 @@ mod tests {
         rows[2].class = Some("young".to_string());
         // No `lineage_status` row: counted as a seed.
         rows[3].class = None;
-        let snap = assemble_default(rows, 0, 0);
+        let snap = assemble_default(rows, 0);
 
         let points = |class: LineageClass| {
             let payload = snap.series(PopulationScope::All, class);
@@ -1558,7 +1529,7 @@ mod tests {
         ];
         rows[1].class = Some("young".to_string());
         rows[2].class = Some("seed".to_string());
-        let snap = assemble_default(rows, 0, 0);
+        let snap = assemble_default(rows, 0);
 
         let mut q = query(None, false, &[], "");
         q.hidden_classes = &crate::homepage::lineage_class::HIDDEN_BY_DEFAULT;
@@ -1579,7 +1550,7 @@ mod tests {
         rows[1].status = Some("trashed".to_string());
         // No `lineage_status` row: counted as active.
         rows[2].status = None;
-        let snap = assemble_default(rows, 0, 0);
+        let snap = assemble_default(rows, 0);
 
         let mut q = query(None, false, &[], "");
         assert_eq!(ids(&snap, &q), vec![10, 20, 30]);
@@ -1604,7 +1575,6 @@ mod tests {
         );
         assemble(
             rows,
-            0,
             0,
             &quality,
             &HashMap::new(),

@@ -14,15 +14,9 @@ use fink_fat_engine::topocentric_kf::branching::{ArchivedTrajectory, Branch, Bra
 use nalgebra::Vector3;
 use rayon::prelude::*;
 
-use crate::{
-    SqlError,
-    family::{DynamicalFamily, classify_from_attributable_state},
-};
+use crate::family::{DynamicalFamily, classify_from_attributable_state};
 
-use crate::rows::{
-    ArchivedRow, BranchBestStateRow, BranchObservationRow, BranchRow, HypothesisRow, KfBankRow,
-    KfStateFields, KfStateRow,
-};
+use crate::rows::{ArchivedRow, BranchObservationRow, BranchRow, KfStateFields, KfStateRow};
 
 /// Per-observation lookup keyed by `ObservationRow::id`
 /// (== `BranchObservationRow::obs_id`), mapping to `(night_id, mjd_tt)`.
@@ -135,63 +129,18 @@ pub fn compute_obs_stats(track_ids: &[u64], obs_index: &ObsIndex) -> ObsStats {
     }
 }
 
-/// Number of `hypothesis_id`s reserved for each branch (see
-/// [`hypothesis_id`]).
-///
-/// A branch now writes a single hypothesis (index 0); the stride is kept so
-/// that the ids stay those of the databases written when a branch carried a
-/// multi-hypothesis bank.
-pub const HYPOTHESIS_ID_STRIDE: i64 = 1 << 16;
-
-/// The `hypothesis_id` of the hypothesis at `index` of branch `branch_id`:
-/// `branch_id × HYPOTHESIS_ID_STRIDE + index`.
-///
-/// Derived from the branch rather than allocated by a counter, so a
-/// hypothesis keeps the same id however its rows are built — a full load
-/// of every branch, or the nightly delta of only the new ones — and the ids
-/// of two branches never collide (`branch_id`s are never reused).
-///
-/// # Arguments
-///
-/// * `branch_id` — the branch's id, as stored (`i64`, non-negative).
-/// * `index` — the hypothesis' position in its branch (0 for the
-///   branch's single filter).
-///
-/// # Returns
-///
-/// The id, or `None` when `index` reaches [`HYPOTHESIS_ID_STRIDE`] or the
-/// product overflows `i64` (a `branch_id` above 2⁴⁷).
-pub fn hypothesis_id(branch_id: i64, index: usize) -> Option<i64> {
-    let index = i64::try_from(index)
-        .ok()
-        .filter(|&index| index < HYPOTHESIS_ID_STRIDE)?;
-    branch_id
-        .checked_mul(HYPOTHESIS_ID_STRIDE)?
-        .checked_add(index)
-}
-
-/// Rows of the 6 trajectory tables for some branches: every branch of a
+/// Rows of the 3 trajectory tables for some branches: every branch of a
 /// [`BranchCollection`] for a full load (`convert`, or a full rewrite of
 /// the nightly sync), or only the new ones for a nightly delta (see
 /// [`crate::night_sync`]).
-///
-/// The vectors are aligned by construction (see [`Self::build_for`]):
-/// `hypotheses[i]` and `kf_state[i]` describe the same hypothesis, and each
-/// [`BranchBestStateRow::kf_state_index`] points into `kf_state`.
 #[derive(Default)]
 pub struct TrajectoryRows {
     /// One row per branch.
     pub branches: Vec<BranchRow>,
-    /// One row per branch.
-    pub kf_bank: Vec<KfBankRow>,
     /// One row per (branch, track position).
     pub branch_observations: Vec<BranchObservationRow>,
-    /// One row per branch: its single filter.
-    pub hypotheses: Vec<HypothesisRow>,
-    /// One row per hypothesis, aligned with `hypotheses`.
+    /// One row per branch: its Kalman filter, aligned with `branches`.
     pub kf_state: Vec<KfStateRow>,
-    /// One row per branch.
-    pub best_state: Vec<BranchBestStateRow>,
 }
 
 impl TrajectoryRows {
@@ -205,13 +154,7 @@ impl TrajectoryRows {
     ///   ([`BranchCollection::published_branches`]).
     /// * `obs_index` — see [`ObsIndex`].
     ///
-    /// # Errors
-    ///
-    /// See [`Self::build_for`].
-    pub fn build(
-        branch_collection: &BranchCollection,
-        obs_index: &ObsIndex,
-    ) -> Result<Self, SqlError> {
+    pub fn build(branch_collection: &BranchCollection, obs_index: &ObsIndex) -> Self {
         Self::build_for(
             &branch_collection.published_branches().collect::<Vec<_>>(),
             obs_index,
@@ -235,26 +178,15 @@ impl TrajectoryRows {
     ///
     /// # Returns
     ///
-    /// The rows, in `branches`' order. A branch carries a single Kalman
-    /// filter, written as one `hypotheses` row (index 0, log-weight 0) with
-    /// its `kf_state` row, under the id [`hypothesis_id`] derives from the
-    /// branch, so a branch's rows are the same whichever subset it is built
-    /// in; `best_state` points each branch at that row.
-    ///
-    /// # Errors
-    ///
-    /// [`SqlError::HypothesisIdOverflow`] when a `branch_id` is too large
-    /// for [`hypothesis_id`].
-    pub fn build_for(branches: &[&Branch], obs_index: &ObsIndex) -> Result<Self, SqlError> {
+    /// The rows, in `branches`' order. A branch's rows depend on the branch
+    /// alone, so they are the same whichever subset it is built in.
+    pub fn build_for(branches: &[&Branch], obs_index: &ObsIndex) -> Self {
         let n_branches = branches.len();
         let n_track_id_rows: usize = branches.iter().map(|b| b.track_ids().len()).sum();
 
         let mut branch_rows = Vec::with_capacity(n_branches);
-        let mut kf_bank_rows = Vec::with_capacity(n_branches);
         let mut branch_observation_rows = Vec::with_capacity(n_track_id_rows);
-        let mut hypothesis_rows = Vec::with_capacity(n_branches);
         let mut kf_state_rows = Vec::with_capacity(n_branches);
-        let mut best_state_rows = Vec::with_capacity(n_branches);
 
         for branch in branches {
             let branch_id = branch.branch_id as i64;
@@ -280,15 +212,6 @@ impl TrajectoryRows {
                 well_sampled_nights: stats.well_sampled_nights,
             });
 
-            kf_bank_rows.push(KfBankRow {
-                branch_id,
-                // Kalman updates consumed: every detection but the first,
-                // which only anchors the filter's starting state.
-                n_steps: filter.track_ids().len().saturating_sub(1) as i64,
-                absolute_magnitude_estimate: filter.absolute_magnitude_estimate(),
-                absolute_magnitude_sample_count: filter.absolute_magnitude_sample_count() as i32,
-            });
-
             for (position, id) in filter.track_ids().iter().enumerate() {
                 branch_observation_rows.push(BranchObservationRow {
                     branch_id,
@@ -297,46 +220,25 @@ impl TrajectoryRows {
                 });
             }
 
-            let hypothesis_id =
-                hypothesis_id(branch_id, 0).ok_or(SqlError::HypothesisIdOverflow {
-                    branch_id,
-                    n_hypotheses: 1,
-                })?;
-            best_state_rows.push(BranchBestStateRow {
-                branch_id,
-                kf_state_index: kf_state_rows.len(),
-            });
-            hypothesis_rows.push(HypothesisRow {
-                hypothesis_id,
-                branch_id,
-                local_hyp_id: 0,
-                log_weight: 0.0,
-                recent_log_liks: Vec::new(),
-            });
             kf_state_rows.push(KfStateRow {
-                hypothesis_id,
+                branch_id,
+                n_steps: filter.track_ids().len().saturating_sub(1) as i64,
+                absolute_magnitude_estimate: filter.absolute_magnitude_estimate(),
+                absolute_magnitude_sample_count: filter.absolute_magnitude_sample_count() as i32,
                 fields: KfStateFields::from_snapshot(&filter.kf().to_snapshot()),
             });
         }
 
-        Ok(Self {
+        Self {
             branches: branch_rows,
-            kf_bank: kf_bank_rows,
             branch_observations: branch_observation_rows,
-            hypotheses: hypothesis_rows,
             kf_state: kf_state_rows,
-            best_state: best_state_rows,
-        })
+        }
     }
 
-    /// Total number of rows over the 6 tables (for progress reporting).
+    /// Total number of rows over the 3 tables (for progress reporting).
     pub fn len(&self) -> usize {
-        self.branches.len()
-            + self.kf_bank.len()
-            + self.branch_observations.len()
-            + self.hypotheses.len()
-            + self.kf_state.len()
-            + self.best_state.len()
+        self.branches.len() + self.branch_observations.len() + self.kf_state.len()
     }
 
     /// Whether there is no row at all (an empty collection).
@@ -407,7 +309,7 @@ pub fn build_archived_rows(archived: &[ArchivedTrajectory]) -> Vec<ArchivedRow> 
 /// One `(family, semi_major_axis, eccentricity)` triple per input row, in the
 /// same order; a row whose attributable state doesn't convert to a bound
 /// orbit falls back to `(DynamicalFamily::Unknown, 0.0, 0.0)` rather than
-/// failing the whole conversion over one degenerate hypothesis.
+/// failing the whole conversion over one degenerate state.
 pub fn classify_rows_in_parallel(fields: &[&KfStateFields]) -> Vec<(DynamicalFamily, f64, f64)> {
     fields
         .par_iter()
@@ -541,21 +443,5 @@ mod tests {
         let stats = compute_obs_stats(&[1, 2, 3, 4, 5, 6], &obs_index);
         assert_eq!(stats.n_nights, 3);
         assert_eq!(stats.well_sampled_nights, 2);
-    }
-
-    #[test]
-    fn hypothesis_ids_are_derived_from_the_branch_and_never_collide() {
-        assert_eq!(hypothesis_id(0, 0), Some(0));
-        assert_eq!(hypothesis_id(3, 7), Some(3 * HYPOTHESIS_ID_STRIDE + 7));
-        // The last id of a branch stays below the first of the next one.
-        let last = hypothesis_id(3, (HYPOTHESIS_ID_STRIDE - 1) as usize).unwrap();
-        assert!(last < hypothesis_id(4, 0).unwrap());
-    }
-
-    #[test]
-    fn hypothesis_id_refuses_an_oversized_bank_or_branch_id() {
-        assert_eq!(hypothesis_id(1, HYPOTHESIS_ID_STRIDE as usize), None);
-        assert_eq!(hypothesis_id(i64::MAX / HYPOTHESIS_ID_STRIDE + 1, 0), None);
-        assert!(hypothesis_id(i64::MAX / HYPOTHESIS_ID_STRIDE, 0).is_some());
     }
 }

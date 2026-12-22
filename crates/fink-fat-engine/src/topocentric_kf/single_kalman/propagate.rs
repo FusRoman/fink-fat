@@ -3,7 +3,6 @@ use outfit::{
     OutfitError,
     kepler::{SolverParams, SolverType, propagate_universal},
 };
-use photom::observation_dataset::{ObsDataset, observation::Observation};
 // Only used by this module's own tests below (`RAD2ARC`/`RADSEC` convert
 // between radians and arcseconds for the light-time-bias assertions).
 #[cfg(test)]
@@ -12,7 +11,6 @@ use outfit::constants::{RAD2ARC, RADSEC};
 use crate::topocentric_kf::{
     constants::{C_AU_PER_DAY, MAX_RHO_AU, MIN_RHO_AU},
     conversion::{CartesianState, cartesian_to_attributable, jacobian_attr_to_cart},
-    observer_state::{HelioObsState, get_observer},
     single_kalman::KFState,
 };
 
@@ -209,9 +207,9 @@ pub enum PropagateError {
     /// `try_inverse()` still succeeds (the matrix isn't *exactly* singular)
     /// but returns hugely amplified entries — applied on both sides of the
     /// propagated covariance, this squares the amplification and can
-    /// silently inflate a hypothesis's sky-plane covariance by 10+ orders
+    /// silently inflate the filter's sky-plane covariance by 10+ orders
     /// of magnitude while staying "finite" in the `f64` sense. Rejecting
-    /// propagation here lets this hypothesis be dropped through the normal
+    /// propagation here lets the branch be dropped through the normal
     /// "failed to propagate" path instead of drifting further, undetected,
     /// on every subsequent night.
     #[error(
@@ -243,8 +241,8 @@ fn build_keplerian_stm(f: f64, g: f64, f_dot: f64, g_dot: f64) -> Matrix6<f64> {
 /// (see [`refine_light_time_tau`]). `ρ` is usually well constrained enough
 /// that one refinement suffices (the original behaviour, preserved as
 /// `max_iters = 2`), but this bounds a real convergence loop instead of
-/// assuming it, so poorly-constrained hypotheses (fresh off the seeding
-/// grid, or fast NEO-like `ρ̇`) get the extra iterations they need.
+/// assuming it, so poorly-constrained states (a young lineage, or a fast
+/// NEO-like `ρ̇`) get the extra iterations they need.
 const LIGHT_TIME_MAX_ITERS: usize = 5;
 
 /// Convergence tolerance on `τ` (days) for [`refine_light_time_tau`]. Loose
@@ -333,9 +331,9 @@ fn refine_light_time_tau<R, E>(
 /// diagonal blocks turn negative and `Q` *subtracts* uncertainty, yielding a
 /// non-positive-definite covariance — a silently corrupt state rather than an
 /// error. Forward propagation, the only case the engine exercises today, is
-/// unaffected (`dt.abs() == dt`); backward propagation is what fragment
-/// linkage needs, where a converged arc has to predict observations that
-/// precede it.
+/// unaffected (`dt.abs() == dt`); backward propagation is what linking the
+/// fragments of one object's arc needs, where a converged arc has to
+/// predict observations that precede it.
 ///
 /// Arguments
 /// ---------
@@ -477,7 +475,7 @@ pub(crate) fn propagate_to_epoch<'state_lf>(
     // introduces a −τ_prev epoch error. It is harmless when dt ≫ τ, but for
     // ZTF's intra-night pairs (dt ≈ 0.003 d < τ ≈ 0.009 d) it flips the arc
     // backwards and destabilises the warm-started Kepler solver, collapsing
-    // the bank. Anchoring on the emission epoch keeps the object arc equal to
+    // the lineage. Anchoring on the emission epoch keeps the object arc equal to
     // the true observation spacing (always forward for forward observations).
     let tau_prev = (kf.state[4] / C_AU_PER_DAY).max(0.0); // ρ_stored / c
     let t0_emit = kf.epoch - tau_prev;
@@ -562,50 +560,8 @@ pub(crate) fn propagate_to_epoch<'state_lf>(
         universal_anomaly: Some(result.universal_anomaly),
         state: attr_new,
         covariance: p_new,
-        kalman_gain: None,
         ..kf.clone()
     })
-}
-
-/// Propagate a Kalman filter state to the epoch of a given observation.
-///
-/// This is the standard filter update entrypoint. The observer heliocentric
-/// state at the observation epoch is resolved from `obs_dataset` and
-/// forwarded to [`propagate_to_epoch`].
-///
-/// Arguments
-/// ---------
-/// * `kf`          – Current filter state.
-/// * `obs_dataset` – Dataset used to resolve the observer position at the
-///   observation epoch.
-/// * `obs`         – Observation whose epoch drives the propagation.
-/// * `q0`       – Baseline acceleration noise PSD (AU² day⁻³).
-/// * `dt_ref`   – Reference interval beyond which perturbation scaling
-///   activates (days). Typically 1 day.
-///
-/// Return
-/// ------
-/// * `Ok(KFState)` – Propagated state at `obs.mjd_tt()`.
-/// * `Err(PropagateError)` – Propagated from [`propagate_to_epoch`] or from
-///   the observer state resolver.
-pub(crate) fn propagate_kf<'state_lf>(
-    kf: &KFState<'state_lf>,
-    obs_dataset: &ObsDataset,
-    obs: &Observation,
-    q0: f64,
-    dt_ref: f64,
-) -> Result<KFState<'state_lf>, PropagateError> {
-    let t_prop = obs.mjd_tt();
-    let observer = get_observer(obs_dataset, obs)?;
-    let HelioObsState {
-        helio_cart_pos: r_obs_new,
-        helio_cart_vel: v_obs_new,
-    } = kf
-        .shared_ctx
-        .get_ephem()
-        .helio_observer_state(observer, t_prop)?;
-
-    propagate_to_epoch(kf, t_prop, r_obs_new, v_obs_new, q0, dt_ref)
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
@@ -832,8 +788,8 @@ mod propagate_tests {
 
     /// Demonstrates why a single unconditional refinement (the pre-fix
     /// behaviour, `max_iters = 2`) can leave a real residual for a fast NEO
-    /// starting from a poor `τ` guess (e.g. a freshly seeded hypothesis
-    /// whose stored ρ hasn't converged yet) — while the bounded
+    /// starting from a poor `τ` guess (e.g. a young lineage whose stored ρ
+    /// hasn't converged yet) — while the bounded
     /// convergence loop (`max_iters = 5`, `LIGHT_TIME_MAX_ITERS`) closes it.
     /// The gap is reified in arcsec-equivalent along-track bias
     /// (`Δτ × angular rate`) to connect it to the along-track signature
@@ -889,7 +845,7 @@ mod propagate_tests {
         /// helper (`LIGHT_TIME_MAX_ITERS`, `LIGHT_TIME_TAU_TOL_DAYS`) always
         /// converges to the independent bisection oracle, regardless of how
         /// bad the initial `τ` guess is (0 to a wildly wrong value) — the
-        /// property a fresh seeding-grid hypothesis needs.
+        /// property a young lineage's filter needs.
         #[test]
         fn converges_to_oracle_across_physical_range(
             rho in 0.05f64..3.5,
@@ -1052,8 +1008,8 @@ mod kepler_solver_tests {
         /// Same agreement check as [`matches_analytic_two_body_orbit`], but
         /// **backwards** in time.
         ///
-        /// Nothing exercised this direction before, and fragment linkage
-        /// leans on it entirely: the predictor is the longer arc and has to
+        /// Linking the fragments of one object's arc leans on this
+        /// direction entirely: the predictor is the longer arc and has to
         /// reach a tested arc that may sit either side of it in time.
         #[test]
         fn matches_analytic_two_body_orbit_backward(
@@ -1085,7 +1041,7 @@ mod kepler_solver_tests {
 
         /// Propagating out and back must return the starting state.
         ///
-        /// This is the invariant the fragment index depends on, and it holds
+        /// This is the invariant a fragment linkage depends on, and it holds
         /// **however wrong the assumed range is**: a round trip carries the
         /// same (possibly bad) Cartesian state out and back, so range error
         /// cancels exactly. Any residual here is solver error and nothing

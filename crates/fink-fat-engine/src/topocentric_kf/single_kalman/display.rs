@@ -26,7 +26,7 @@ impl<'state_lf> fmt::Debug for KFState<'state_lf> {
                 self.v_obs[0], self.v_obs[1], self.v_obs[2]
             ))
             .field("covariance_trace", &self.covariance.trace())
-            .field("last_kalman_gain_norm", &self.last_gain_frobenius_norm())
+            .field("nis_ema", &self.nis_ema)
             .finish()
     }
 }
@@ -203,24 +203,20 @@ impl<'state_lf> fmt::Display for KFState<'state_lf> {
         )?;
         writeln!(f)?;
 
-        // Last update information
+        // Innovation history
         writeln!(
             f,
-            "┌─ Last Measurement Update ───────────────────────────────────┐"
+            "┌─ Innovation History ────────────────────────────────────────┐"
         )?;
-        match &self.kalman_gain {
-            Some(k) => {
-                writeln!(f, "│  Kalman gain norm (Frobenius) = {:.6e}", k.norm())?;
-                writeln!(f, "│  Gain shape: 6 × 2 matrix")?;
-                writeln!(
-                    f,
-                    "│  Max gain element: {:.6e}",
-                    k.iter().map(|x| x.abs()).fold(f64::NEG_INFINITY, f64::max)
-                )?;
-            }
-            None => {
-                writeln!(f, "│  (No update applied yet — freshly initialized state)")?;
-            }
+        match self.nis_ema {
+            Some(nis_ema) => writeln!(
+                f,
+                "│  NIS EMA = {nis_ema:.6e}  (expected 2 under consistency)"
+            )?,
+            None => writeln!(
+                f,
+                "│  (No update applied yet — state started from an orbit)"
+            )?,
         }
         writeln!(
             f,

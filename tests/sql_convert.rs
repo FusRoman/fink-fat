@@ -158,9 +158,7 @@ fn assert_conversion_succeeded(
     for table in [
         "observations",
         "branches",
-        "kf_bank",
         "branch_observations",
-        "hypotheses",
         "kf_state",
         "archived_trajectories",
     ] {
@@ -191,11 +189,9 @@ fn assert_conversion_succeeded(
     // Rebuilt by `bulk_load/restore_trajectory_constraints.sql` after the COPYs — see
     // `crates/fink-fat-sql/src/schema.rs`.
     for conname in [
-        "kf_bank_branch_id_fkey",
         "branch_observations_branch_id_fkey",
         "branch_observations_obs_id_fkey",
-        "hypotheses_branch_id_fkey",
-        "kf_state_hypothesis_id_fkey",
+        "kf_state_branch_id_fkey",
     ] {
         assert!(
             constraint_exists(&mut client, conname),

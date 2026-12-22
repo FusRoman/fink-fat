@@ -93,11 +93,15 @@ and uses [Semantic Versioning](https://semver.org/).
   and the link-prior file it names.
 - `tests/seeding_discovery.rs`: three nights of a synthetic object give its
   orbit, and one lineage, on the night that completes the chain; on a later
-  night, the lineage filter predicts, searches and extends as the
-  one-hypothesis bank it replaces, and its snapshot gives it back.
-- `fink-fat-eval`: `seed_arc::seed_from_first_nights` starts a lineage from
-  the Gauss orbit of a true trajectory's first three nights, as the night
-  loop does.
+  night, the lineage filter predicts, searches, gates and extends the
+  lineage, and its snapshot gives it back.
+- `lineage_filter::from_arc::filter_from_first_nights`: the filter of an
+  already-known arc, started from the Gauss orbit of its first three nights
+  as the night loop starts it. Used by `fink-fat-eval`'s `mot_analysis` and
+  the explorer's replay. `IodConfig::build_error_model` builds the seeding's
+  error model from its configuration.
+- `LineageFilter::normalized_innovation_squared`: the $d^2$ the gate tests,
+  before any update.
 
 ### Changed
 
@@ -117,29 +121,54 @@ and uses [Semantic Versioning](https://semver.org/).
 - **Gate**: the `gate_chi2` gate now applies to every extension. The bank
   protected its `min_hypotheses` best hypotheses from it, so a lineage of
   one hypothesis was never gated out.
-- **Configuration**: the tracking reads only `gate_chi2`,
-  `search_region_chi2` and `slope_parameter_g` from `kfbank_config`, and no
-  longer `advance_params.top_k`; the other keys tune the bank of the
-  evaluation tools until it goes.
-- **API**: `find_candidates_for_bank` and
-  `find_candidates_for_bank_multi_region` become `find_candidates` and
-  `find_candidates_multi_region`; `BankCandidates` and `BankSearchResult`
-  become `LineageCandidates` and `LineageSearchResult`.
+- **Configuration**: the `kfbank_config` section becomes `lineage_filter`
+  (`LineageFilterConfig`), with its three keys `gate_chi2`,
+  `search_region_chi2` and `slope_parameter_g`. A configuration that still
+  has `kfbank_config` is refused (unknown key). Environment overrides follow
+  (`FINK_FAT__LINEAGE_FILTER__GATE_CHI2`).
+- **Search region** (`topocentric_kf::search_region`, formerly
+  `kalman_bank::ellipse_region_finder`): one Gaussian, `SearchRegion`
+  holding its `SkyGaussian` prediction and the cone radius.
+  `RadiusStrategy` keeps `Covariance` (formerly `MixtureCovariance`) and
+  `Clamped`; the log target `ellipse_region` becomes `search_region`.
+- **Sky index** (`sky_index`, formerly `spacetime_bucket`): the HEALPix index
+  of a visit's alerts, without its time dimension; the log target
+  `spacetime_bucket` becomes `sky_index`.
+- **API**: `find_candidates_for_bank` becomes `find_candidates`;
+  `BankCandidates` and `BankSearchResult` become `LineageCandidates` and
+  `LineageSearchResult`. `KFState::sky_covariance` and
+  `KFState::to_equ_coord` can no longer fail. `TrajectoryRows::build` and
+  `build_for` (`fink-fat-sql`) can no longer fail.
   `Branch::from_seed_orbit` takes the started filter;
   `Branch::from_observation` returns the filter's `Rejection` on failure.
   `GateRecord` loses its hypothesis counts.
-- **Database and parquet export**: one `hypotheses` row (index 0, log-weight
-  0) and one `kf_state` per branch. The schema is unchanged.
+- **Database: migration V7** (`V7__single_kalman_state.sql`): `kf_state` is
+  keyed by `branch_id`, one row per branch, and absorbs the update count and
+  absolute-magnitude estimate of `kf_bank`; `hypotheses`, `kf_bank` and
+  `branch_best_state` are dropped, and so is the `kalman_gain` column of
+  `kf_state` and `archived_trajectories`. Existing rows are carried over
+  (each branch keeps its best hypothesis). The trajectory tables are now
+  `branches`, `branch_observations` and `kf_state`. The parquet export of
+  `fink-fat convert` follows the same layout.
 
-- **Snapshot format 6**: the snapshot holds the seeding state and the
-  branches' single filters. An older snapshot is refused with a message;
-  the run starts again from an empty storage. `BranchCollection::from_snapshot` returns a `Result`
+- **Snapshot format 7**: the snapshot holds the seeding state and the
+  branches' single filters, without the Kalman gain of the last update. An
+  older snapshot is refused with a message; the run starts again from an
+  empty storage. The archive log (`archived_trajectories.rkyvlog`) has no
+  format header: one written by an older version cannot be read and must
+  be removed with the snapshot. `BranchCollection::from_snapshot` returns a `Result`
   (`SnapshotError::Seeding` for an inconsistent seeding state).
 
 - Outfit 6 and photom 1.2 (photom 1.3 for `model_errors_applied`, from a
   local checkout until it is published).
 
 #### Explorer (`fink-fat-explorer`)
+- The lineage page's Kalman replay runs the lineage filter: started from the
+  Gauss orbit of the lineage's first three nights, as the seeding does, then
+  predicted, scored and updated with the engine's own calls. Its χ² is the
+  NIS before the update (the gate's statistic), the separation plot shows
+  the search-region radius, and the ρ / ρ̇ plots draw one curve inside its
+  ±1σ band. The Hypotheses tab and the navbar's hypothesis counter are gone.
 - Lineage fits go through `fink-fat-orbit`. The single-lineage fit no longer
   runs a second correction to recover its residuals: the correction returns
   them. Outfit 6's Gauss parameters replace `IODParams`; the form is
@@ -159,8 +188,9 @@ and uses [Semantic Versioning](https://semver.org/).
   `charts`. The never-touched diagnosis of `tracking_analysis` replays the
   new intra-night linking.
 - `fink-fat-eval`: `mot_analysis` starts each studied lineage from the
-  Gauss orbit of its first three nights (`seed_arc`), no longer from a grid
-  bank on its first pair; its hypothesis counts are gone from its dumps.
+  Gauss orbit of its first three nights (`from_arc`), no longer from a grid
+  bank on its first pair; its hypothesis counts are gone from its dumps,
+  whose `bank_config` field becomes `filter_config`.
   `tracking_analysis` drops the metrics of the mixture (effective sample
   size, hypotheses per branch, excessive-radius hypotheses) and the
   `bank_population` module; the error-box metrics are now
@@ -171,6 +201,30 @@ and uses [Semantic Versioning](https://semver.org/).
   confident after `CONFIDENT_MIN_REAL_UPDATES` (5) real updates.
 - `Branch::seed`, `Branch::from_observation_diag` and, in `fink-fat-sql`,
   `best_hypothesis_index`.
+- **The Kalman filter bank** (`topocentric_kf::kalman_bank`: `KFBank`,
+  hypotheses, admissible-region seed grid, top-k selection, mixture search
+  region), the pair initialisation (`pairs_state`, `single_kalman::init`,
+  `init_kf_state`) and their log targets `bank`, `seed_grid` and `init`.
+- **Configuration**: the `seeding_grid_config`, `merge_params` and
+  `time_binner_width` keys, and `advance_params.top_k`,
+  `advance_params.max_search_cones` and `advance_params.cone_half_arcsec`.
+  A configuration that still has them is refused (unknown key).
+- The multi-cone search (`find_candidates_multi_region`), the fragment
+  linkage that was never called by the night loop (`branching::merge`), and
+  the time binners of the alert index.
+- `FinkFatError`, the error variants no code constructed, and
+  `KFState.kalman_gain`.
+- `fink-fat-sql`: `KfBankRow`, `HypothesisRow`, `BranchBestStateRow`,
+  `hypothesis_id` and `SqlError::HypothesisIdOverflow`.
+- `fink-fat-eval`: the bank tools `kalman_full_traj_eval`,
+  `kalman_single_traj_eval`, `kf_calibrate` and `helio_kf_update`, their
+  modules (`kalman_traj`, `kalman_traj_plots`, `kf_calibration`,
+  `trajectory_processing`, `reporting`, `parquet_export`,
+  `ground_truth_state`) and their options `--steps-parquet-out` and
+  `--summary-parquet-out`; the fragment-linkage
+  shadow study of `tracking_analysis`; `seed_arc`, moved to the engine
+  (`lineage_filter::from_arc`). Its shared helpers move to
+  `geometry_cache` and `stats`.
 
 ## [1.2.0] - 2026-12-08
 

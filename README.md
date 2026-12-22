@@ -32,19 +32,18 @@ Rust (see [History](#history)).
 Fink-FAT treats linking as a **tracking problem**, not as a combinatorial
 search over all possible combinations of detections:
 
-1. **Intra-night seeding.** Within a night, detections of the same moving
+1. **Intra-night linking.** Within a night, detections of the same moving
    object are linked into tracklets. A tracklet only constrains the sky
    position and angular rate. Range `ρ` and range-rate `ρ̇` are unknown.
-2. **Admissible-region hypotheses.** Each tracklet seeds a *Kalman filter bank*:
-   a set of topocentric Kalman filters, one per `(ρ, ρ̇)` node of the
-   admissible region. Nodes are weighted by dynamical population priors
-   (NEOs, main belt, Hildas, Trojans, Centaurs, Kuiper belt, scattered and
-   detached objects).
+2. **Seeding.** Tracklets of different nights are linked by a search over
+   bands of topocentric distance. Each chain of three nights gets a Gauss
+   orbit, which fixes the range and starts the lineage's *topocentric Kalman
+   filter*.
 3. **Night-to-night multi-hypothesis tracking.** Every lineage is propagated to
    each new exposure. Detections inside its predicted search ellipse spawn
    **branches**, which are scored by a log-likelihood ratio against the local
-   clutter density, then pruned (top-B / N-scan). Range ambiguity collapses as
-   the arc grows.
+   clutter density, then pruned (top-B / N-scan). Association ambiguity
+   is resolved as the arc grows.
 4. **Discovery and archiving.** Detections that no existing lineage claims seed
    new lineages. Lineages that stop receiving detections are archived, not
    lost: their association history is still a result.
@@ -264,8 +263,6 @@ fails. Each tool is a separate binary:
 | Binary | Purpose |
 | --- | --- |
 | `tracking_analysis` | Full night-after-night tracking: recall, purity and fragmentation, broken down by population. |
-| `kalman_full_traj_eval` / `kalman_single_traj_eval` | Kalman bank behaviour on ground-truth trajectories (coverage, NEES/RMSE). |
-| `kf_calibrate` | Automatic search for search-region / gating / process-noise parameters. |
 | `mot_analysis` | Contamination of the predicted search regions by unrelated detections. |
 
 ```bash
@@ -527,8 +524,9 @@ equations:
 RUSTDOCFLAGS="--html-in-header $(pwd)/katex-header.html" cargo doc --workspace --no-deps --open
 ```
 
-Good entry points are `fink_fat_engine::topocentric_kf::kalman_bank` (the
-filter bank), `fink_fat_engine::topocentric_kf::branching` (multi-hypothesis
+Good entry points are `fink_fat_engine::seeding` (from detections to
+orbits), `fink_fat_engine::topocentric_kf::lineage_filter` (the Kalman filter
+of a lineage), `fink_fat_engine::topocentric_kf::branching` (multi-hypothesis
 tracking) and `fink_fat_engine::engine_config` (every configuration key and its
 units).
 
@@ -544,8 +542,8 @@ The first Fink-FAT was a Python package that ran inside the
 > [!NOTE]
 > The paper describes that Python version, not this one. Version 1.0 is a
 > complete rewrite in Rust, with a different architecture and association
-> method (multi-hypothesis tracking over banks of topocentric Kalman filters,
-> see [How it works](#how-it-works)). Use the paper for the history of the
+> method (multi-hypothesis tracking of topocentric Kalman filters started
+> from Gauss orbits, see [How it works](#how-it-works)). Use the paper for the history of the
 > project, not as a description of the current code.
 
 ## License

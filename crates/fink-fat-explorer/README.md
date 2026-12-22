@@ -313,8 +313,7 @@ To confirm the schema is the expected one, list the tables with `\dt+` (see
 - **Data written by the explorer survives a convert**: `orbit_fits`,
   `orbit_fit_failures`, `cnd_queries`, `skybot_*` and `mpc_submissions`.
 - **The convert runs `ANALYZE` itself** on every table it loads, so planner
-  statistics (and the hypothesis count in the navbar, read from them) are
-  right as soon as it commits.
+  statistics are right as soon as it commits.
 
 - Every table is WAL-logged and survives a crash of `db`.
 
@@ -333,7 +332,7 @@ from an in-RAM snapshot of the database, so no user interaction runs SQL.
   `skybot_obs_status`. It only rebuilds when the fingerprint differs from the
   one the served snapshot was built from. The previous snapshot stays served
   during a rebuild, and after a failed one.
-- **Cheap to build.** It reads `branches` and `branch_best_state`, both
+- **Cheap to build.** It reads `branches` and `kf_state`, both
   prepared by the writers (the stream's nightly sync, `fink-fat convert`), plus a handful of small queries run
   concurrently. The server log reports each build:
   `homepage snapshot vN built in X s`.
@@ -399,10 +398,7 @@ trajectory tables by a delta at every night close). All are WAL-logged:
 | `observations`          | one row per alert: `ra`/`dec` and errors, magnitude, filter, `mjd_tt`, `night_id` |
 | `branches`              | one row per track branch; `lineage_id` / `lineage_designation` group the branches of a lineage; precomputed observation stats (`n_observations`, `n_nights`, `well_sampled_nights`, `arc_length_days`) |
 | `branch_observations`   | ordered list (`position`) of the observations of each branch         |
-| `kf_bank`               | per-branch Kalman bank summary (steps, absolute magnitude estimate)  |
-| `hypotheses`            | Kalman hypotheses of each branch, weighted by `log_weight` (the largest table) |
-| `kf_state`              | Kalman state and covariance of each hypothesis, `dynamic_family`     |
-| `branch_best_state`     | the best hypothesis of each branch (largest `log_weight`): `hypothesis_id`, `dynamic_family`, `semi_major_axis`, `eccentricity` and its state, copied from `kf_state` for the homepage |
+| `kf_state`              | one row per branch: its Kalman state and covariance, update count, absolute magnitude estimate, `dynamic_family`, `semi_major_axis`, `eccentricity` |
 | `archived_trajectories` | trajectories archived by the tracker, with their last state, `a` and `e` |
 
 Written by the explorer itself. They are append-only, have no foreign keys
@@ -420,7 +416,7 @@ to the tables above and survive a convert run:
 ### Useful queries
 
 Table sizes and row counts. `reltuples` is an estimate maintained by
-Postgres, instant even on `hypotheses`, whereas `count(*)` scans the whole
+Postgres, instant even on `branch_observations`, whereas `count(*)` scans the whole
 table:
 
 ```sql
@@ -451,23 +447,19 @@ WHERE bo.branch_id = <branch_id>
 ORDER BY bo.position;
 ```
 
-Best hypothesis of a branch and its Kalman state:
+Kalman state of a branch:
 
 ```sql
-SELECT h.hypothesis_id, h.log_weight, k.dynamic_family, k.epoch, k.rho, k.rho_dot, k.nis_ema
-FROM hypotheses h
-JOIN kf_state k USING (hypothesis_id)
-WHERE h.branch_id = <branch_id>
-ORDER BY h.log_weight DESC
-LIMIT 1;
+SELECT dynamic_family, epoch, rho, rho_dot, nis_ema, n_steps, absolute_magnitude_estimate
+FROM kf_state
+WHERE branch_id = <branch_id>;
 ```
 
-Branches per dynamic family of their best hypothesis (reads
-`branch_best_state`, instant):
+Branches per dynamic family:
 
 ```sql
 SELECT dynamic_family, count(*)
-FROM branch_best_state
+FROM kf_state
 GROUP BY 1
 ORDER BY 2 DESC;
 ```

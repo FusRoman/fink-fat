@@ -42,7 +42,7 @@ use chpx::nested;
 use chpx::nested::Layer;
 use photom::{Radians, coordinates::equatorial::EquCoord};
 
-use crate::spacetime_bucket::spatial_binner::{SpatialBinner, SpatialKey};
+use crate::sky_index::spatial_binner::{SpatialBinner, SpatialKey};
 
 /// Spatial binner backed by **HEALPix** (NESTED scheme).
 ///

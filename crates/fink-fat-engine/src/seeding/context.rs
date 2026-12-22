@@ -54,7 +54,9 @@ impl SeedingContext {
             .iod
             .validate()
             .map_err(|e| SeedingError::InvalidIodConfig(ValidationErrors(e)))?;
-        let error_model = ErrorModel::new(config.iod.error_model, config.iod.batch_gap)
+        let error_model = config
+            .iod
+            .build_error_model()
             .map_err(|e| SeedingError::ErrorModel(Box::new(e)))?;
         Ok(Self {
             config,

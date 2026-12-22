@@ -51,22 +51,19 @@ use rayon::prelude::*;
 
 use crate::{
     engine_config::{kalman_context::KalmanContext, night_advance_params::NightAdvanceParams},
-    spacetime_bucket::{
-        bucket::{BucketIndex, BucketKey},
-        clutter_density::local_clutter_density,
-        healpix_binner::HealpixBinner,
+    sky_index::{
+        bucket::BucketIndex, clutter_density::local_clutter_density, healpix_binner::HealpixBinner,
         spatial_binner::SpatialBinner,
     },
     topocentric_kf::{
         branching::{
             Branch,
             candidate_filters::apply_candidate_filters,
-            candidate_search::{SINGLE_TIME_BIN, find_candidates, find_candidates_multi_region},
+            candidate_search::find_candidates,
             detection_probability::detection_probability,
             llr_score::{null_branch_llr_delta, observation_llr_delta, photometric_llr_delta},
             visit::Visit,
         },
-        kalman_bank::ellipse_region_finder::cover_if_clamped,
         observer_state::get_observer,
         single_kalman::update::wrap_angle,
     },
@@ -324,7 +321,7 @@ pub(super) fn resolve_observer_state(
 ///
 /// # The radius is quantized to whole cells — and must stay that way
 ///
-/// [`HealpixBinner::neighbors`](crate::spacetime_bucket::healpix_binner::HealpixBinner)
+/// [`HealpixBinner::neighbors`](crate::sky_index::healpix_binner::HealpixBinner)
 /// returns whole cells and **ignores the radius entirely** when it is smaller
 /// than one cell (at `healpix_depth: 8` that is ~13.7 arcmin): it hands back a
 /// fixed 3×3 block, an effective radius of ~20 arcmin, whatever
@@ -377,12 +374,7 @@ pub fn lineage_might_be_in_visit(
     spatial_binner
         .neighbors(predicted_key, params.quick_reject_radius_rad)
         .into_iter()
-        .any(|space_key| {
-            visit_bucket_index.buckets.contains_key(&BucketKey {
-                space_key,
-                time_bin: SINGLE_TIME_BIN,
-            })
-        })
+        .any(|space_key| visit_bucket_index.buckets.contains_key(&space_key))
 }
 
 /// Propagate one lineage's filter once (to this visit's epoch), search its
@@ -393,11 +385,12 @@ pub fn lineage_might_be_in_visit(
 /// The branches spawned for this lineage, plus the ids of every candidate
 /// observation consumed (the caller merges these into the night's
 /// `consumed_observation_ids`). `None` if the filter fails to propagate
-/// this visit (logged at `debug`) — the caller carries the lineage over
-/// unchanged instead, the same as when no candidate is nearby.
+/// this visit, or its search region is degenerate (logged at `trace`) — the
+/// caller carries the lineage over unchanged instead, the same as when no
+/// candidate is nearby.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
-    lineage: &Branch<'state_lf, 'bank_config>,
+pub fn spawn_branches_for_lineage<'state_lf, 'filter_config>(
+    lineage: &Branch<'state_lf, 'filter_config>,
     visit_bucket_index: &BucketIndex<&Observation>,
     epoch: f64,
     r_obs: Vector3<f64>,
@@ -406,15 +399,14 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
     spatial_binner: &HealpixBinner,
     next_branch_id: &AtomicU64,
     current_step: usize,
-) -> Option<(Vec<Branch<'state_lf, 'bank_config>>, Vec<ObsId>)> {
+) -> Option<(Vec<Branch<'state_lf, 'filter_config>>, Vec<ObsId>)> {
     let Some((predicted_filter, search_region)) = lineage
         .filter
         .predict_to(epoch, r_obs, v_obs)
         .ok()
         .and_then(|predicted| {
-            let region = predicted
-                .search_region(params.obs_noise.into(), params.radius_strategy)
-                .ok()?;
+            let region =
+                predicted.search_region(params.obs_noise.into(), params.radius_strategy)?;
             Some((predicted, region))
         })
     else {
@@ -425,38 +417,14 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
         return None;
     };
 
-    // If the radius came back pinned at `radius_strategy`'s clamp, the single
-    // cone centered on the prediction is a truncated view of an ellipse that
-    // is genuinely wider (a young or long-coasting lineage): tile the
-    // ellipse with cones and search their union instead. Otherwise (the
-    // common case) this is one float comparison and the single-cone fast
-    // path runs unchanged.
-    let gate_chi2 = predicted_filter.config().gate_chi2;
-    let candidates = if let Some(cover) = cover_if_clamped(
+    let candidates = find_candidates(
         &search_region,
-        params.radius_strategy,
-        params.cone_half_rad(search_region.components.len()),
-        params.max_search_cones,
-    ) {
-        find_candidates_multi_region(
-            &cover,
-            &search_region,
-            lineage.track_ids().to_vec(),
-            visit_bucket_index,
-            spatial_binner,
-            gate_chi2,
-            params.likelihood_threshold,
-        )
-    } else {
-        find_candidates(
-            &search_region,
-            lineage.track_ids().to_vec(),
-            visit_bucket_index,
-            spatial_binner,
-            gate_chi2,
-            params.likelihood_threshold,
-        )
-    };
+        lineage.track_ids().to_vec(),
+        visit_bucket_index,
+        spatial_binner,
+        predicted_filter.config().gate_chi2,
+        params.likelihood_threshold,
+    );
 
     let predicted_magnitude = predicted_filter.predicted_apparent_magnitude();
 
@@ -467,7 +435,12 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
     let region_clutter_density = local_clutter_density(
         visit_bucket_index,
         spatial_binner,
-        &EquCoord::new(search_region.center_ra, 0.0, search_region.center_dec, 0.0),
+        &EquCoord::new(
+            search_region.center_ra(),
+            0.0,
+            search_region.center_dec(),
+            0.0,
+        ),
     );
     let filtered_matches = apply_candidate_filters(
         &search_region,

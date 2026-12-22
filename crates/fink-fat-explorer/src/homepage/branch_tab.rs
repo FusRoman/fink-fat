@@ -59,9 +59,9 @@ struct LineageFilters {
 
 /// Served entirely from the in-RAM homepage snapshot — see
 /// [`crate::homepage::snapshot`]. Filtering by family used to force a
-/// `LATERAL` best-hypothesis lookup plus a `kf_state` primary-key probe for
-/// every branch in the database, twice per call (count, then page); it is now
-/// a scan over a few hundred thousand pre-parsed enum values.
+/// `kf_state` lookup for every branch in the database, twice per call (count,
+/// then page); it is now a scan over a few hundred thousand pre-parsed enum
+/// values.
 ///
 /// `None` means the snapshot has not finished building yet; the caller polls.
 #[server]

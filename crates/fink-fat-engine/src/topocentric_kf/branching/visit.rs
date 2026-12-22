@@ -3,7 +3,7 @@
 //!
 //! At LSST cadence a night holds hundreds of distinct exposure epochs
 //! (~30s apart over ~8h), not one instant. Candidate observations spread
-//! across a night must never be compared against a bank propagated to a
+//! across a night must never be compared against a filter propagated to a
 //! single, shared per-night epoch — see the `orchestrate` module doc for
 //! the correctness argument. Grouping into visits first lets the branching
 //! loop propagate once per *visit* (genuinely one shared epoch) instead of

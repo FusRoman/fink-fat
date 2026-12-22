@@ -5,10 +5,60 @@
 //! [`ObsDataset::iter_full_trajectory`]) — this module just flattens that
 //! index into an `ObsId -> TrajId` map for O(1) lookups while scoring a
 //! [`Branch`](fink_fat_engine::topocentric_kf::branching::Branch)'s seed
-//! pair against ground truth.
+//! pair against ground truth. It also reads a ground-truth trajectory's
+//! observations back ([`materialize_contiguous_traj`], [`dedupe_by_epoch`]).
+
+use std::borrow::Cow;
 
 use ahash::AHashMap;
-use photom::{TrajId, observation_dataset::ObsDataset, observation_dataset::ObsId};
+use photom::{
+    TrajId,
+    observation_dataset::{
+        ObsDataset, ObsId, iter::MemLayoutObservations, observation::Observation,
+    },
+};
+
+/// The observations of ground-truth trajectory `traj` as a contiguous
+/// slice, cloned only when the dataset stores them split across
+/// non-adjacent memory; `None` when `obs_dataset` has no such trajectory.
+pub fn materialize_contiguous_traj<'o>(
+    obs_dataset: &'o ObsDataset,
+    traj: &TrajId,
+) -> Option<Cow<'o, [Observation]>> {
+    Some(match obs_dataset.materialize_trajectory(traj)? {
+        MemLayoutObservations::Contiguous(slice) => Cow::Borrowed(slice),
+        MemLayoutObservations::Split(vec_obs) => {
+            Cow::Owned(vec_obs.iter().map(|o| (*o).clone()).collect())
+        }
+    })
+}
+
+/// Drop observations whose epoch falls within `tolerance_days` of the
+/// previous *kept* observation's epoch (`traj` assumed already sorted by
+/// epoch; the first of each duplicate cluster is kept).
+///
+/// Two detections at (near-)identical epochs are a case the Kalman filter
+/// cannot handle: propagating over `dt ≈ 0` towards a spatially distinct
+/// second detection produces a spuriously huge innovation rather than a
+/// real filter inconsistency, which would pollute completion and NIS
+/// statistics for a reason unrelated to tracking quality.
+///
+/// # Returns
+///
+/// The deduplicated trajectory and the number of observations dropped.
+pub fn dedupe_by_epoch(traj: &[Observation], tolerance_days: f64) -> (Vec<Observation>, usize) {
+    let mut kept: Vec<Observation> = Vec::with_capacity(traj.len());
+    let mut n_removed = 0;
+    for obs in traj {
+        match kept.last() {
+            Some(prev) if obs.mjd_tt() - prev.mjd_tt() < tolerance_days => {
+                n_removed += 1;
+            }
+            _ => kept.push(obs.clone()),
+        }
+    }
+    (kept, n_removed)
+}
 
 /// `ObsId -> TrajId` reverse lookup, built once per run from
 /// [`ObsDataset::iter_full_trajectory`].

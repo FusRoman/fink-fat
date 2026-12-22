@@ -7,7 +7,7 @@
 //! |------|------|-----|
 //! | accepted alerts → `observations` | every source batch | queued in the [`SqlOutbox`], [flushed](SqlSink::flush) idempotently when Postgres is reachable |
 //! | archived trajectories → `archived_trajectories` | every night close | same queue |
-//! | live and trashed branches → the 6 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands` | every night close | [`SqlSink::sync_night`]: delta, or full rewrite / reset on request ([`fink_fat_sql::night_sync`]) |
+//! | live and trashed branches → the 3 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands` | every night close | [`SqlSink::sync_night`]: delta, or full rewrite / reset on request ([`fink_fat_sql::night_sync`]) |
 //! | pending admin commands ← `lineage_admin_commands` | every night open | [`SqlSink::fetch_admin_commands`], best effort |
 //!
 //! # Never blocking the tracker
@@ -515,8 +515,7 @@ fn sync_collection(
 ///
 /// # Errors
 /// [`SinkFailure::MissingObservations`] when some referenced observation is
-/// not in `observations`; [`SinkFailure::Sql`] on query failure or when a
-/// bank cannot be numbered ([`SqlError::HypothesisIdOverflow`]).
+/// not in `observations`; [`SinkFailure::Sql`] on query failure.
 fn build_rows(
     client: &mut Client,
     branches: &[&Branch<'_, '_>],
@@ -527,5 +526,5 @@ fn build_rows(
     if missing > 0 {
         return Err(SinkFailure::MissingObservations { missing });
     }
-    Ok(TrajectoryRows::build_for(branches, &obs_index)?)
+    Ok(TrajectoryRows::build_for(branches, &obs_index))
 }

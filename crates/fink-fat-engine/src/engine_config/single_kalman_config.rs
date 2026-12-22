@@ -1,8 +1,8 @@
-//! # Per-hypothesis Kalman filter tuning (`KalmanConfig`)
+//! # Kalman filter tuning (`KalmanConfig`)
 //!
 //! This module defines [`KalmanConfig`], the small set of parameters that
 //! tune the process-noise model and two-body-propagation solver shared by
-//! every Kalman-filter hypothesis in a bank. It is distinct from
+//! every lineage filter. It is distinct from
 //! [`crate::engine_config::kalman_context::KalmanContextConfig`], which
 //! bundles this configuration together with the shared ephemeris/UT1 state
 //! needed to actually run the filter.

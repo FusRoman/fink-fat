@@ -17,26 +17,13 @@ where
         .collect()
 }
 
-/// Like [`to_list_series`], for an optional list per row (e.g. `kalman_gain`,
-/// absent before the first real update).
-fn to_opt_list_series<T>(rows: Vec<Option<Vec<T>>>) -> Vec<Option<Series>>
-where
-    Series: NamedFrom<Vec<T>, [T]>,
-{
-    rows.into_iter()
-        .map(|row| row.map(|row| Series::new(PlSmallStr::EMPTY, row)))
-        .collect()
-}
-
-/// The five tables a [`BranchCollection`] is translated into, joined by
-/// `branch_id` (`branches`/`kf_bank`/`branch_observations`) and
-/// `hypothesis_id` (`hypotheses`/`kf_state`). `archived_trajectories` stands
-/// alone (no live filter to join against), keyed by its own `designation`.
+/// The four tables a [`BranchCollection`] is translated into: `branches`,
+/// `branch_observations` and `kf_state` (each branch's Kalman filter), joined
+/// by `branch_id`. `archived_trajectories` stands alone (no live filter to
+/// join against), keyed by its own `designation`.
 pub struct BranchCollectionDataFrames {
     pub branches: DataFrame,
-    pub kf_bank: DataFrame,
     pub branch_observations: DataFrame,
-    pub hypotheses: DataFrame,
     pub kf_state: DataFrame,
     pub archived_trajectories: DataFrame,
 }
@@ -62,7 +49,6 @@ pub(crate) struct KfStateColumns {
     v_obs_y: Vec<f64>,
     v_obs_z: Vec<f64>,
     universal_anomaly: Vec<Option<f64>>,
-    kalman_gain: Vec<Option<Vec<f64>>>,
     nis_ema: Vec<Option<f64>>,
 }
 
@@ -84,7 +70,6 @@ impl KfStateColumns {
             v_obs_y: Vec::with_capacity(n),
             v_obs_z: Vec::with_capacity(n),
             universal_anomaly: Vec::with_capacity(n),
-            kalman_gain: Vec::with_capacity(n),
             nis_ema: Vec::with_capacity(n),
         }
     }
@@ -105,13 +90,11 @@ impl KfStateColumns {
         self.v_obs_y.push(kf.v_obs[1]);
         self.v_obs_z.push(kf.v_obs[2]);
         self.universal_anomaly.push(kf.universal_anomaly);
-        self.kalman_gain.push(kf.kalman_gain.map(|g| g.to_vec()));
         self.nis_ema.push(kf.nis_ema);
     }
 
-    /// Consume into the `kf_state`-shaped columns, prefixed with `id_column`
-    /// (the join key: `hypothesis_id` for `kf_state`, `designation` isn't
-    /// needed here since `archived_trajectories` already carries its own).
+    /// Consume into the `kf_state`-shaped columns; each table prepends its
+    /// own key columns.
     fn into_columns(self) -> Vec<Column> {
         vec![
             Column::new("ra".into(), self.ra),
@@ -129,13 +112,12 @@ impl KfStateColumns {
             Column::new("v_obs_y".into(), self.v_obs_y),
             Column::new("v_obs_z".into(), self.v_obs_z),
             Column::new("universal_anomaly".into(), self.universal_anomaly),
-            Column::new("kalman_gain".into(), to_opt_list_series(self.kalman_gain)),
             Column::new("nis_ema".into(), self.nis_ema),
         ]
     }
 }
 
-/// Translate a [`BranchCollection`] into the five joined [`DataFrame`]s
+/// Translate a [`BranchCollection`] into the four [`DataFrame`]s
 /// described in [`BranchCollectionDataFrames`], ready to be persisted (e.g.
 /// to Parquet) independently of `fink-fat-engine`, which deliberately does
 /// not depend on Polars.
@@ -148,8 +130,6 @@ pub fn to_dataframes(
     let published: Vec<_> = branch_collection.published_branches().collect();
     let n_branches = published.len();
     let n_track_id_rows: usize = published.iter().map(|b| b.track_ids().len()).sum();
-    // One hypothesis per branch: its single Kalman filter.
-    let n_hypotheses = n_branches;
     let n_archived = branch_collection.archived.len();
 
     // `branches`
@@ -164,30 +144,18 @@ pub fn to_dataframes(
     let mut lineage_designation = Vec::with_capacity(n_branches);
     let mut designation = Vec::with_capacity(n_branches);
 
-    // `kf_bank`
-    let mut bank_branch_id = Vec::with_capacity(n_branches);
+    // `kf_state`
     let mut n_steps = Vec::with_capacity(n_branches);
     let mut absolute_magnitude_estimate = Vec::with_capacity(n_branches);
     let mut absolute_magnitude_sample_count = Vec::with_capacity(n_branches);
+    let mut kf_state_columns = KfStateColumns::with_capacity(n_branches);
 
     // `branch_observations`
     let mut obs_branch_id = Vec::with_capacity(n_track_id_rows);
     let mut obs_position = Vec::with_capacity(n_track_id_rows);
     let mut obs_id = Vec::with_capacity(n_track_id_rows);
 
-    // `hypotheses`
-    let mut hypothesis_id = Vec::with_capacity(n_hypotheses);
-    let mut hyp_branch_id = Vec::with_capacity(n_hypotheses);
-    let mut local_hyp_id = Vec::with_capacity(n_hypotheses);
-    let mut log_weight = Vec::with_capacity(n_hypotheses);
-    let mut recent_log_liks = Vec::with_capacity(n_hypotheses);
-
-    // `kf_state`
-    let mut kf_state_hypothesis_id = Vec::with_capacity(n_hypotheses);
-    let mut kf_state_columns = KfStateColumns::with_capacity(n_hypotheses);
-
-    // One hypothesis per branch, numbered in publication order.
-    for (this_hypothesis_id, branch) in (0_u64..).zip(published) {
+    for branch in published {
         branch_id.push(branch.branch_id);
         lineage_id.push(branch.lineage_id);
         parent_branch_id.push(branch.parent_branch_id);
@@ -201,7 +169,6 @@ pub fn to_dataframes(
 
         let filter = &branch.filter;
 
-        bank_branch_id.push(branch.branch_id);
         // Kalman updates consumed: every detection but the first, which only
         // anchors the filter's starting state.
         n_steps.push(filter.track_ids().len().saturating_sub(1) as u64);
@@ -214,15 +181,23 @@ pub fn to_dataframes(
             obs_id.push(*id);
         }
 
-        hypothesis_id.push(this_hypothesis_id);
-        hyp_branch_id.push(branch.branch_id);
-        local_hyp_id.push(0_u64);
-        log_weight.push(0.0);
-        recent_log_liks.push(Vec::<f64>::new());
-
-        kf_state_hypothesis_id.push(this_hypothesis_id);
         kf_state_columns.push(&filter.kf().to_snapshot());
     }
+
+    let mut kf_state_column_list = vec![
+        Column::new("branch_id".into(), branch_id.clone()),
+        Column::new("n_steps".into(), n_steps),
+        Column::new(
+            "absolute_magnitude_estimate".into(),
+            absolute_magnitude_estimate,
+        ),
+        Column::new(
+            "absolute_magnitude_sample_count".into(),
+            absolute_magnitude_sample_count,
+        ),
+    ];
+    kf_state_column_list.extend(kf_state_columns.into_columns());
+    let kf_state = DataFrame::new_infer_height(kf_state_column_list)?;
 
     let branches = DataFrame::new_infer_height(vec![
         Column::new("branch_id".into(), branch_id),
@@ -237,37 +212,11 @@ pub fn to_dataframes(
         Column::new("designation".into(), designation),
     ])?;
 
-    let kf_bank = DataFrame::new_infer_height(vec![
-        Column::new("branch_id".into(), bank_branch_id),
-        Column::new("n_steps".into(), n_steps),
-        Column::new(
-            "absolute_magnitude_estimate".into(),
-            absolute_magnitude_estimate,
-        ),
-        Column::new(
-            "absolute_magnitude_sample_count".into(),
-            absolute_magnitude_sample_count,
-        ),
-    ])?;
-
     let branch_observations = DataFrame::new_infer_height(vec![
         Column::new("branch_id".into(), obs_branch_id),
         Column::new("position".into(), obs_position),
         Column::new("obs_id".into(), obs_id),
     ])?;
-
-    let hypotheses = DataFrame::new_infer_height(vec![
-        Column::new("hypothesis_id".into(), hypothesis_id),
-        Column::new("branch_id".into(), hyp_branch_id),
-        Column::new("local_hyp_id".into(), local_hyp_id),
-        Column::new("log_weight".into(), log_weight),
-        Column::new("recent_log_liks".into(), to_list_series(recent_log_liks)),
-    ])?;
-
-    let mut kf_state_column_list =
-        vec![Column::new("hypothesis_id".into(), kf_state_hypothesis_id)];
-    kf_state_column_list.extend(kf_state_columns.into_columns());
-    let kf_state = DataFrame::new_infer_height(kf_state_column_list)?;
 
     // `archived_trajectories`
     let mut archived_designation = Vec::with_capacity(n_archived);
@@ -319,9 +268,7 @@ pub fn to_dataframes(
 
     Ok(BranchCollectionDataFrames {
         branches,
-        kf_bank,
         branch_observations,
-        hypotheses,
         kf_state,
         archived_trajectories,
     })
@@ -334,11 +281,9 @@ pub fn write_parquet_tables(
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(output_dir)?;
 
-    let tables: [(&str, DataFrame); 6] = [
+    let tables: [(&str, DataFrame); 4] = [
         ("branches", dataframes.branches),
-        ("kf_bank", dataframes.kf_bank),
         ("branch_observations", dataframes.branch_observations),
-        ("hypotheses", dataframes.hypotheses),
         ("kf_state", dataframes.kf_state),
         ("archived_trajectories", dataframes.archived_trajectories),
     ];

@@ -3,7 +3,7 @@
 use photom::observation_dataset::{ObsId, observation::Observation};
 
 use crate::engine_config::kalman_context::KalmanContext;
-use crate::engine_config::kf_bank_config::KFBankConfig;
+use crate::engine_config::lineage_filter_config::LineageFilterConfig;
 use crate::topocentric_kf::branching::branch_id::{self, BranchId};
 use crate::topocentric_kf::branching::lifecycle::LifecycleMark;
 use crate::topocentric_kf::lineage_filter::{LineageFilter, LineageFilterSnapshot, Rejection};
@@ -17,10 +17,10 @@ use crate::topocentric_kf::lineage_filter::{LineageFilter, LineageFilterSnapshot
 /// ambiguity between associations lives across branches; each branch
 /// carries a single [`LineageFilter`].
 #[derive(Clone)]
-pub struct Branch<'state_lf, 'bank_config> {
+pub struct Branch<'state_lf, 'filter_config> {
     /// Kalman filter of this branch (after [`LineageFilter::branch_with`] or
     /// [`LineageFilter::branch_null`]).
-    pub filter: LineageFilter<'state_lf, 'bank_config>,
+    pub filter: LineageFilter<'state_lf, 'filter_config>,
     /// Cumulative log-LR since this lineage's root branch.
     pub cumulative_llr: f64,
     /// Identity of the root branch this branch ultimately traces back to — distinct from `branch_id` (this specific candidate
@@ -101,7 +101,7 @@ pub struct BranchSnapshot {
     pub lineage_designation: BranchId,
 }
 
-impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
+impl<'state_lf, 'filter_config> Branch<'state_lf, 'filter_config> {
     /// Convert to an owned, borrow-free snapshot suitable for on-disk
     /// persistence (see [`BranchSnapshot`]).
     pub fn to_snapshot(&self) -> BranchSnapshot {
@@ -126,7 +126,7 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     pub fn from_snapshot(
         snapshot: BranchSnapshot,
         shared_ctx: &'state_lf KalmanContext,
-        config: &'bank_config KFBankConfig,
+        config: &'filter_config LineageFilterConfig,
     ) -> Self {
         Self {
             filter: LineageFilter::from_snapshot(snapshot.filter, shared_ctx, config),
@@ -145,7 +145,7 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     }
 }
 
-impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
+impl<'state_lf, 'filter_config> Branch<'state_lf, 'filter_config> {
     /// Create the root branch of a lineage started from a seed orbit
     /// ([`filter_from_orbit`](crate::topocentric_kf::lineage_filter::from_orbit::filter_from_orbit)):
     /// its own lineage, zero cumulative LLR, anchoring its own N-scan
@@ -160,7 +160,7 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     ///   age zero, not "already stale".
     /// * `n_nights` – Nights of the arc.
     pub fn from_seed_orbit(
-        filter: LineageFilter<'state_lf, 'bank_config>,
+        filter: LineageFilter<'state_lf, 'filter_config>,
         lineage_id: u64,
         branch_id: u64,
         current_step: usize,
@@ -209,8 +209,8 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     /// the filter's gate, or the update failed. This candidate history is
     /// not viable.
     pub fn from_observation(
-        predicted_filter: &LineageFilter<'state_lf, 'bank_config>,
-        parent: &Branch<'state_lf, 'bank_config>,
+        predicted_filter: &LineageFilter<'state_lf, 'filter_config>,
+        parent: &Branch<'state_lf, 'filter_config>,
         obs: &Observation,
         llr_delta: f64,
         branch_id: u64,
@@ -244,8 +244,8 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     ///   [`null_branch_llr_delta`](super::llr_score::null_branch_llr_delta).
     /// * `branch_id` – Id assigned to the new branch.
     pub fn from_null(
-        predicted_filter: &LineageFilter<'state_lf, 'bank_config>,
-        parent: &Branch<'state_lf, 'bank_config>,
+        predicted_filter: &LineageFilter<'state_lf, 'filter_config>,
+        parent: &Branch<'state_lf, 'filter_config>,
         llr_delta: f64,
         branch_id: u64,
     ) -> Self {

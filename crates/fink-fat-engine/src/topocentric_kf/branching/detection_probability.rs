@@ -179,7 +179,7 @@ pub fn phase_correction(
 /// few tenths of a magnitude that varies with observing geometry — harmless
 /// while every consumer compares magnitudes measured at similar geometry, and
 /// wrong as soon as one compares two arcs observed months apart, which is
-/// exactly what fragment linkage does.
+/// exactly what linking the fragments of one object's arc would do.
 ///
 /// # Arguments
 /// * `apparent_magnitude` – Observed apparent magnitude `m`.

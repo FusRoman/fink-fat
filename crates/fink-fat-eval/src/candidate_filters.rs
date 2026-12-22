@@ -17,11 +17,11 @@ use fink_fat_engine::topocentric_kf::{
         candidate_search::CandidateMatch,
         llr_score::{observation_llr_delta, photometric_llr_delta},
     },
-    kalman_bank::ellipse_region_finder::SearchRegion,
     lineage_filter::LineageFilter,
+    search_region::SearchRegion,
     single_kalman::update::wrap_angle,
 };
-use nalgebra::{Matrix2, Vector2};
+use nalgebra::Vector2;
 use outfit::constants::RAD2ARC;
 
 // ── Per-visit shared context ─────────────────────────────────────────────
@@ -113,42 +113,24 @@ impl<'a> FilterContext<'a> {
     /// center, using the region center's declination for the `cosδ`
     /// de-projection.
     fn tangent_offset_arcsec(&self, ra: f64, dec: f64) -> (f64, f64) {
-        let dx = wrap_angle(ra - self.region.center_ra) * self.region.center_dec.cos();
-        let dy = dec - self.region.center_dec;
+        let dx = wrap_angle(ra - self.region.center_ra()) * self.region.center_dec().cos();
+        let dy = dec - self.region.center_dec();
         (dx * RAD2ARC, dy * RAD2ARC)
     }
 }
 
-/// 1-σ cross-track extent of the search region (arcsec): the weighted total
-/// of each component's innovation covariance projected on the cross-track
-/// direction, plus the cross-track spread of the component centers around
-/// the region center (law of total variance; a lineage filter's region has
-/// a single component, centered).
+/// 1-σ cross-track extent of the search region (arcsec): the innovation
+/// covariance `S` of the prediction projected on the cross-track direction.
 fn sigma_cross_of_region(region: &SearchRegion, motion: &Motion) -> Option<f64> {
-    if region.components.is_empty() {
-        return None;
-    }
-    let cos_dec = region.center_dec.cos();
     // Cross-track projection of a tangent-plane displacement is
     // `-dx·uy + dy·ux` with `dx = ΔRA·cosδ, dy = ΔDec`; applied to a *raw*
     // (ΔRA, ΔDec) covariance that is the row vector `a = (-uy·cosδ, ux)`.
-    let a = Vector2::new(-motion.uy * cos_dec, motion.ux);
-
-    let mut total_weight = 0.0;
-    let mut var = 0.0;
-    for c in &region.components {
-        let s: &Matrix2<f64> = &c.s;
-        let comp_var = (a.transpose() * s * a)[(0, 0)];
-        let cx = wrap_angle(c.center_ra - region.center_ra) * cos_dec;
-        let cy = c.center_dec - region.center_dec;
-        let comp_cross = -cx * motion.uy + cy * motion.ux;
-        var += c.weight * (comp_var + comp_cross * comp_cross);
-        total_weight += c.weight;
-    }
-    // Positive-form test so a NaN anywhere yields `None` (keep everything)
-    // rather than a poisoned limit that would silently reject candidates.
-    if total_weight > 0.0 && var > 0.0 {
-        Some((var / total_weight).sqrt() * RAD2ARC)
+    let a = Vector2::new(-motion.uy * region.center_dec().cos(), motion.ux);
+    let var = (a.transpose() * region.prediction.s * a)[(0, 0)];
+    // Positive-form test so a NaN yields `None` (keep everything) rather
+    // than a poisoned limit that would silently reject candidates.
+    if var > 0.0 {
+        Some(var.sqrt() * RAD2ARC)
     } else {
         None
     }
@@ -446,7 +428,8 @@ impl CandidateFilter for AdaptiveChi2Gate {
             .map(|c| {
                 let coord = c.observation.equ_coord();
                 ctx.region
-                    .any_component_contains(coord.ra, coord.dec, self.chi2_confident)
+                    .prediction
+                    .contains(coord.ra, coord.dec, self.chi2_confident)
             })
             .collect()
     }

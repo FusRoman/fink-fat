@@ -60,7 +60,7 @@ use crate::{
     engine_config::{kalman_context::KalmanContext, main_config::EngineConfig},
     error::{EngineError, SnapshotError},
     seeding::{SeedingContext, SeedingState, SeedingStateSnapshot},
-    spacetime_bucket::healpix_binner::HealpixBinner,
+    sky_index::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchSnapshot,
         lifecycle::{AppliedCommand, TrashedLineage, TrashedLineageSnapshot},
@@ -85,7 +85,7 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FFATSNAP";
 
 /// Snapshot format version written and read by this build — the only one it
 /// reads (see the [module doc](self#snapshot-file-format)).
-pub const SNAPSHOT_VERSION: u32 = 6;
+pub const SNAPSHOT_VERSION: u32 = 7;
 
 /// Byte length of the snapshot header: magic, version, padding.
 pub const SNAPSHOT_HEADER_LEN: usize = 16;
@@ -130,8 +130,8 @@ fn check_snapshot_header(bytes: &[u8]) -> Result<(), SnapshotError> {
 /// comparing two consecutive nights, never on the tracking path (see
 /// [`Self::advance_one_night`]).
 #[derive(Clone, Default)]
-pub struct BranchCollection<'state_lf, 'bank_config> {
-    pub branches: Vec<Branch<'state_lf, 'bank_config>>,
+pub struct BranchCollection<'state_lf, 'filter_config> {
+    pub branches: Vec<Branch<'state_lf, 'filter_config>>,
     /// Exposed for observability, not just diagnostics: observations
     /// consumed by a candidate extension of an existing lineage during the
     /// night just advanced, where that candidate branch was itself pruned
@@ -195,7 +195,7 @@ pub struct BranchCollection<'state_lf, 'bank_config> {
     /// delete or reactivate them (see [`lifecycle`](super::lifecycle)).
     /// Persisted, never propagated; their branches stay in the database's
     /// trajectory tables ([`Self::published_branches`]).
-    pub trashed: Vec<TrashedLineage<'state_lf, 'bank_config>>,
+    pub trashed: Vec<TrashedLineage<'state_lf, 'filter_config>>,
     /// Admin commands applied by the engine whose outcome the database may
     /// not have recorded yet (see
     /// [`lifecycle`](super::lifecycle#exactly-once)). Persisted; a caller
@@ -360,7 +360,7 @@ impl CollectionEvent {
     }
 }
 
-impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
+impl<'state_lf, 'filter_config> BranchCollection<'state_lf, 'filter_config> {
     /// Convert to an owned, borrow-free snapshot suitable for on-disk
     /// persistence (see [`BranchCollectionSnapshot`] and
     /// [`encode_snapshot_into`]).
@@ -394,7 +394,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
     pub fn from_snapshot(
         snapshot: BranchCollectionSnapshot,
         kalman_context: &'state_lf KalmanContext,
-        engine_config: &'bank_config EngineConfig,
+        engine_config: &'filter_config EngineConfig,
     ) -> Result<Self, SnapshotError> {
         let seeding =
             SeedingState::from_snapshot(snapshot.seeding).map_err(SnapshotError::Seeding)?;
@@ -402,7 +402,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
             branches: snapshot
                 .branches
                 .into_iter()
-                .map(|b| Branch::from_snapshot(b, kalman_context, &engine_config.kfbank_config))
+                .map(|b| Branch::from_snapshot(b, kalman_context, &engine_config.lineage_filter))
                 .collect(),
             last_night_consumed_then_pruned_ids: snapshot.last_night_consumed_then_pruned_ids,
             last_night_gate_records: Vec::new(),
@@ -420,7 +420,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
                 .trashed
                 .into_iter()
                 .map(|t| {
-                    TrashedLineage::from_snapshot(t, kalman_context, &engine_config.kfbank_config)
+                    TrashedLineage::from_snapshot(t, kalman_context, &engine_config.lineage_filter)
                 })
                 .collect(),
             pending_command_outcomes: snapshot.pending_command_outcomes,
@@ -459,7 +459,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
     /// Every branch the database's trajectory tables hold for this
     /// collection: the live branches, then the trashed lineages' (see
     /// [`Self::trashed`]).
-    pub fn published_branches(&self) -> impl Iterator<Item = &Branch<'state_lf, 'bank_config>> {
+    pub fn published_branches(&self) -> impl Iterator<Item = &Branch<'state_lf, 'filter_config>> {
         self.branches
             .iter()
             .chain(self.trashed.iter().map(|trashed| &trashed.branch))
@@ -496,7 +496,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
     /// * `seeding_context` – The seeding's read-only context, for the
     ///   discovery of new lineages.
     /// * `engine_config` – Supplies the branching/pruning parameters
-    ///   (`advance_params`), the bank settings and the HEALPix depth.
+    ///   (`advance_params`), the lineage-filter settings and the HEALPix depth.
     /// * `current_step` – Current night index, for N-scan bookkeeping.
     /// * `night_id` – The night being advanced, when known (see
     ///   [`NightSession::begin`]).
@@ -512,7 +512,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
         self,
         night_obs: &[&Observation],
         obs_dataset: &ObsDataset,
-        engine_config: &'bank_config EngineConfig,
+        engine_config: &'filter_config EngineConfig,
         kalman_context: &'state_lf KalmanContext,
         seeding_context: &SeedingContext,
         current_step: usize,

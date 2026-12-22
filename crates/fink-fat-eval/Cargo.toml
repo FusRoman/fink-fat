@@ -35,7 +35,6 @@ plotters = "0.3.7"
 serde_json = "1.0.150"
 hifitime = "4.3.0"
 
-rand = "0.8"
 num-traits = "0.2.19"
 
 [dev-dependencies]

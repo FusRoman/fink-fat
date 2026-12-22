@@ -198,10 +198,10 @@ pub(crate) async fn resolve_best_branch_id(
     Ok(row.map(|(branch_id,)| branch_id))
 }
 
-/// A branch's best-hypothesis attributable state, converted to Keplerian
+/// A branch's Kalman filter attributable state, converted to Keplerian
 /// orbital elements — used both as the fit's starting point (when
 /// `SeedStrategy::KalmanOrbit`) and as the "vs Kalman" comparison baseline.
-/// Mirrors `src/converter/family.rs::classify_from_attributable_state`.
+/// Mirrors `fink_fat_sql::family::classify_from_attributable_state`.
 ///
 /// Takes an explicit `branch_id` rather than resolving one itself — see
 /// [`resolve_best_branch_id`] for callers that don't already have one.
@@ -231,18 +231,15 @@ pub(crate) async fn fetch_kalman_orbit(branch_id: i64) -> Result<outfit::Orbital
     let row: Option<Row> = sqlx::query_as(
         "SELECT ks.ra, ks.dec, ks.ra_dot, ks.dec_dot, ks.rho, ks.rho_dot, ks.epoch,
                 ks.r_obs_x, ks.r_obs_y, ks.r_obs_z, ks.v_obs_x, ks.v_obs_y, ks.v_obs_z
-         FROM hypotheses h
-         JOIN kf_state ks ON ks.hypothesis_id = h.hypothesis_id
-         WHERE h.branch_id = $1
-         ORDER BY h.log_weight DESC
-         LIMIT 1",
+         FROM kf_state ks
+         WHERE ks.branch_id = $1",
     )
     .bind(branch_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let row = row.ok_or_else(|| format!("branch {branch_id} has no hypotheses"))?;
+    let row = row.ok_or_else(|| format!("branch {branch_id} has no Kalman state"))?;
 
     let state = Vector6::new(
         row.ra,
@@ -463,7 +460,7 @@ async fn run_fit(
     )
     .await;
     // Kept as a `Result`: under `SeedlessGaussIod` this orbit only feeds the
-    // informational "vs Kalman" delta, so a branch without a Kalman hypothesis
+    // informational "vs Kalman" delta, so a branch without a Kalman state
     // shouldn't fail the fit. Only the seed branch below, where it *is* the
     // starting orbit, propagates the failure.
     let kalman_orbit = fetch_kalman_orbit(branch_id).await;

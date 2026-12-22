@@ -19,6 +19,7 @@
 //!     rho_dot_floor: 0.001
 //! ```
 
+use fink_fat_orbit::{ErrorModel, OrbitError};
 use photom::observer::error_model::ObsErrorModel;
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +63,19 @@ pub struct IodConfig {
     pub backfill_radius: f64,
     /// Prior of the lineage's filter around the Gauss state.
     pub lineage_prior: OrbitPrior,
+}
+
+impl IodConfig {
+    /// The astrometric error model of the orbit determination: the table of
+    /// [`Self::error_model`], with the batch correction over
+    /// [`Self::batch_gap`].
+    ///
+    /// # Errors
+    ///
+    /// [`OrbitError`] when the error model's table does not load.
+    pub fn build_error_model(&self) -> Result<ErrorModel, OrbitError> {
+        ErrorModel::new(self.error_model, self.batch_gap)
+    }
 }
 
 impl Default for IodConfig {

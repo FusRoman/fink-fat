@@ -1,25 +1,19 @@
 pub mod display;
-pub mod init;
 pub mod propagate;
 pub mod update;
 
-use nalgebra::{Matrix2, Matrix6, Matrix6x2, Vector3, Vector6};
-use outfit::{EquinoctialElements, OrbitalElements, OutfitError};
-use photom::{
-    coordinates::equatorial::EquCoord,
-    observation_dataset::{ObsDataset, observation::Observation},
-};
+use nalgebra::{Matrix2, Matrix6, Vector3, Vector6};
+use outfit::OrbitalElements;
+use photom::{coordinates::equatorial::EquCoord, observation_dataset::observation::Observation};
 
 use crate::{
     engine_config::kalman_context::KalmanContext,
-    error::{EngineError, KFUpdateError, ObservationJacobianError},
+    error::KFUpdateError,
     topocentric_kf::{
         conversion::{CartesianState, attributable_to_cartesian, jacobian_attr_to_cart},
-        observer_state::get_observer,
         single_kalman::{
-            init::init_kf_state,
-            propagate::{PropagateError, propagate_kf},
-            update::{observation_jacobian, update_kf},
+            propagate::PropagateError,
+            update::{OBSERVATION_JACOBIAN, update_kf},
         },
     },
 };
@@ -51,45 +45,18 @@ use crate::{
 /// # Topocentric range parameterization
 ///
 /// The topocentric range $\rho$ is the direct distance from the observer to
-/// the object. It is preferred over the inverse range $\gamma = 1/\rho$ in
-/// the state vector because it appears naturally in the geometric equations
-/// linking the observer, the object, and the Sun:
+/// the object. It appears naturally in the geometric equations linking the
+/// observer, the object, and the Sun:
 ///
 /// $$\mathbf{r}_\text{helio} = \mathbf{r}_\text{obs} + \rho\,\hat{\mathbf{u}}$$
 ///
-/// where $\hat{\mathbf{u}}$ is the unit line-of-sight vector. The inverse
-/// range $\gamma$ is nonetheless used **internally** during initialization
-/// to estimate the heliocentric distance from angular observables
-/// (see `estimate_gamma`), and is then converted to $\rho$ via
-/// `topocentric_range` before being stored in the state.
+/// where $\hat{\mathbf{u}}$ is the unit line-of-sight vector.
 ///
 /// # Initialization
 ///
-/// The state is initialized from a pair of observations (an intra-night
-/// tracklet) using a HelioLinC-inspired approach:
-///
-/// - $(\alpha, \delta)$ are taken from the midpoint observation.
-/// - $(\dot{\alpha}, \dot{\delta})$ are estimated from finite differences
-///   between the two observations.
-/// - $\gamma = 1/r_\text{helio}$ is first estimated from the angular
-///   observables via `estimate_gamma`, then converted to $\rho$ via
-///   `topocentric_range`.
-/// - $\dot{\rho}$ is estimated from the circular-orbit approximation
-///   (`estimate_rho_dot_circular`), and falls back to zero if the geometry
-///   is inconsistent.
-///
-/// The initial covariance $P_0$ is **diagonal**, assembled directly in
-/// attributable coordinates (see
-/// [`initial_covariance`](crate::topocentric_kf::single_kalman::init::initial_covariance)):
-/// the angular and angular-rate variances come from the pair's astrometric
-/// errors, $\sigma\_\rho$ is propagated from the uncertainty on $\gamma$, and
-/// $\sigma\_{\dot\rho}^2 = k^2\gamma$ is a Keplerian bound. All
-/// cross-correlations are set to zero.
-///
-/// This single-guess initialization is a diagnostic path. The tracking
-/// pipeline seeds a whole bank of hypotheses from the admissible region
-/// instead (see
-/// [`admissible_region_grid`](crate::topocentric_kf::kalman_bank::seed_grid::admissible_region_grid)).
+/// A state is started from an orbit: the seeding's Gauss orbit, converted to
+/// attributable coordinates with its covariance
+/// ([`filter_from_orbit`](crate::topocentric_kf::lineage_filter::from_orbit::filter_from_orbit)).
 ///
 /// # Observation model
 ///
@@ -150,13 +117,10 @@ pub struct KFState<'state_lf> {
     pub r_obs: Vector3<f64>,
     /// Observer heliocentric velocity at `kf.epoch` (AU/day), ecliptic J2000.
     pub v_obs: Vector3<f64>,
-    /// previous universal anomaly estimation, used for propagation
+    /// Universal anomaly of the last propagation, the initial guess of the
+    /// next Kepler solve.
     pub universal_anomaly: Option<f64>,
 
-    /// Kalman gain matrix $K \in \mathbb{R}^{6 \times 2}$ from the last update step.
-    ///
-    /// `None` if no update has been applied yet (freshly initialized state).
-    pub kalman_gain: Option<Matrix6x2<f64>>,
     /// Exponentially-smoothed Normalized Innovation Squared (NIS) carried from
     /// past update steps.
     ///
@@ -167,10 +131,11 @@ pub struct KFState<'state_lf> {
     /// that pure two-body process noise fails to keep open, and triggers
     /// fading-memory inflation on the next prediction.
     ///
-    /// `None` until the first measurement update has been applied (freshly
-    /// initialized or seed-grid states carry no innovation history yet).
+    /// `None` until the first measurement update has been applied (a state
+    /// started from an orbit carries no innovation history yet).
     pub nis_ema: Option<f64>,
 
+    /// Ephemerides, time scales and filter tuning shared by every state.
     pub shared_ctx: &'state_lf KalmanContext,
 }
 
@@ -193,7 +158,6 @@ pub struct KFStateSnapshot {
     pub r_obs: [f64; 3],
     pub v_obs: [f64; 3],
     pub universal_anomaly: Option<f64>,
-    pub kalman_gain: Option<[f64; 12]>,
     pub nis_ema: Option<f64>,
 }
 
@@ -208,7 +172,6 @@ impl<'state_lf> KFState<'state_lf> {
             r_obs: self.r_obs.as_slice().try_into().unwrap(),
             v_obs: self.v_obs.as_slice().try_into().unwrap(),
             universal_anomaly: self.universal_anomaly,
-            kalman_gain: self.kalman_gain.map(|k| k.as_slice().try_into().unwrap()),
             nis_ema: self.nis_ema,
         }
     }
@@ -225,7 +188,6 @@ impl KFStateSnapshot {
             r_obs: Vector3::from_column_slice(&self.r_obs),
             v_obs: Vector3::from_column_slice(&self.v_obs),
             universal_anomaly: self.universal_anomaly,
-            kalman_gain: self.kalman_gain.map(|k| Matrix6x2::from_column_slice(&k)),
             nis_ema: self.nis_ema,
             shared_ctx,
         }
@@ -233,97 +195,12 @@ impl KFStateSnapshot {
 }
 
 impl<'state_lf> KFState<'state_lf> {
-    pub fn update_epoch(
-        self,
-        obs_dataset: &ObsDataset,
-        obs: &Observation,
-    ) -> Result<Self, OutfitError> {
-        let new_epoch = obs.mjd_tt();
-        let observer = get_observer(obs_dataset, obs)?;
-
-        let helio_state1 = self
-            .shared_ctx
-            .get_ephem()
-            .helio_observer_state(observer, new_epoch)?;
-
-        Ok(Self {
-            epoch: new_epoch,
-            r_obs: helio_state1.helio_cart_pos,
-            v_obs: helio_state1.helio_cart_vel,
-            ..self
-        })
-    }
-
-    /// Initialize a topocentric Kalman filter state from a pair of observations.
-    ///
-    /// Implements the HelioLinC-inspired initialization strategy: the unknown
-    /// topocentric range $\rho$ is resolved from a prior on the heliocentric
-    /// distance $r = 1/\gamma$ via [`crate::topocentric_kf::single_kalman::init::topocentric_range`], and the radial velocity
-    /// $\dot{\rho}$ is set to zero (no radial motion prior).
-    ///
-    /// The state is expressed in the **heliocentric ecliptic mean J2000** frame.
-    ///
-    /// Initialization steps
-    /// --------------------
-    /// 1. Compute line-of-sight $\hat{\rho}$ and $\dot{\hat{\rho}}$ from
-    ///    `mid_point` and `mid_speed`.
-    /// 2. Resolve $\rho$ from the Al-Kashi equation given $\gamma$.
-    /// 3. Estimate $\sigma_\gamma$ from angular rate errors and the distance
-    ///    range $[r_{min}, r_{max}]$ via [`crate::topocentric_kf::single_kalman::init::estimate_sigma_gamma`].
-    /// 4. Derive covariance scale factors via [`crate::topocentric_kf::single_kalman::init::estimate_init_sigmas`].
-    /// 5. Assemble heliocentric state:
-    ///
-    /// $$\mathbf{r} = \mathbf{r}_{obs} + \rho\,\hat{\rho}$$
-    ///
-    /// $$\mathbf{v} = \mathbf{v}_{obs} + \rho\,\dot{\hat{\rho}}$$
-    ///
-    /// 6. Build $P_0$ via [`crate::topocentric_kf::single_kalman::init::initial_covariance`].
-    ///
-    /// Arguments
-    /// ---------
-    /// * `mid_point` – Midpoint angular coordinates $(\alpha, \delta)$ in radians.
-    /// * `mid_speed` – Angular velocity $(\dot{\alpha}, \dot{\delta})$ in rad/day.
-    /// * `r_obs` – Heliocentric position of the observer at $t_{mid}$ (AU).
-    /// * `v_obs` – Heliocentric velocity of the observer at $t_{mid}$ (AU/day).
-    /// * `t_mid` – Reference epoch (MJD TT).
-    /// * `n_sigma` – Number of $\sigma_\omega$ used to derive the distance bounds
-    ///   $[r_{min}, r_{max}]$ via [`crate::topocentric_kf::single_kalman::init::estimate_r_bounds`]. A value of `3.0` is
-    ///   recommended for conservative initialization.
-    ///
-    /// Return
-    /// ------
-    /// * `Some(KFState)` – Initialized state vector and covariance.
-    /// * `None` – If no positive topocentric range solution exists for the given $\gamma$.
-    pub fn init_kf_state(
-        obs_dataset: &ObsDataset,
-        first_obs: &Observation,
-        second_obs: &Observation,
-        n_sigma: f64,
-        state: &'state_lf KalmanContext,
-    ) -> Result<KFState<'state_lf>, EngineError> {
-        init_kf_state(obs_dataset, first_obs, second_obs, n_sigma, state)
-    }
-
-    /// Euclidean distance (AU) between the mean heliocentric positions of two
-    /// states.
-    ///
-    /// Each state is converted from attributable to Cartesian coordinates using
-    /// the observer geometry stored at its own epoch.
-    pub fn position_distance_au(&self, other: &KFState) -> f64 {
-        let pos_a = self.to_cartesian().pos;
-        let pos_b = other.to_cartesian().pos;
-        (pos_a - pos_b).norm()
-    }
-
     /// Compute the $2\times2$ sky-plane covariance matrix $\Sigma_{sky} = HPH^\top$.
     ///
-    /// Return
-    /// ------
-    /// * `Ok(Matrix2)` – Sky covariance in radians².
-    /// * `Err` – If the observation Jacobian cannot be evaluated.
-    pub fn sky_covariance(&self) -> Result<Matrix2<f64>, ObservationJacobianError> {
-        let h = observation_jacobian()?;
-        Ok(h * self.covariance * h.transpose())
+    /// In radians². With the constant observation Jacobian `H = [I₂ | 0]`
+    /// this is the upper-left 2 × 2 block of `P`.
+    pub fn sky_covariance(&self) -> Matrix2<f64> {
+        OBSERVATION_JACOBIAN * self.covariance * OBSERVATION_JACOBIAN.transpose()
     }
 
     /// Compute the $6\times6$ Cartesian covariance $J P J^\top$, where $J$ is the
@@ -340,13 +217,6 @@ impl<'state_lf> KFState<'state_lf> {
         j * self.covariance * j.transpose()
     }
 
-    pub fn last_gain_frobenius_norm(&self) -> f64 {
-        self.kalman_gain
-            .as_ref()
-            .map(|k| k.norm())
-            .unwrap_or(f64::NAN)
-    }
-
     /// Convert the filter state to Keplerian orbital elements.
     ///
     /// The state vector is stored in **attributable coordinates**
@@ -360,64 +230,16 @@ impl<'state_lf> KFState<'state_lf> {
         OrbitalElements::from_orbital_state(&cart.pos, &cart.vel, self.epoch)
     }
 
-    /// Propagate the Kalman state to epoch `t_prop` using the universal-variable
-    /// two-body formulation.
-    ///
-    /// The position and velocity are extracted from the state vector `x`,
-    /// propagated via the universal-variable two-body propagator, and repacked into a new [`KFState`].
-    /// The covariance matrix is propagated using the analytic State Transition
-    /// Matrix (STM) derived from the Lagrange coefficients.
-    ///
-    /// State Transition Matrix
-    /// -----------------------
-    /// The universal-variable propagator expresses the propagated state via
-    /// the Lagrange coefficients $(f, g, \dot{f}, \dot{g})$:
-    ///
-    /// $$r_1 = f \cdot r_0 + g \cdot v_0$$
-    /// $$v_1 = \dot{f} \cdot r_0 + \dot{g} \cdot v_0$$
-    ///
-    /// The resulting STM is block-diagonal:
-    ///
-    /// $$F = \begin{pmatrix} f \cdot I_3 & g \cdot I_3 \\ \dot{f} \cdot I_3 & \dot{g} \cdot I_3 \end{pmatrix}$$
-    ///
-    /// The covariance is then propagated as:
-    ///
-    /// $$P_1 = F \cdot P_0 \cdot F^\top$$
-    ///
-    /// Arguments
-    /// ---------
-    /// * `t_prop` – Target epoch (days, MJD).
-    ///
-    /// Return
-    /// ------
-    /// * `Ok(KFState)` – Propagated state and covariance at `t_prop`.
-    /// * `Err(OutfitError)` – If the universal Kepler solver fails.
-    pub fn propagate(
-        &self,
-        obs_dataset: &ObsDataset,
-        obs: &Observation,
-    ) -> Result<Self, PropagateError> {
-        propagate_kf(
-            self,
-            obs_dataset,
-            obs,
-            self.shared_ctx.get_q0(),
-            self.shared_ctx.get_dt_ref(),
-        )
-    }
-
     /// Propagate the filter state to a given epoch without consuming an
     /// observation.
     ///
-    /// This is the read-only prediction primitive, intended for generating a
-    /// [`SearchRegion`](crate::topocentric_kf::kalman_bank::ellipse_region_finder::SearchRegion) at a future
-    /// epoch before any observation is available. The observer heliocentric
-    /// state at `t_prop` must be supplied by the caller (typically resolved
-    /// from [`crate::topocentric_kf::observer_state::EphemState::helio_observer_state`]).
-    ///
-    /// Unlike [`KFState::propagate`], this method does **not** require an
-    /// [`Observation`] and does **not** modify the bank — it returns a new
-    /// `KFState` leaving `self` intact.
+    /// This is the read-only prediction primitive: it builds the state from
+    /// which a [`SearchRegion`](crate::topocentric_kf::search_region::SearchRegion)
+    /// is derived before any observation of the target epoch is associated.
+    /// The observer heliocentric state at `t_prop` must be supplied by the
+    /// caller (typically resolved from
+    /// [`crate::topocentric_kf::observer_state::EphemState::helio_observer_state`]).
+    /// Returns a new `KFState`, leaving `self` intact.
     ///
     /// Arguments
     /// ---------
@@ -495,8 +317,6 @@ impl<'state_lf> KFState<'state_lf> {
     /// # Arguments
     ///
     /// * `new_obs`  – The new astrometric observation.
-    /// * `r_obs`    – Unused by the attributable observation model; kept only
-    ///   for interface compatibility with `observation_jacobian`.
     ///
     /// # Returns
     ///
@@ -521,49 +341,23 @@ impl<'state_lf> KFState<'state_lf> {
     ///
     /// $$\Sigma_{sky} = H P H^\top, \qquad H = \begin{pmatrix} 1 & 0 & 0 & 0 & 0 & 0 \\ 0 & 1 & 0 & 0 & 0 & 0 \end{pmatrix}$$
     ///
-    /// (see `observation_jacobian`), which reduces to simply reading off the
-    /// $(\alpha, \alpha)$ and $(\delta, \delta)$ entries of $P$.
-    ///
-    /// The resulting 1-σ errors are:
-    ///
-    /// $$\sigma_\alpha = \sqrt{(\Sigma_{sky})_{00}}, \quad
-    ///   \sigma_\delta = \sqrt{(\Sigma_{sky})_{11}}$$
-    ///
-    /// Arguments
-    /// ---------
-    /// * `r_obs` – Unused by the attributable observation model; kept only for
-    ///   interface compatibility with `observation_jacobian`.
-    ///
-    /// Returns
-    /// -------
-    /// * `Ok(EquCoord)` – Sky position with propagated 1-σ uncertainties, in radians.
-    /// * `Err(ObservationJacobianError)` – Propagated from `observation_jacobian`;
-    ///   in practice always `Ok` for the current (constant) Jacobian.
-    pub fn to_equ_coord(&self) -> Result<EquCoord, ObservationJacobianError> {
-        // RA/Dec are directly the first two attributable state components.
-        let ra = self.state[0];
-        let dec = self.state[1];
-
-        // Propagate covariance through H = [I_2 | 0]
-        let h = observation_jacobian()?;
-        let sigma_sky = h * self.covariance * h.transpose(); // 2x2
-
-        let sigma_ra = sigma_sky[(0, 0)].max(0.0).sqrt();
-        let sigma_dec = sigma_sky[(1, 1)].max(0.0).sqrt();
-
-        Ok(EquCoord::new(ra, sigma_ra, dec, sigma_dec))
+    /// ([`Self::sky_covariance`]), which reduces to reading off the
+    /// $(\alpha, \alpha)$ and $(\delta, \delta)$ entries of $P$. The 1-σ
+    /// errors are $\sigma_\alpha = \sqrt{(\Sigma_{sky})_{00}}$ and
+    /// $\sigma_\delta = \sqrt{(\Sigma_{sky})_{11}}$, in radians.
+    pub fn to_equ_coord(&self) -> EquCoord {
+        let sigma_sky = self.sky_covariance();
+        EquCoord::new(
+            self.state[0],
+            sigma_sky[(0, 0)].max(0.0).sqrt(),
+            self.state[1],
+            sigma_sky[(1, 1)].max(0.0).sqrt(),
+        )
     }
 
+    /// Heliocentric Cartesian state (ecliptic J2000) of the object, from the
+    /// attributable state and the observer state stored at `self.epoch`.
     pub fn to_cartesian(&self) -> CartesianState {
         attributable_to_cartesian(&self.state, &self.r_obs, &self.v_obs)
     }
-}
-
-pub fn to_equinoctial(kepler_elem: &OrbitalElements) -> Result<EquinoctialElements, OutfitError> {
-    kepler_elem
-        .to_equinoctial()?
-        .as_equinoctial()
-        .ok_or(OutfitError::InvalidConversion(
-            "Conversion to equinoctial elements failed".to_string(),
-        ))
 }

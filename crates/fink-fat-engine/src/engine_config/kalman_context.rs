@@ -1,8 +1,8 @@
 //! # Shared Kalman runtime context configuration (`KalmanContextConfig`)
 //!
 //! This module bundles the ephemeris/UT1 state shared by every Kalman
-//! hypothesis in the engine (loaded once and reference-counted) together
-//! with the per-hypothesis tuning knobs from
+//! filter in the engine (loaded once and reference-counted) together
+//! with the filter tuning knobs from
 //! [`crate::engine_config::single_kalman_config::KalmanConfig`], producing a
 //! ready-to-use [`KalmanContext`] via [`KalmanContextConfig::build`].
 //!
@@ -12,8 +12,7 @@
 //! [`KalmanContextConfig::ut1_file_version`], loads the
 //! [`EphemState`] and hands it to [`KalmanContextConfig::build`]. Loading is
 //! comparatively expensive, so the context is built once at startup and
-//! shared (via `Arc`) across all banks/hypotheses rather than
-//! per-hypothesis.
+//! shared (via `Arc`) across every filter.
 
 use std::sync::Arc;
 
@@ -51,8 +50,8 @@ pub struct KalmanContextConfig {
     /// `Some(version)` pins a specific EOP2 file of the JPL.
     pub ut1_file_version: Option<String>,
 
-    /// Per-hypothesis Kalman filter tuning shared by every hypothesis built
-    /// from this context. See [`KalmanConfig`].
+    /// Kalman filter tuning shared by every filter built from this
+    /// context. See [`KalmanConfig`].
     pub config: KalmanConfig,
 }
 
@@ -112,13 +111,13 @@ impl Validate for KalmanContextConfig {
     }
 }
 
-/// Runtime context shared by every Kalman hypothesis: the ephemeris and UT1
+/// Runtime context shared by every Kalman filter: the ephemeris and UT1
 /// data (behind an `Arc`, cheap to clone) and the filter tuning.
 #[derive(Debug, Clone)]
 pub struct KalmanContext {
     /// Planetary ephemeris and UT1 data, loaded once.
     pub ephem_state: Arc<EphemState>,
-    /// Per-hypothesis Kalman filter tuning.
+    /// Kalman filter tuning.
     pub config: KalmanConfig,
 }
 

@@ -57,27 +57,17 @@ pub const BATCH_SIZE: usize = 20;
 /// A server nothing listens on (port 1): every connection is refused.
 pub const UNREACHABLE_DATABASE_URL: &str = "postgres://finkfat:finkfat@127.0.0.1:1/finkfat_test";
 
-/// The 6 trajectory tables, in a fixed order.
-pub const TRAJECTORY_TABLES: [&str; 6] = [
-    "branches",
-    "kf_bank",
-    "branch_observations",
-    "hypotheses",
-    "kf_state",
-    "branch_best_state",
-];
+/// The 3 trajectory tables, in a fixed order.
+pub const TRAJECTORY_TABLES: [&str; 3] = ["branches", "branch_observations", "kf_state"];
 
-/// The 10 tables both the stream and `convert` load, in a fixed order. The
+/// The 7 tables both the stream and `convert` load, in a fixed order. The
 /// per-night tables are not among them: they are history, which `convert`
 /// does not rebuild (see [`night_digests`]).
-pub const TABLES: [&str; 10] = [
+pub const TABLES: [&str; 7] = [
     "observations",
     "branches",
-    "kf_bank",
     "branch_observations",
-    "hypotheses",
     "kf_state",
-    "branch_best_state",
     "archived_trajectories",
     "lineage_status",
     "lineage_overview",
@@ -101,8 +91,8 @@ pub fn reset_database(client: &mut Client) {
     client
         .batch_execute(
             "DROP SCHEMA IF EXISTS fink_fat_staging, fink_fat_retired CASCADE;
-             DROP TABLE IF EXISTS branch_best_state, kf_state, hypotheses, branch_observations,
-                 kf_bank, branches, archived_trajectories, observations, fink_fat_sync_state,
+             DROP TABLE IF EXISTS kf_state, branch_observations, branches,
+                 archived_trajectories, observations, fink_fat_sync_state,
                  orbit_fit_failures, skybot_obs_status, lineage_status,
                  lineage_admin_commands, lineage_overview, night_lineage_updates,
                  night_summary, refinery_schema_history
@@ -175,7 +165,7 @@ pub fn trajectory_digests(client: &mut impl GenericClient) -> Vec<(i64, String)>
         .collect()
 }
 
-/// [`digest`] of each of the 10 loaded tables, in [`TABLES`] order.
+/// [`digest`] of each of the 7 loaded tables, in [`TABLES`] order.
 pub fn table_digests(client: &mut impl GenericClient) -> Vec<(i64, String)> {
     TABLES.iter().map(|table| digest(client, table)).collect()
 }
@@ -346,7 +336,7 @@ pub fn build_rows(client: &mut Client, branches: &[&Branch<'_, '_>]) -> Trajecto
     let ids = referenced_obs_ids(branches);
     let obs_index = night_sync::fetch_obs_index(client, &ids).expect("observation index");
     assert_eq!(obs_index.len(), ids.len(), "every observation is published");
-    TrajectoryRows::build_for(branches, &obs_index).expect("build rows")
+    TrajectoryRows::build_for(branches, &obs_index)
 }
 
 /// A sink on the test database, with the outbox and archive log of

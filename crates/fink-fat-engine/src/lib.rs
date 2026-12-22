@@ -5,6 +5,6 @@ pub mod logging;
 
 pub mod seeding;
 
-pub mod spacetime_bucket;
+pub mod sky_index;
 
 pub mod topocentric_kf;
