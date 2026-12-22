@@ -7,7 +7,7 @@
 //! branches. [`purge_stale_lineages`](super::pruning::purge_stale_lineages)
 //! therefore did two things at once: it stopped propagating a stale lineage
 //! (the point — a coasting zombie keeps widening its error box, mis-associating,
-//! and burning a whole `KFBank` worth of propagation every visit) **and** it
+//! and paying a Kalman propagation every visit) **and** it
 //! destroyed that lineage's accumulated `track_ids`, which is the
 //! reconstruction itself.
 //!
@@ -18,12 +18,11 @@
 //! stop being propagated *and* keep its result.
 //!
 //! [`ArchivedTrajectory`] is that result. It is deliberately **not** a
-//! [`Branch`](super::Branch): a `Branch` owns a
-//! [`KFBank`](crate::topocentric_kf::kalman_bank::KFBank) holding dozens of
-//! hypotheses (the run above averaged 87 per branch), which is exactly the
-//! state we want to stop paying for. What downstream consumers actually read
-//! off a finished trajectory is its observation list, so that — plus enough
-//! provenance to rank, group and audit it — is all this keeps.
+//! [`Branch`](super::Branch), which keeps a live filter borrowing the
+//! Kalman context. What downstream consumers actually read off a finished
+//! trajectory is its observation list, so that — plus its last filter
+//! state and enough provenance to rank, group and audit it — is all this
+//! keeps.
 
 use photom::observation_dataset::ObsId;
 
@@ -72,12 +71,10 @@ pub struct ArchivedTrajectory {
     /// Night index at which the lineage was archived — always
     /// `>= last_real_update_step` by at least the staleness budget.
     pub archived_at_step: usize,
-    /// The MAP hypothesis's Kalman state at the moment of archiving.
+    /// The lineage filter's Kalman state at the moment of archiving.
     ///
-    /// Deliberately **one** state and not the bank: a bank averaged ~87
-    /// hypotheses on the reference run (~52 kB), which is the cost this type
-    /// exists to shed, while a single snapshot is ~530 B. That one state is
-    /// enough to make a closed arc *propagatable* —
+    /// That one state (~530 B) is enough to make a closed arc
+    /// *propagatable* —
     /// [`KFStateSnapshot::into_kf_state`] reattaches the live
     /// [`KalmanContext`](crate::engine_config::kalman_context::KalmanContext),
     /// after which [`KFState::predict`](crate::topocentric_kf::single_kalman::KFState::predict)
@@ -88,7 +85,7 @@ pub struct ArchivedTrajectory {
     /// propagated, and `last_real_update_step` is a *night index*, not even
     /// an epoch. This field is what makes fragment linkage possible.
     pub map_state: KFStateSnapshot,
-    /// Running absolute-magnitude (`H`) estimate carried over from the bank,
+    /// Running absolute-magnitude (`H`) estimate carried over from the filter,
     /// `None` if the lineage never consumed a real observation.
     ///
     /// `H` is the object's *intrinsic* brightness, unlike apparent magnitude

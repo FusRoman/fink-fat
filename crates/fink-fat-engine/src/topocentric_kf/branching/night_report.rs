@@ -146,7 +146,7 @@ struct BranchUpdate<'a> {
 }
 
 /// [`lineage_night_updates`] over the fields it reads, so it can be tested
-/// without building Kalman banks.
+/// without building Kalman filters.
 fn updates_of<'a>(
     branches: impl IntoIterator<Item = BranchUpdate<'a>>,
     step: usize,

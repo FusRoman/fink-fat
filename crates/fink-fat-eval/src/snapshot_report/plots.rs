@@ -10,19 +10,6 @@ use crate::snapshot_report::efficacy::ReconstructionOutcome;
 use crate::snapshot_report::{efficacy::ReconstructionEfficacy, stats::SnapshotStats};
 use crate::tracking_report::plots::{plot_bar_chart, plot_histogram, plot_signed_histogram};
 
-/// Histogram of hypotheses-per-branch across the snapshot.
-pub fn plot_hypotheses_per_branch_histogram(
-    stats: &SnapshotStats,
-    output_path: &Utf8Path,
-) -> Result<()> {
-    plot_histogram(
-        &stats.hypotheses_per_branch_samples,
-        "Hypotheses per branch (snapshot)",
-        "Hypotheses in branch",
-        output_path,
-    )
-}
-
 /// Histogram of observations-per-branch (track length) across the snapshot.
 pub fn plot_track_length_histogram(stats: &SnapshotStats, output_path: &Utf8Path) -> Result<()> {
     plot_histogram(

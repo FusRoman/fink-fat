@@ -1,6 +1,6 @@
 //! Candidate-filtering methods for the MOT candidate-contamination study.
 //!
-//! Every filter takes the candidates found inside a Kalman bank's error box
+//! Every filter takes the candidates found inside a lineage filter's error box
 //! (plus a shared per-visit [`FilterContext`]) and returns a keep-mask over
 //! them. `mot_analysis` evaluates each filter in *shadow mode* — every
 //! filter sees the same raw candidate set, so their counters are directly
@@ -15,10 +15,10 @@
 use fink_fat_engine::topocentric_kf::{
     branching::{
         candidate_search::CandidateMatch,
-        detection_probability::{phase_correction, predicted_apparent_magnitude},
         llr_score::{observation_llr_delta, photometric_llr_delta},
     },
-    kalman_bank::{KFBank, ellipse_region_finder::SearchRegion},
+    kalman_bank::ellipse_region_finder::SearchRegion,
+    lineage_filter::LineageFilter,
     single_kalman::update::wrap_angle,
 };
 use nalgebra::{Matrix2, Vector2};
@@ -26,7 +26,7 @@ use outfit::constants::RAD2ARC;
 
 // ── Per-visit shared context ─────────────────────────────────────────────
 
-/// Weighted-mean apparent motion of the predicted bank, reduced to a
+/// Predicted apparent motion of the lineage filter, reduced to a
 /// tangent-plane direction and speed.
 #[derive(Debug, Clone, Copy)]
 pub struct Motion {
@@ -35,7 +35,7 @@ pub struct Motion {
     pub uy: f64,
     /// Tangent-plane angular speed (rad/day).
     pub speed_rad_day: f64,
-    /// Weighted-mean declination used for the `cosδ` de-projection.
+    /// Declination used for the `cosδ` de-projection.
     pub mean_dec: f64,
 }
 
@@ -53,18 +53,15 @@ pub struct LastAccepted {
 pub struct FilterContext<'a> {
     pub region: &'a SearchRegion,
     pub visit_epoch: f64,
-    /// Predicted apparent magnitude from the bank's running `H` estimate and
-    /// its MAP hypothesis's predicted geometry — `None` before the first
-    /// real update (no magnitude history yet).
+    /// Predicted apparent magnitude from the filter's running `H` estimate
+    /// and its predicted geometry — `None` before the first real update (no
+    /// magnitude history yet).
     pub predicted_mag: Option<f64>,
-    /// `None` when the mixture's motion direction is degenerate (zero norm).
+    /// `None` when the motion direction is degenerate (zero norm).
     pub motion: Option<Motion>,
-    /// 1-σ cross-track extent of the predicted mixture (arcsec), including
-    /// both per-component innovation covariance and inter-component spread.
+    /// 1-σ cross-track extent of the predicted search region (arcsec).
     pub sigma_cross_arcsec: Option<f64>,
     pub last_accepted: Option<LastAccepted>,
-    pub n_hypotheses: usize,
-    pub map_weight_fraction: f64,
     pub n_real_updates: usize,
     /// Local alert density (alerts/sr) around the region center — the
     /// clutter background `λ_clutter` used by [`TopKGate`]'s ranking score.
@@ -78,84 +75,34 @@ impl<'a> FilterContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         region: &'a SearchRegion,
-        predicted_bank: &KFBank<'_, '_>,
+        predicted_filter: &LineageFilter<'_, '_>,
         last_accepted: Option<LastAccepted>,
         visit_epoch: f64,
         n_real_updates: usize,
         clutter_density: f64,
         photometric_sigma_mag: f64,
     ) -> Self {
-        let hypotheses = predicted_bank.hypotheses();
-        let n_hypotheses = hypotheses.len();
-
-        // Normalized weights (log-weights are unnormalized — see
-        // `geometry_diagnostic`'s note in `mot_analysis`).
-        let weights: Vec<f64> = hypotheses.iter().map(|h| h.log_weight.exp()).collect();
-        let total_weight: f64 = weights.iter().sum();
-        let map_weight_fraction = if total_weight > 0.0 {
-            weights.iter().fold(0.0, |a: f64, &w| a.max(w)) / total_weight
-        } else {
-            0.0
-        };
-
-        let motion = (total_weight > 0.0)
-            .then(|| {
-                let (mut ra_dot, mut dec_dot, mut dec) = (0.0, 0.0, 0.0);
-                for (w, h) in weights.iter().zip(hypotheses) {
-                    ra_dot += w * h.kf.state[2];
-                    dec_dot += w * h.kf.state[3];
-                    dec += w * h.kf.state[1];
-                }
-                let (ra_dot, dec_dot, mean_dec) = (
-                    ra_dot / total_weight,
-                    dec_dot / total_weight,
-                    dec / total_weight,
-                );
-                let vx = ra_dot * mean_dec.cos();
-                let vy = dec_dot;
-                let speed = (vx * vx + vy * vy).sqrt();
-                (speed > 0.0).then_some(Motion {
-                    ux: vx / speed,
-                    uy: vy / speed,
-                    speed_rad_day: speed,
-                    mean_dec,
-                })
-            })
-            .flatten();
-
-        let predicted_mag = predicted_bank
-            .absolute_magnitude_estimate()
-            .zip(predicted_bank.best())
-            .map(|(h_estimate, best)| {
-                let helio = best.kf.to_cartesian().pos;
-                let delta_topocentric_au = best.kf.state[4];
-                // The running H has the phase term removed, so it has to be put
-                // back at this geometry — comparing a phase-corrected H against
-                // an uncorrected apparent magnitude would inject exactly the
-                // systematic the correction exists to remove.
-                predicted_apparent_magnitude(
-                    h_estimate,
-                    helio.norm(),
-                    delta_topocentric_au,
-                    phase_correction(
-                        &helio,
-                        &best.kf.r_obs,
-                        predicted_bank.config.slope_parameter_g,
-                    ),
-                )
-            });
+        let state = &predicted_filter.kf().state;
+        let (ra_dot, dec_dot, mean_dec) = (state[2], state[3], state[1]);
+        let vx = ra_dot * mean_dec.cos();
+        let vy = dec_dot;
+        let speed = (vx * vx + vy * vy).sqrt();
+        let motion = (speed > 0.0).then_some(Motion {
+            ux: vx / speed,
+            uy: vy / speed,
+            speed_rad_day: speed,
+            mean_dec,
+        });
 
         let sigma_cross_arcsec = motion.and_then(|m| sigma_cross_of_region(region, &m));
 
         Self {
             region,
             visit_epoch,
-            predicted_mag,
+            predicted_mag: predicted_filter.predicted_apparent_magnitude(),
             motion,
             sigma_cross_arcsec,
             last_accepted,
-            n_hypotheses,
-            map_weight_fraction,
             n_real_updates,
             clutter_density,
             photometric_sigma_mag,
@@ -172,10 +119,11 @@ impl<'a> FilterContext<'a> {
     }
 }
 
-/// 1-σ cross-track extent of the mixture (arcsec): weighted total of each
-/// component's innovation covariance projected on the cross-track direction,
-/// plus the cross-track spread of the component centers around the region
-/// center (law of total variance).
+/// 1-σ cross-track extent of the search region (arcsec): the weighted total
+/// of each component's innovation covariance projected on the cross-track
+/// direction, plus the cross-track spread of the component centers around
+/// the region center (law of total variance; a lineage filter's region has
+/// a single component, centered).
 fn sigma_cross_of_region(region: &SearchRegion, motion: &Motion) -> Option<f64> {
     if region.components.is_empty() {
         return None;
@@ -251,17 +199,20 @@ impl CandidateFilter for PhotometricGate {
     }
 }
 
-/// Shared "is the bank converged" test used by the filters that rely on the
-/// bank's motion estimate being trustworthy — same thresholds as the
-/// `confident` split in `mot_analysis`'s geometry diagnostics.
-fn bank_confident(ctx: &FilterContext<'_>) -> bool {
-    ctx.n_hypotheses <= 3 && ctx.map_weight_fraction >= 0.9 && ctx.n_real_updates >= 5
+/// Real updates after which a lineage's motion estimate is trusted — the
+/// `confident` split of `mot_analysis`'s geometry diagnostics.
+pub const CONFIDENT_MIN_REAL_UPDATES: usize = 5;
+
+/// Shared "is the filter converged" test used by the filters that rely on
+/// the filter's motion estimate being trustworthy.
+fn filter_confident(ctx: &FilterContext<'_>) -> bool {
+    ctx.n_real_updates >= CONFIDENT_MIN_REAL_UPDATES
 }
 
 // ── F2: direction-consistency gate (OC-SORT's OCM) ───────────────────────
 
 /// Reject candidates whose direction from the last accepted observation
-/// disagrees with the bank's predicted motion direction. The angular
+/// disagrees with the filter's predicted motion direction. The angular
 /// tolerance widens automatically at small separations, where astrometric
 /// noise dominates the direction: `θ_eff = max(θ, atan2(tol, sep))`.
 pub struct DirectionGate {
@@ -269,8 +220,8 @@ pub struct DirectionGate {
     /// Positional tolerance (arcsec) folded into the effective angle — no
     /// direction judgement is possible below this separation.
     pub tol_arcsec: f64,
-    /// Only act when `bank_confident` holds — the first shadow run showed
-    /// the plain variant's `removed_TRUE` concentrated where the bank's
+    /// Only act when `filter_confident` holds — the first shadow run showed
+    /// the plain variant's `removed_TRUE` concentrated where the filter's
     /// motion estimate isn't trustworthy yet.
     pub confident_only: bool,
 }
@@ -282,7 +233,7 @@ impl CandidateFilter for DirectionGate {
     }
 
     fn keep_mask(&self, ctx: &FilterContext<'_>, candidates: &[CandidateMatch<'_>]) -> Vec<bool> {
-        if self.confident_only && !bank_confident(ctx) {
+        if self.confident_only && !filter_confident(ctx) {
             return vec![true; candidates.len()];
         }
         let (Some(motion), Some(last)) = (ctx.motion, ctx.last_accepted) else {
@@ -315,7 +266,7 @@ impl CandidateFilter for DirectionGate {
 
 /// Reject candidates whose implied angular rate (separation from the last
 /// accepted observation over the elapsed time) is incompatible with the
-/// bank's predicted rate: keep iff
+/// filter's predicted rate: keep iff
 /// `expected/factor - tol <= sep <= expected*factor + tol`, where
 /// `expected = speed·dt`. Complements [`DirectionGate`]: direction vs. norm.
 pub struct RateGate {
@@ -333,7 +284,7 @@ impl CandidateFilter for RateGate {
     }
 
     fn keep_mask(&self, ctx: &FilterContext<'_>, candidates: &[CandidateMatch<'_>]) -> Vec<bool> {
-        if self.confident_only && !bank_confident(ctx) {
+        if self.confident_only && !filter_confident(ctx) {
             return vec![true; candidates.len()];
         }
         let (Some(motion), Some(last)) = (ctx.motion, ctx.last_accepted) else {
@@ -395,7 +346,7 @@ impl CandidateFilter for CrossTrackGate {
 
 // ── F5: best-relative likelihood gate (PKF's ambiguity check) ────────────
 
-/// Keep only candidates whose mixture likelihood is within a factor `alpha`
+/// Keep only candidates whose predictive likelihood is within a factor `alpha`
 /// of the visit's best candidate. Directly reduces branching; the known
 /// failure mode (an interloper closer to the predicted center than the true
 /// point) is exactly what `removed_true` measures.
@@ -472,14 +423,12 @@ impl CandidateFilter for TopKGate {
 
 // ── F6: confidence-adaptive chi-square gate ──────────────────────────────
 
-/// Once the bank is converged (few hypotheses, dominant MAP weight, enough
-/// real updates), tighten the effective Mahalanobis gate from the engine's
-/// generous `gate_chi2` (χ²=23 ≈ 5σ) down to `chi2_confident`. Unconverged
-/// banks keep everything — their error boxes are legitimately wide.
+/// Once the filter is converged (enough real updates), tighten the effective
+/// Mahalanobis gate from the engine's generous `gate_chi2` down to
+/// `chi2_confident`. Unconverged filters keep everything — their error
+/// boxes are legitimately wide.
 pub struct AdaptiveChi2Gate {
     pub chi2_confident: f64,
-    pub max_hypotheses: usize,
-    pub min_map_weight: f64,
     pub min_real_updates: usize,
 }
 
@@ -489,10 +438,7 @@ impl CandidateFilter for AdaptiveChi2Gate {
     }
 
     fn keep_mask(&self, ctx: &FilterContext<'_>, candidates: &[CandidateMatch<'_>]) -> Vec<bool> {
-        let confident = ctx.n_hypotheses <= self.max_hypotheses
-            && ctx.map_weight_fraction >= self.min_map_weight
-            && ctx.n_real_updates >= self.min_real_updates;
-        if !confident {
+        if ctx.n_real_updates < self.min_real_updates {
             return vec![true; candidates.len()];
         }
         candidates
@@ -513,7 +459,7 @@ impl CandidateFilter for AdaptiveChi2Gate {
 /// The cross-track, relative-likelihood and photometric gates remove a large
 /// share of the wrong candidates for a negligible loss of true observations.
 /// The direction and rate gates lose more true observations, mostly in
-/// unconverged banks, hence their `confident_only` variants. An adaptive-χ²
+/// unconverged filters, hence their `confident_only` variants. An adaptive-χ²
 /// gate is left out: its losses fall on NEOs. [`TopKGate`] bounds the long
 /// tail of the per-visit candidate count by construction, swept over several
 /// values of k; its `removed_true` breakdown by population shows whether a
@@ -566,15 +512,11 @@ pub fn default_filter_suite() -> Vec<Box<dyn CandidateFilter>> {
         // Adaptive χ²: kept in shadow only (NEO-costly), at looser levels.
         Box::new(AdaptiveChi2Gate {
             chi2_confident: 13.8,
-            max_hypotheses: 3,
-            min_map_weight: 0.9,
-            min_real_updates: 5,
+            min_real_updates: CONFIDENT_MIN_REAL_UPDATES,
         }),
         Box::new(AdaptiveChi2Gate {
             chi2_confident: 11.83,
-            max_hypotheses: 3,
-            min_map_weight: 0.9,
-            min_real_updates: 5,
+            min_real_updates: CONFIDENT_MIN_REAL_UPDATES,
         }),
         // Rank-and-cap: bounds the per-visit candidate count by construction
         // (see TopKGate's doc). k=5 is the user's target and goes in the

@@ -68,7 +68,7 @@ mod common;
 use std::collections::HashSet;
 
 use common::{
-    database_url, load_fixture, night_observations, seeding_context,
+    NIGHTS_TO_FIRST_LINEAGES, database_url, load_fixture, night_observations, seeding_context,
     sql::{
         TRAJECTORY_TABLES, UNREACHABLE_DATABASE_URL, advance, assert_tables_match_convert,
         build_rows, connect, count, database, digest, file_len, final_collection, fink_fat_db,
@@ -76,7 +76,9 @@ use common::{
         observation_rows, open_sink, publish_observations, recorded_run, replay, reset_database,
         run_position, sync, sync_record_of, sync_state_record, table_digests, trajectory_digests,
     },
-    stream::{DIA_OBJECT_ID_OFFSET, engine_config, storage_dir, synthetic_alerts},
+    stream::{
+        DIA_OBJECT_ID_OFFSET, archiving_engine_config, engine_config, storage_dir, synthetic_alerts,
+    },
 };
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
@@ -435,7 +437,9 @@ fn a_delta_repairs_diverging_tables() {
     reset_database(&mut client);
     let mut sink = open_sink(&config);
 
-    let collection = sync_nights(&mut sink, &obs_dataset, &night_ids[..3], &config, &ctx);
+    // Up to the night the first lineages start.
+    let nights = &night_ids[..=NIGHTS_TO_FIRST_LINEAGES];
+    let collection = sync_nights(&mut sink, &obs_dataset, nights, &config, &ctx);
     let reference = trajectory_digests(&mut client);
     let [missing, moved, ..] = collection.branches.as_slice() else {
         panic!("the fixture must leave at least two branches");
@@ -518,7 +522,13 @@ fn an_empty_delta_only_advances_the_record() {
     reset_database(&mut client);
     let mut sink = open_sink(&config);
 
-    let collection = sync_nights(&mut sink, &obs_dataset, &night_ids[..3], &config, &ctx);
+    // Up to the night the first lineages start, so there are rows to keep.
+    let nights = &night_ids[..=NIGHTS_TO_FIRST_LINEAGES];
+    let collection = sync_nights(&mut sink, &obs_dataset, nights, &config, &ctx);
+    assert!(
+        !collection.branches.is_empty(),
+        "the fixture must leave branches"
+    );
     let tables = trajectory_digests(&mut client);
     let before = sync_state_record(&mut client);
 
@@ -564,9 +574,9 @@ fn a_converted_older_snapshot_is_caught_up_by_a_delta() {
     let mut sink = open_sink(&config);
 
     // The engine runs a few nights without syncing; `convert` loads its
-    // state after the second.
+    // state once the first lineages exist.
     let mut older = new_run();
-    for &night_id in &night_ids[..2] {
+    for &night_id in &night_ids[..=NIGHTS_TO_FIRST_LINEAGES] {
         older = advance(older, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
     }
@@ -581,8 +591,16 @@ fn a_converted_older_snapshot_is_caught_up_by_a_delta() {
     assert_eq!(converted.last_synced_night, None);
     assert_eq!(converted.run, Some(run_position(&older)));
 
+    assert!(
+        !older.branches.is_empty(),
+        "the converted state must hold branches"
+    );
+
+    // Then up to the window's 11th night, where branches extended, pruned or
+    // merged since the convert replace some of its own: the delta creates
+    // and removes.
     let mut newer = older.clone();
-    for &night_id in &night_ids[2..5] {
+    for &night_id in &night_ids[NIGHTS_TO_FIRST_LINEAGES + 1..11] {
         newer = advance(newer, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
     }
@@ -1073,7 +1091,8 @@ fn the_v3_migration_upgrades_a_v2_database_with_data() {
     let _database = lock_database();
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = synthetic_alerts(&obs_dataset);
-    let config = engine_config(&storage_dir(&tmp, "upgrade"));
+    // Archiving: the kept archive rows are part of what is upgraded.
+    let config = archiving_engine_config(&storage_dir(&tmp, "upgrade"));
     let ctx = kalman_context(&config);
     let mut client = connect();
 

@@ -85,7 +85,7 @@ pub const SNAPSHOT_MAGIC: [u8; 8] = *b"FFATSNAP";
 
 /// Snapshot format version written and read by this build — the only one it
 /// reads (see the [module doc](self#snapshot-file-format)).
-pub const SNAPSHOT_VERSION: u32 = 5;
+pub const SNAPSHOT_VERSION: u32 = 6;
 
 /// Byte length of the snapshot header: magic, version, padding.
 pub const SNAPSHOT_HEADER_LEN: usize = 16;
@@ -124,7 +124,7 @@ fn check_snapshot_header(bytes: &[u8]) -> Result<(), SnapshotError> {
 
 /// The full set of live branches tracked across nights — one entry per
 /// surviving candidate association history, possibly several per original
-/// bank once ambiguity has forced branching.
+/// lineage once ambiguity has forced branching.
 ///
 /// `Clone` is a full deep copy of every branch — fine for evaluation tools
 /// comparing two consecutive nights, never on the tracking path (see

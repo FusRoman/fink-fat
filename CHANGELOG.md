@@ -42,17 +42,62 @@ and uses [Semantic Versioning](https://semver.org/).
   model by default); orbits with a normalized RMS above 1 are dropped, and a
   tracklet shared by two chains goes to the one of lower RMS. Configured by
   the new `seeding.iod` section.
-- `KFBank` started from an orbit (`kalman_bank::from_orbit`): a single
-  hypothesis at the first detection of the chain, with a loose diagonal
-  prior (`seeding.iod.lineage_prior`), updated by every other detection of
-  the chain through the tracking's own predict and update.
+- Lineage filter (`topocentric_kf::lineage_filter::LineageFilter`): one
+  topocentric Kalman filter per branch, with its association history and
+  its absolute-magnitude estimate; its events go to the new log target
+  `lineage_filter`. `lineage_filter::from_orbit::filter_from_orbit` starts
+  it from an orbit: at the first detection of the chain, with a loose
+  diagonal prior (`seeding.iod.lineage_prior`), updated by every other
+  detection of the chain through the tracking's own predict and update.
+- Backfill at the start of a lineage
+  (`from_orbit::filter_from_orbit_with_backfill`): the new lineage also
+  takes the object's tracklets the chain skipped, on the window's nights
+  between the chain's first and last nights. The candidates lie within
+  `seeding.iod.backfill_radius` (new, default `1 arcmin`, `0` disables) of
+  the orbit's prediction; the filter's χ² gate decides, the most likely
+  tracklet of a night is taken and consumed, one lineage per tracklet, the
+  lowest RMS first. The discovery summary log counts them
+  (`n_backfilled_tracklets`). Single detections, tracks shorter than
+  `seeding.intra_night.min_span` and nights before the chain are not
+  recovered.
+- `tests/reconstruction.rs`: new baseline for the three-night seeding
+  (4330/4414 observations in the best branches, 4377 with the grid
+  seeding, purity still 100%): the gap is seeding latency at the start of
+  the arcs and short or single-detection nights. The test now prints, for
+  each incomplete trajectory, its missing observations night by night and
+  whether another branch, an archived lineage or nothing holds them.
+- `tests/sql_convert.rs`: the ZTF case tracks the shared 20-night fixture
+  window instead of one night, since one night no longer starts a lineage;
+  the one-night LSST case checks the survey parsing of `observations` only.
+- `tests/storage_crash_safety.rs`: the two `track` runs of the torn-archive
+  test start at the shared fixture window (`FIRST_NIGHT`), the second one
+  running to the fixture's end, and set
+  `advance_params.hard_stale_nights` through the environment: the
+  fixture's well-scored lineages are otherwise never archived before its
+  end.
+- Tests that need archived trajectories (`storage_crash_safety`,
+  `stream_resume`, the V3 migration test of `stream_sql`) share
+  `common::HARD_STALE_NIGHTS` (3), through
+  `common::stream::archiving_engine_config` for the stream tests.
+- Tests that need branches after a few nights (`stream_sql`'s delta repair,
+  empty delta and convert-then-delta tests, `sync_readers`' open reader
+  test) run at least up to the night the first lineages start
+  (`common::NIGHTS_TO_FIRST_LINEAGES`): two or three nights no longer start
+  any.
+- `seeding::iod::fit_arc`: the Gauss fit of one arc as the seeding fits a
+  chain (error model, batch correction, RMS cut), for the evaluation tools.
 - `SeedingState::close_night` and `SeedingContext`: the seeding of one night
   in one call (intra-night linking, inter-night search, orbit determination,
   window eviction), and its read-only context built once at start-up.
   `fink_fat_io::seeding::context` builds the context from the configuration
   and the link-prior file it names.
 - `tests/seeding_discovery.rs`: three nights of a synthetic object give its
-  orbit, and one lineage, on the night that completes the chain.
+  orbit, and one lineage, on the night that completes the chain; on a later
+  night, the lineage filter predicts, searches and extends as the
+  one-hypothesis bank it replaces, and its snapshot gives it back.
+- `fink-fat-eval`: `seed_arc::seed_from_first_nights` starts a lineage from
+  the Gauss orbit of a true trajectory's first three nights, as the night
+  loop does.
 
 ### Changed
 
@@ -64,10 +109,31 @@ and uses [Semantic Versioning](https://semver.org/).
   take the `SeedingContext`; `close` no longer takes the dataset and the
   HEALPix binner. `fink_fat_stream::LiveNight::begin` and `Driver::new` take
   the `SeedingContext` too.
+- **One Kalman filter per branch**: `Branch` carries a `LineageFilter`
+  (`branch.filter`) instead of a `KFBank` (`branch.bank`). The MHT itself
+  (per-visit branching, null branch, LLR, top-B, N-scan, purge) is
+  unchanged. The LLR's $L(z)$ is the filter's predictive likelihood, and
+  the search region is the ellipse of its predicted Gaussian.
+- **Gate**: the `gate_chi2` gate now applies to every extension. The bank
+  protected its `min_hypotheses` best hypotheses from it, so a lineage of
+  one hypothesis was never gated out.
+- **Configuration**: the tracking reads only `gate_chi2`,
+  `search_region_chi2` and `slope_parameter_g` from `kfbank_config`, and no
+  longer `advance_params.top_k`; the other keys tune the bank of the
+  evaluation tools until it goes.
+- **API**: `find_candidates_for_bank` and
+  `find_candidates_for_bank_multi_region` become `find_candidates` and
+  `find_candidates_multi_region`; `BankCandidates` and `BankSearchResult`
+  become `LineageCandidates` and `LineageSearchResult`.
+  `Branch::from_seed_orbit` takes the started filter;
+  `Branch::from_observation` returns the filter's `Rejection` on failure.
+  `GateRecord` loses its hypothesis counts.
+- **Database and parquet export**: one `hypotheses` row (index 0, log-weight
+  0) and one `kf_state` per branch. The schema is unchanged.
 
-- **Snapshot format 5**: the snapshot holds the seeding state. A version-4
-  snapshot is refused with a message; the run starts again from an empty
-  storage. `BranchCollection::from_snapshot` returns a `Result`
+- **Snapshot format 6**: the snapshot holds the seeding state and the
+  branches' single filters. An older snapshot is refused with a message;
+  the run starts again from an empty storage. `BranchCollection::from_snapshot` returns a `Result`
   (`SnapshotError::Seeding` for an inconsistent seeding state).
 
 - Outfit 6 and photom 1.2 (photom 1.3 for `model_errors_applied`, from a
@@ -92,6 +158,19 @@ and uses [Semantic Versioning](https://semver.org/).
   Its ground-truth lookup moves to `obs_truth`, its chart primitives to
   `charts`. The never-touched diagnosis of `tracking_analysis` replays the
   new intra-night linking.
+- `fink-fat-eval`: `mot_analysis` starts each studied lineage from the
+  Gauss orbit of its first three nights (`seed_arc`), no longer from a grid
+  bank on its first pair; its hypothesis counts are gone from its dumps.
+  `tracking_analysis` drops the metrics of the mixture (effective sample
+  size, hypotheses per branch, excessive-radius hypotheses) and the
+  `bank_population` module; the error-box metrics are now
+  `error_box_radius_arcsec` and `predicted_error_box_radius_arcsec`, the
+  contamination origin is split by staleness instead of bank width, and the
+  gate selectivity loses its split by bank width.
+  `candidate_filters::FilterContext` takes the lineage filter; a filter is
+  confident after `CONFIDENT_MIN_REAL_UPDATES` (5) real updates.
+- `Branch::seed`, `Branch::from_observation_diag` and, in `fink-fat-sql`,
+  `best_hypothesis_index`.
 
 ## [1.2.0] - 2026-12-08
 

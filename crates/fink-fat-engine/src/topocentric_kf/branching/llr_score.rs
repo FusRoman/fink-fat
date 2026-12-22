@@ -1,7 +1,7 @@
 //! Log-likelihood-ratio (LLR) scoring for branch candidates.
 //!
-//! Every branch spawned when a bank's search region contains ambiguous
-//! next-night candidates is scored against a "clutter" background instead of
+//! Every branch spawned when a lineage's search region contains
+//! candidates is scored against a "clutter" background instead of
 //! in raw likelihood, so that pruning has a principled threshold ("more
 //! likely than clutter?") rather than an arbitrary one. See
 //! `kalman_update_instruction.md` for the full rationale.
@@ -14,7 +14,7 @@ use crate::logging::LogTarget;
 /// times a night.
 pub enum LlrScoreEvent {
     ObservationDelta {
-        mixture_likelihood_z: f64,
+        likelihood_z: f64,
         clutter_density: f64,
         delta: f64,
     },
@@ -41,11 +41,11 @@ impl LlrScoreEvent {
         use LlrScoreEvent::*;
         match self {
             ObservationDelta {
-                mixture_likelihood_z,
+                likelihood_z,
                 clutter_density,
                 delta,
             } => tracing::trace!(
-                target: LlrScoreEvent::TARGET, mixture_likelihood_z, clutter_density, delta, "Observation LLR delta"
+                target: LlrScoreEvent::TARGET, likelihood_z, clutter_density, delta, "Observation LLR delta"
             ),
             NullDelta { p_detection, delta } => tracing::trace!(
                 target: LlrScoreEvent::TARGET, p_detection, delta, "Null-branch LLR delta"
@@ -65,20 +65,20 @@ impl LlrScoreEvent {
 /// `+inf` scores in emptied-out fields with no nearby alerts at all.
 const MIN_CLUTTER_DENSITY: f64 = 1e-12;
 
-/// Ceiling applied to a mixture likelihood before taking its logarithm, to
+/// Ceiling applied to a predictive likelihood before taking its logarithm, to
 /// avoid a `+inf` delta (which can cancel a `-inf` null-branch delta
-/// elsewhere in `cumulative_llr` into `NaN`) if a hypothesis's innovation
+/// elsewhere in `cumulative_llr` into `NaN`) if a filter's innovation
 /// covariance becomes numerically near-singular.
-const MAX_MIXTURE_LIKELIHOOD: f64 = 1e300;
+const MAX_LIKELIHOOD: f64 = 1e300;
 
-/// LLR contribution of associating a candidate observation to a bank:
+/// LLR contribution of associating a candidate observation to a lineage:
 ///
 /// $$\log L(z) - \log \lambda_{clutter}$$
 ///
 /// # Arguments
-/// * `mixture_likelihood_z` – Predictive mixture likelihood `L(z)` of the
-///   candidate observation under the bank's hypotheses, e.g. from
-///   [`KFBank::branch_with`](crate::topocentric_kf::kalman_bank::KFBank::branch_with).
+/// * `likelihood_z` – Predictive likelihood `L(z)` of the candidate
+///   observation under the lineage's filter, e.g. from
+///   [`LineageFilter::predictive_likelihood`](crate::topocentric_kf::lineage_filter::LineageFilter::predictive_likelihood).
 /// * `clutter_density` – Local alert density `λ_clutter` (alerts per
 ///   steradian), e.g. from
 ///   [`local_clutter_density`](crate::spacetime_bucket::clutter_density::local_clutter_density).
@@ -86,11 +86,11 @@ const MAX_MIXTURE_LIKELIHOOD: f64 = 1e300;
 /// # Returns
 /// The signed LLR delta: positive means the association is more plausible
 /// than clutter, negative means clutter is the better explanation.
-pub fn observation_llr_delta(mixture_likelihood_z: f64, clutter_density: f64) -> f64 {
-    let delta = mixture_likelihood_z.min(MAX_MIXTURE_LIKELIHOOD).ln()
-        - clutter_density.max(MIN_CLUTTER_DENSITY).ln();
+pub fn observation_llr_delta(likelihood_z: f64, clutter_density: f64) -> f64 {
+    let delta =
+        likelihood_z.min(MAX_LIKELIHOOD).ln() - clutter_density.max(MIN_CLUTTER_DENSITY).ln();
     LlrScoreEvent::ObservationDelta {
-        mixture_likelihood_z,
+        likelihood_z,
         clutter_density,
         delta,
     }
@@ -99,7 +99,7 @@ pub fn observation_llr_delta(mixture_likelihood_z: f64, clutter_density: f64) ->
 }
 
 /// LLR contribution of comparing a candidate's apparent magnitude to the
-/// bank's magnitude-implied prediction — an *additional* term alongside
+/// lineage's magnitude-implied prediction — an *additional* term alongside
 /// [`observation_llr_delta`]'s astrometric one, not a replacement for it.
 ///
 /// A Gaussian residual penalty, `-0.5 * ((m_obs - m_pred) / sigma_mag)^2`.
@@ -111,10 +111,10 @@ pub fn observation_llr_delta(mixture_likelihood_z: f64, clutter_density: f64) ->
 /// normalizing its own clutter term.
 ///
 /// # Arguments
-/// * `predicted_magnitude` – The bank's predicted apparent magnitude for
+/// * `predicted_magnitude` – The lineage's predicted apparent magnitude for
 ///   this candidate's epoch (see
 ///   [`predicted_apparent_magnitude`](super::detection_probability::predicted_apparent_magnitude)),
-///   or `None` if the bank has no magnitude history yet.
+///   or `None` if the lineage has no magnitude history yet.
 /// * `observed_magnitude` – The candidate observation's apparent magnitude.
 /// * `sigma_mag` – Assumed 1-sigma spread (mag) of the residual, e.g.
 ///   `NightAdvanceParams::photometric_sigma_mag`.
@@ -195,7 +195,7 @@ mod ll_score_tests {
     }
 
     #[test]
-    fn observation_llr_delta_caps_mixture_likelihood_to_avoid_infinity() {
+    fn observation_llr_delta_caps_likelihood_to_avoid_infinity() {
         let delta = observation_llr_delta(f64::INFINITY, 1.0);
         assert!(delta.is_finite());
         let delta = observation_llr_delta(1e308, 1.0);
@@ -246,11 +246,11 @@ mod ll_score_tests {
             prop_assert!(d.is_finite());
         }
 
-        /// With a positive mixture likelihood, the astrometric delta is always
-        /// finite — the `MIN_CLUTTER_DENSITY`/`MAX_MIXTURE_LIKELIHOOD` caps rule
+        /// With a positive likelihood, the astrometric delta is always
+        /// finite — the `MIN_CLUTTER_DENSITY`/`MAX_LIKELIHOOD` caps rule
         /// out both `+inf` and `NaN`, even for extreme inputs (`+inf` likelihood,
         /// zero clutter). (A likelihood of exactly 0 legitimately yields `-inf`:
-        /// the observation is impossible under the bank.)
+        /// the observation is impossible under the filter.)
         #[test]
         fn observation_delta_is_finite_for_positive_likelihood(
             likelihood in 1e-300f64..=f64::MAX,

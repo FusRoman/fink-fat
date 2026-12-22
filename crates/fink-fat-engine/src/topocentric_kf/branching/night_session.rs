@@ -305,8 +305,8 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     ///
     /// * [`AdminAction::Delete`](super::lifecycle::AdminAction::Delete): the
     ///   lineage leaves the trash and is archived with tonight's archived
-    ///   trajectories (dropped without an archive in the degenerate case of
-    ///   a bank without a live hypothesis, see `archive_entry`);
+    ///   trajectories (dropped without an archive when its arc is too thin,
+    ///   see `archive_entry`);
     /// * [`AdminAction::Reactivate`](super::lifecycle::AdminAction::Reactivate):
     ///   the lineage goes back to the live branches, marked reactivated
     ///   tonight — its staleness age restarts from zero;
@@ -420,8 +420,8 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         };
 
         // Fresh origin for tonight's coarse pre-filter — one Kepler solve per
-        // incoming branch, against `predict_to`'s `n_hypotheses` solves per
-        // branch per passing visit. See `PrefilterAnchor` for why
+        // stale incoming branch, against one `predict_to` per branch per
+        // passing visit. See `PrefilterAnchor` for why
         // extrapolating from a weeks-old epoch was silently starving the
         // association.
         //
@@ -429,7 +429,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         // inside `lineage_might_be_in_visit` stays within one night (~8h).
         // Until that visit, every earlier one was skipped without touching
         // `branches`, so `branches` is still exactly the incoming lineages
-        // here. Branches spawned later tonight need no anchor: their bank is
+        // here. Branches spawned later tonight need no anchor: their filter is
         // already at the visit epoch they were born at.
         let branches = &self.branches;
         let prefilter_anchors = self
@@ -445,7 +445,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         );
 
         // Per-lineage work is independent within a visit (each lineage only
-        // ever reads its own bank) and dominated by the two-body Kepler
+        // ever reads its own filter) and dominated by the two-body Kepler
         // propagation in `spawn_branches_for_lineage` — parallelize across
         // lineages via rayon. The live branches are moved through, not
         // cloned: a lineage with nothing to do this visit is handed on as is,
@@ -470,10 +470,10 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
                         spatial_binner,
                     ) {
                         // No alert anywhere near this lineage's extrapolated
-                        // position — skip the two Kepler solves entirely. The
+                        // position — skip the Kepler solve entirely. The
                         // lineage carries over unchanged, picked up again
                         // whenever a later visit's alerts land nearby.
-                        return LineageOutcome::Unchanged(lineage);
+                        return LineageOutcome::Unchanged(Box::new(lineage));
                     }
 
                     match spawn_branches_for_lineage(
@@ -494,16 +494,14 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
                                 nights_since_seed: current_step
                                     .saturating_sub(lineage.last_real_update_step),
                                 gated_obs_ids: consumed,
-                                n_hypotheses: lineage.bank.len(),
-                                n_steps: lineage.bank.n_steps(),
                             },
                         ),
-                        // Every hypothesis in the bank failed to propagate this
+                        // The lineage's filter failed to propagate this
                         // visit (rare, but not impossible — see
                         // `outfit_propagate_universal_failures.md`). Treat it
                         // like "no candidate nearby": carry the lineage over
                         // unchanged rather than losing its whole track history.
-                        None => LineageOutcome::Unchanged(lineage),
+                        None => LineageOutcome::Unchanged(Box::new(lineage)),
                     }
                 })
                 .collect();
@@ -513,7 +511,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
         let mut visit_branches = Vec::new();
         for outcome in outcomes {
             match outcome {
-                LineageOutcome::Unchanged(branch) => visit_branches.push(branch),
+                LineageOutcome::Unchanged(branch) => visit_branches.push(*branch),
                 LineageOutcome::Spawned(spawned, record) => {
                     n_lineages_gated += 1;
                     visit_branches.extend(spawned);
@@ -546,7 +544,7 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     ///   alerts) belong here too: they simply land in the leftover pool.
     /// * `kalman_context`, `engine_config` – Same context as the visits;
     ///   `engine_config` supplies the pruning parameters and the new
-    ///   lineages' bank settings.
+    ///   lineages' filter settings.
     /// * `seeding_context` – The seeding's read-only context. New lineages
     ///   are seeded only for a night with an identifier (see
     ///   [`seed_new_lineages`]).
@@ -681,7 +679,8 @@ fn take_from_trash<'s, 'b>(
 /// mutating shared state directly so the per-lineage work in
 /// [`NightSession::advance_visit`] can run in parallel via rayon.
 enum LineageOutcome<'state_lf, 'bank_config> {
-    Unchanged(Branch<'state_lf, 'bank_config>),
+    /// Boxed: a branch carries its Kalman state inline.
+    Unchanged(Box<Branch<'state_lf, 'bank_config>>),
     Spawned(Vec<Branch<'state_lf, 'bank_config>>, GateRecord),
 }
 

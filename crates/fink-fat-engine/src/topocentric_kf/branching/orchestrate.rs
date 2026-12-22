@@ -5,7 +5,7 @@
 //! [`NightSession`](super::NightSession) drives visit by visit and wraps with
 //! the per-night cap / N-scan / purge — steps 1–6 of
 //! `kalman_update_instruction.md`'s per-night recap. Deliberately **not**
-//! implemented here (see the `branching` module doc): inter-bank
+//! implemented here (see the `branching` module doc): inter-lineage
 //! deduplication ("promotion"), orbital-fit arbitration, cross-run
 //! persistence. Seeding brand-new lineages from observations no existing
 //! lineage claims lives one level up, in
@@ -21,25 +21,22 @@
 //! predicted state against observations it was never propagated to — wrong,
 //! not just imprecise. [`Visit`] groups observations that genuinely share
 //! one epoch (see [`visit`](super::visit)); within one visit, "propagate
-//! once, branch many candidates" ([`KFBank::predict_to`]/
-//! [`KFBank::branch_with`]) is exactly correct, since every candidate in a
-//! visit really does share that epoch.
+//! once, branch many candidates" ([`LineageFilter::predict_to`],
+//! [`LineageFilter::branch_with`]) is exactly correct, since every
+//! candidate in a visit really does share that epoch.
+//!
+//! [`LineageFilter::predict_to`]: crate::topocentric_kf::lineage_filter::LineageFilter::predict_to
+//! [`LineageFilter::branch_with`]: crate::topocentric_kf::lineage_filter::LineageFilter::branch_with
 //!
 //! # Performance: avoid propagating every lineage at every visit
 //!
-//! Naively calling `predict_to`/`predict_search_region` (two two-body
-//! Kepler solves per hypothesis) for *every* lineage at *every* visit is
+//! Naively calling `predict_to` (a two-body Kepler solve) for *every*
+//! lineage at *every* visit is
 //! O(lineages × visits) — infeasible at LSST scale (potentially 10⁵–10⁶
 //! lineages × ~10³ visits/night). This module gates that cost with a cheap,
-//! no-Kepler-solve pre-filter (linear extrapolation from the bank's own
+//! no-Kepler-solve pre-filter (linear extrapolation from the filter's own
 //! stored angular position/rate, checked against the visit's alert index)
 //! before paying for the real propagation.
-//!
-//! # `n_steps` only advances on real updates
-//!
-//! [`KFBank::branch_null`] does not touch `n_steps` — see its doc for why
-//! that matters once null branches can be spawned hundreds of times a
-//! night (once per visit with no candidate) instead of once per night.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,16 +61,12 @@ use crate::{
         branching::{
             Branch,
             candidate_filters::apply_candidate_filters,
-            candidate_search::{
-                SINGLE_TIME_BIN, find_candidates_for_bank, find_candidates_for_bank_multi_region,
-            },
-            detection_probability::{
-                detection_probability, phase_correction, predicted_apparent_magnitude,
-            },
+            candidate_search::{SINGLE_TIME_BIN, find_candidates, find_candidates_multi_region},
+            detection_probability::detection_probability,
             llr_score::{null_branch_llr_delta, observation_llr_delta, photometric_llr_delta},
             visit::Visit,
         },
-        kalman_bank::{KFBank, ellipse_region_finder::cover_if_clamped},
+        kalman_bank::ellipse_region_finder::cover_if_clamped,
         observer_state::get_observer,
         single_kalman::update::wrap_angle,
     },
@@ -132,7 +125,7 @@ impl OrchestrateEvent {
             ),
             LineagePropagationFailed { lineage_id } => tracing::debug!(
                 target: OrchestrateEvent::TARGET, lineage_id,
-                "Bank failed to propagate for search-region construction, carrying lineage over unchanged this visit"
+                "Lineage filter failed to propagate for search-region construction, carrying lineage over unchanged this visit"
             ),
             NightPruningSummary {
                 n_branches_before_n_scan,
@@ -144,7 +137,7 @@ impl OrchestrateEvent {
     }
 
     pub fn span() -> tracing::Span {
-        tracing::info_span!(target: OrchestrateEvent::TARGET, "Advance bank collection")
+        tracing::info_span!(target: OrchestrateEvent::TARGET, "Advance branch collection")
     }
 }
 
@@ -160,20 +153,6 @@ pub struct GateRecord {
     pub lineage_id: u64,
     pub nights_since_seed: usize,
     pub gated_obs_ids: Vec<ObsId>,
-    /// Live hypotheses in the lineage's bank when the gate ran.
-    ///
-    /// Carried alongside the gated ids so contamination can be attributed to a
-    /// *cause* rather than to age: a bank holding dozens of `(ρ, ρ̇)`
-    /// hypotheses projects a search region that is the union of all of them,
-    /// and a wide region admits other objects. Correlating the wrong-fraction
-    /// with this — rather than with `nights_since_seed` — is what separates
-    /// "old lineages contaminate" from "wide lineages contaminate, and here is
-    /// why they are wide".
-    pub n_hypotheses: usize,
-    /// Observations the bank had consumed — the argument the hypothesis cap
-    /// schedule decays against, so the count above can be judged against the
-    /// cap that should have applied.
-    pub n_steps: usize,
 }
 
 /// A branch's angular position/rate, freshly propagated to this night's
@@ -185,7 +164,7 @@ pub struct GateRecord {
 /// [`lineage_might_be_in_visit`] extrapolates in a straight line, while the
 /// real dynamics is a two-body solve: its error grows as `½·α̈·dt²` against
 /// an acceptance radius that does **not** grow with `dt`. A branch that
-/// fails the pre-filter is carried over without propagation, so its bank
+/// fails the pre-filter is carried over without propagation, so its filter
 /// epoch does not advance and `dt` keeps growing on every consecutive miss —
 /// a positive feedback loop.
 ///
@@ -199,13 +178,12 @@ pub struct GateRecord {
 /// which is what makes the pre-filter's cost explode.
 ///
 /// So instead of widening the radius, keep the origin fresh: propagate the
-/// MAP hypothesis **once per night per branch** and extrapolate from there.
+/// filter **once per night per branch** and extrapolate from there.
 /// Within a night `dt < ~0.35 day`, where the linear model is excellent.
 ///
-/// Cost: one Kepler solve per branch per night, against
-/// [`KFBank::predict_to`]'s `n_hypotheses` solves (≈87 on that same run) per
-/// branch per *passing visit*. The anchor pays for itself as soon as it
-/// avoids roughly one false positive in a hundred.
+/// Cost: one Kepler solve per stale branch per night, against one
+/// [`predict_to`](crate::topocentric_kf::lineage_filter::LineageFilter::predict_to) per branch per *passing
+/// visit*.
 #[derive(Debug, Clone, Copy)]
 pub struct PrefilterAnchor {
     /// Epoch this anchor was propagated to (MJD TT).
@@ -232,13 +210,13 @@ impl PrefilterAnchor {
     /// documented on this type.
     pub const FRESH_ENOUGH_DAYS: f64 = 1.0;
 
-    /// Propagate `branch`'s MAP hypothesis to `epoch` — one Kepler solve.
+    /// Propagate `branch`'s filter to `epoch` — one Kepler solve.
     ///
-    /// `None` if the branch has no live hypothesis or that hypothesis fails
-    /// to propagate; callers then fall back to the branch's stored state.
+    /// `None` if the filter fails to propagate; callers then fall back to the
+    /// branch's stored state.
     ///
     /// Also `None` — **without** paying the Kepler solve — when the branch's
-    /// bank is already within [`Self::FRESH_ENOUGH_DAYS`] of `epoch`: over
+    /// filter is already within [`Self::FRESH_ENOUGH_DAYS`] of `epoch`: over
     /// such a short span the stored angular rates extrapolate the position to
     /// far better than one HEALPix cell, so re-anchoring would buy nothing.
     /// In production most branches were updated the previous night and take
@@ -254,11 +232,11 @@ impl PrefilterAnchor {
         r_obs: Vector3<f64>,
         v_obs: Vector3<f64>,
     ) -> Option<Self> {
-        let best = branch.bank.best()?;
-        if (epoch - best.kf.epoch).abs() <= Self::FRESH_ENOUGH_DAYS {
+        let kf = branch.filter.kf();
+        if (epoch - kf.epoch).abs() <= Self::FRESH_ENOUGH_DAYS {
             return None;
         }
-        let kf = best.kf.predict(epoch, r_obs, v_obs).ok()?;
+        let kf = kf.predict(epoch, r_obs, v_obs).ok()?;
         Some(Self {
             epoch: kf.epoch,
             ra: kf.state[0],
@@ -269,15 +247,15 @@ impl PrefilterAnchor {
     }
 }
 
-/// Propagate every branch's MAP hypothesis to `epoch`, keyed by `branch_id`,
+/// Propagate every stale branch's filter to `epoch`, keyed by `branch_id`,
 /// for [`lineage_might_be_in_visit`] to extrapolate from — see
 /// [`PrefilterAnchor`].
 ///
 /// Only the incoming (previous-night) branches need this: anything spawned
-/// during the night already carries a bank propagated to the visit epoch it
+/// during the night already carries a filter propagated to the visit epoch it
 /// was born at, so its own state is fresh by construction.
 ///
-/// A branch whose MAP hypothesis fails to propagate is simply absent from
+/// A branch whose filter fails to propagate is simply absent from
 /// the map; the pre-filter then falls back to that branch's stored state,
 /// i.e. exactly the previous behavior.
 pub(super) fn compute_prefilter_anchors(
@@ -336,12 +314,12 @@ pub(super) fn resolve_observer_state(
 ///
 /// # Where the extrapolation starts from
 ///
-/// `anchor` is this branch's MAP hypothesis propagated to the night's
+/// `anchor` is this branch's filter propagated to the night's
 /// reference epoch (see [`PrefilterAnchor`] for why that matters — in short,
 /// the linear model's error grows as `dt²` and used to be extrapolated over
 /// weeks). When it is `None` — a branch spawned during this night, whose own
-/// bank is already at a visit epoch of this night, or one whose MAP
-/// hypothesis failed to propagate — the branch's own stored state is used
+/// filter is already at a visit epoch of this night, or one whose filter
+/// failed to propagate — the branch's own stored state is used
 /// instead, which is the historical behavior.
 ///
 /// # The radius is quantized to whole cells — and must stay that way
@@ -379,22 +357,13 @@ pub fn lineage_might_be_in_visit(
     params: &NightAdvanceParams,
     spatial_binner: &HealpixBinner,
 ) -> bool {
-    // Prefer the freshly propagated anchor; fall back to the branch's own
-    // stored angular state (`state[0..=3]`, shared across the bank's
-    // hypotheses — only ρ/ρ̇ differ between them).
+    // Prefer the freshly propagated anchor; fall back to the filter's own
+    // stored angular state (`state[0..=3]`).
     let (epoch, ra, dec, ra_dot, dec_dot) = match anchor {
         Some(a) => (a.epoch, a.ra, a.dec, a.ra_dot, a.dec_dot),
         None => {
-            let Some(best) = lineage.bank.best() else {
-                return false;
-            };
-            (
-                best.kf.epoch,
-                best.kf.state[0],
-                best.kf.state[1],
-                best.kf.state[2],
-                best.kf.state[3],
-            )
+            let kf = lineage.filter.kf();
+            (kf.epoch, kf.state[0], kf.state[1], kf.state[2], kf.state[3])
         }
     };
 
@@ -416,14 +385,14 @@ pub fn lineage_might_be_in_visit(
         })
 }
 
-/// Propagate one lineage's bank once (to this visit's epoch), search its
+/// Propagate one lineage's filter once (to this visit's epoch), search its
 /// candidates, and spawn one observation branch per match plus the
 /// mandatory null branch.
 ///
 /// # Returns
 /// The branches spawned for this lineage, plus the ids of every candidate
 /// observation consumed (the caller merges these into the night's
-/// `consumed_observation_ids`). `None` if the bank fails to propagate at all
+/// `consumed_observation_ids`). `None` if the filter fails to propagate
 /// this visit (logged at `debug`) — the caller carries the lineage over
 /// unchanged instead, the same as when no candidate is nearby.
 #[allow(clippy::too_many_arguments)]
@@ -438,13 +407,17 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
     next_branch_id: &AtomicU64,
     current_step: usize,
 ) -> Option<(Vec<Branch<'state_lf, 'bank_config>>, Vec<ObsId>)> {
-    let predicted_bank = lineage.bank.predict_to(epoch, r_obs, v_obs);
-
-    let Ok(search_region) = predicted_bank.search_region(
-        params.obs_noise.into(),
-        params.top_k,
-        params.radius_strategy,
-    ) else {
+    let Some((predicted_filter, search_region)) = lineage
+        .filter
+        .predict_to(epoch, r_obs, v_obs)
+        .ok()
+        .and_then(|predicted| {
+            let region = predicted
+                .search_region(params.obs_noise.into(), params.radius_strategy)
+                .ok()?;
+            Some((predicted, region))
+        })
+    else {
         OrchestrateEvent::LineagePropagationFailed {
             lineage_id: lineage.lineage_id,
         }
@@ -453,39 +426,39 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
     };
 
     // If the radius came back pinned at `radius_strategy`'s clamp, the single
-    // MAP-centered cone is a truncated view of a mixture that is genuinely
-    // wider — routinely the case at steps 1–2, where the bank still holds
-    // hundreds of (ρ, ρ̇) grid nodes spread over degrees and the MAP node
-    // carries ~1 % of the weight. Tile the footprint with cones and search
-    // their union instead. Otherwise (the common case) this is one float
-    // comparison and we take the single-cone fast path unchanged.
+    // cone centered on the prediction is a truncated view of an ellipse that
+    // is genuinely wider (a young or long-coasting lineage): tile the
+    // ellipse with cones and search their union instead. Otherwise (the
+    // common case) this is one float comparison and the single-cone fast
+    // path runs unchanged.
+    let gate_chi2 = predicted_filter.config().gate_chi2;
     let candidates = if let Some(cover) = cover_if_clamped(
         &search_region,
         params.radius_strategy,
         params.cone_half_rad(search_region.components.len()),
         params.max_search_cones,
     ) {
-        find_candidates_for_bank_multi_region(
+        find_candidates_multi_region(
             &cover,
             &search_region,
-            lineage.bank.track_ids().to_vec(),
+            lineage.track_ids().to_vec(),
             visit_bucket_index,
             spatial_binner,
-            lineage.bank.config.gate_chi2,
+            gate_chi2,
             params.likelihood_threshold,
         )
     } else {
-        find_candidates_for_bank(
+        find_candidates(
             &search_region,
-            lineage.bank.track_ids().to_vec(),
+            lineage.track_ids().to_vec(),
             visit_bucket_index,
             spatial_binner,
-            lineage.bank.config.gate_chi2,
+            gate_chi2,
             params.likelihood_threshold,
         )
     };
 
-    let predicted_magnitude = predicted_apparent_magnitude_for_bank(&predicted_bank);
+    let predicted_magnitude = predicted_filter.predicted_apparent_magnitude();
 
     // Single per-visit clutter estimate at the region center, used only to
     // rank candidates in the top-K stage below — cheaper than, and
@@ -498,7 +471,7 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
     );
     let filtered_matches = apply_candidate_filters(
         &search_region,
-        &predicted_bank,
+        &predicted_filter,
         predicted_magnitude,
         region_clutter_density,
         candidates.matches,
@@ -522,8 +495,8 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
                 params.photometric_sigma_mag,
             );
 
-        if let Some(branch) = Branch::from_observation(
-            &predicted_bank,
+        if let Ok(branch) = Branch::from_observation(
+            &predicted_filter,
             lineage,
             candidate.observation,
             llr_delta,
@@ -540,7 +513,7 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
         params.completeness_width_mag,
     );
     branches.push(Branch::from_null(
-        &predicted_bank,
+        &predicted_filter,
         lineage,
         null_branch_llr_delta(p_detection),
         next_branch_id.fetch_add(1, Ordering::Relaxed),
@@ -549,44 +522,12 @@ pub fn spawn_branches_for_lineage<'state_lf, 'bank_config>(
     Some((branches, consumed_observation_ids))
 }
 
-/// Predicted apparent magnitude of a bank's MAP hypothesis, from its running
-/// absolute-magnitude (`H`) estimate and that hypothesis's predicted
-/// geometry — `None` before the bank's first successful
-/// [`KFBank::branch_with`] call, when there is no magnitude history yet to
-/// predict from.
-///
-/// Shared by [`null_branch_detection_probability`] (predicted magnitude vs.
-/// survey depth) and the per-candidate photometric LLR term in
-/// [`spawn_branches_for_lineage`] (predicted magnitude vs. a candidate's
-/// observed magnitude) — both need the same geometry extraction, just fed
-/// into different downstream comparisons.
-pub fn predicted_apparent_magnitude_for_bank<'state_lf, 'bank_config>(
-    bank: &KFBank<'state_lf, 'bank_config>,
-) -> Option<f64> {
-    let (Some(absolute_magnitude_estimate), Some(best)) =
-        (bank.absolute_magnitude_estimate(), bank.best())
-    else {
-        return None;
-    };
-
-    let helio = best.kf.to_cartesian().pos;
-    let delta_topocentric_au = best.kf.state[4];
-    // Put back the phase term `update_absolute_magnitude_estimate` removed, at
-    // *this* geometry: the two transformations must stay inverses of each other
-    // or the running H and the magnitudes predicted from it drift apart.
-    Some(predicted_apparent_magnitude(
-        absolute_magnitude_estimate,
-        helio.norm(),
-        delta_topocentric_au,
-        phase_correction(&helio, &best.kf.r_obs, bank.config.slope_parameter_g),
-    ))
-}
-
-/// Detection probability for the null branch, from the bank's predicted
-/// apparent magnitude (see [`predicted_apparent_magnitude_for_bank`]).
+/// Detection probability for the null branch, from the filter's predicted
+/// apparent magnitude (see
+/// [`LineageFilter::predicted_apparent_magnitude`](crate::topocentric_kf::lineage_filter::LineageFilter::predicted_apparent_magnitude)).
 ///
 /// Falls back to `0.5` (neutral: neither favors nor penalizes the null
-/// branch) when the bank has no magnitude history yet (`predicted_magnitude
+/// branch) when the filter has no magnitude history yet (`predicted_magnitude
 /// == None`).
 pub fn null_branch_detection_probability(
     predicted_magnitude: Option<f64>,

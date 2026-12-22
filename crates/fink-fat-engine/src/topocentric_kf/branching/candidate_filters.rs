@@ -1,5 +1,5 @@
 //! Post-gate candidate-filter cascade, applied to the candidates found in a
-//! bank's predicted search region *before* any branch is spawned.
+//! lineage's predicted search region *before* any branch is spawned.
 //!
 //! [`candidate_search::filter_candidates`](super::candidate_search)'s gate
 //! (per-component Mahalanobis + mixture-likelihood threshold) is purely
@@ -23,8 +23,8 @@ use outfit::constants::RAD2ARC;
 use crate::engine_config::night_advance_params::NightAdvanceParams;
 use crate::topocentric_kf::branching::candidate_search::CandidateMatch;
 use crate::topocentric_kf::branching::llr_score::{observation_llr_delta, photometric_llr_delta};
-use crate::topocentric_kf::kalman_bank::KFBank;
 use crate::topocentric_kf::kalman_bank::ellipse_region_finder::SearchRegion;
+use crate::topocentric_kf::lineage_filter::LineageFilter;
 use crate::topocentric_kf::single_kalman::update::wrap_angle;
 
 /// Run every enabled stage of the candidate-filter cascade, in order:
@@ -33,11 +33,11 @@ use crate::topocentric_kf::single_kalman::update::wrap_angle;
 /// # Arguments
 /// * `region` – The lineage's predicted search region this visit (for the
 ///   cross-track gate's center/covariances).
-/// * `predicted_bank` – The bank already predicted to this visit's epoch
-///   (for the cross-track gate's motion direction).
-/// * `predicted_magnitude` – The bank's predicted apparent magnitude, or
+/// * `predicted_filter` – The lineage filter already predicted to this
+///   visit's epoch (for the cross-track gate's motion direction).
+/// * `predicted_magnitude` – The filter's predicted apparent magnitude, or
 ///   `None` with no photometric history yet — see
-///   [`super::orchestrate::predicted_apparent_magnitude_for_bank`].
+///   [`LineageFilter::predicted_apparent_magnitude`].
 /// * `clutter_density` – Local alert density at the region's center (alerts
 ///   per steradian), used only by the top-K stage's ranking score — see
 ///   [`crate::spacetime_bucket::clutter_density::local_clutter_density`].
@@ -48,7 +48,7 @@ use crate::topocentric_kf::single_kalman::update::wrap_angle;
 ///   with the downstream branch LLR scoring) for the top-K stage's score.
 pub fn apply_candidate_filters<'obs>(
     region: &SearchRegion,
-    predicted_bank: &KFBank<'_, '_>,
+    predicted_filter: &LineageFilter<'_, '_>,
     predicted_magnitude: Option<f64>,
     clutter_density: f64,
     mut candidates: Vec<CandidateMatch<'obs>>,
@@ -64,7 +64,8 @@ pub fn apply_candidate_filters<'obs>(
     }
 
     if params.candidate_cross_track_k_sigma > 0.0
-        && let Some((ux, uy, sigma_cross)) = cross_track_direction_and_sigma(region, predicted_bank)
+        && let Some((ux, uy, sigma_cross)) =
+            cross_track_direction_and_sigma(region, predicted_filter)
     {
         let limit = (params.candidate_cross_track_k_sigma * sigma_cross)
             .max(params.candidate_cross_track_floor_arcsec);
@@ -106,38 +107,21 @@ pub fn apply_candidate_filters<'obs>(
     candidates
 }
 
-/// Tangent-plane unit direction of the bank's weighted-mean apparent motion
-/// `(ux, uy)`, plus the predicted mixture's 1-sigma cross-track extent
-/// (arcsec) — the shared inputs of the cross-track gate.
+/// Tangent-plane unit direction of the filter's predicted apparent motion
+/// `(ux, uy)`, plus the search region's 1-sigma cross-track extent (arcsec)
+/// — the shared inputs of the cross-track gate.
 ///
-/// `None` when the mixture carries no weight, its motion direction is
-/// degenerate (zero norm — e.g. right at bootstrap, before any rate is
-/// constrained), or `region` has no components to measure a spread from.
+/// `None` when the motion direction is degenerate (zero norm), or `region`
+/// has no components to measure a spread from.
 fn cross_track_direction_and_sigma(
     region: &SearchRegion,
-    predicted_bank: &KFBank<'_, '_>,
+    predicted_filter: &LineageFilter<'_, '_>,
 ) -> Option<(f64, f64, f64)> {
-    let hypotheses = predicted_bank.hypotheses();
-    let weights: Vec<f64> = hypotheses.iter().map(|h| h.log_weight.exp()).collect();
-    let total_weight: f64 = weights.iter().sum();
-    // Positive-form guard (rather than negating `total_weight > 0.0`) so a
-    // NaN total weight falls through to `None` here instead of silently
-    // reaching the arithmetic below.
-    if !total_weight.is_finite() || total_weight <= 0.0 || region.components.is_empty() {
+    if region.components.is_empty() {
         return None;
     }
-
-    let (mut ra_dot, mut dec_dot, mut dec) = (0.0, 0.0, 0.0);
-    for (w, h) in weights.iter().zip(hypotheses) {
-        ra_dot += w * h.kf.state[2];
-        dec_dot += w * h.kf.state[3];
-        dec += w * h.kf.state[1];
-    }
-    let (ra_dot, dec_dot, mean_dec) = (
-        ra_dot / total_weight,
-        dec_dot / total_weight,
-        dec / total_weight,
-    );
+    let state = &predicted_filter.kf().state;
+    let (ra_dot, dec_dot, mean_dec) = (state[2], state[3], state[1]);
     let vx = ra_dot * mean_dec.cos();
     let vy = dec_dot;
     let speed = (vx * vx + vy * vy).sqrt();

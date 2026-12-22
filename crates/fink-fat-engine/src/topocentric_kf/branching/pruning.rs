@@ -1,11 +1,10 @@
-//! Cross-bank pruning: top-B cap and N-scan window.
+//! Cross-branch pruning: top-B cap and N-scan window.
 //!
 //! Applied every night, immediately after branching and scoring, so the
 //! number of live branches never grows unbounded between nights (see
 //! `kalman_update_instruction.md`). This is a **separate** pass over
-//! `Vec<Branch>`, distinct from the existing intra-bank pruning in
-//! [`KFBank`](crate::topocentric_kf::kalman_bank::KFBank) (which operates on
-//! `Vec<Hypothesis>` within a single bank).
+//! `Vec<Branch>`: the ambiguity between associations lives across the
+//! branches of a lineage, each carrying a single Kalman filter.
 
 use std::hash::Hash;
 
@@ -23,7 +22,7 @@ use crate::topocentric_kf::branching::lifecycle::{
 
 use crate::logging::LogTarget;
 
-/// Structured log events for cross-bank pruning (top-B cap, N-scan window).
+/// Structured log events for cross-branch pruning (top-B cap, N-scan window).
 /// See [`crate::logging`] for the `.emit()` pattern.
 pub enum PruningEvent {
     TopBSummary {
@@ -52,7 +51,7 @@ pub enum PruningEvent {
 crate::impl_log_target!(
     PruningEvent,
     "pruning",
-    "Cross-bank pruning: top-B cap per lineage and N-scan window",
+    "Cross-branch pruning: top-B cap per lineage and N-scan window",
     [tracing::Level::DEBUG]
 );
 
@@ -85,9 +84,6 @@ impl PruningEvent {
 
 /// Keep at most `cap` branches per lineage, sorted by descending
 /// `cumulative_llr`.
-///
-/// Mirrors `KFBank`'s intra-bank sort-and-truncate cap, but grouped by
-/// `lineage_id` across banks instead of by hypothesis within one bank.
 ///
 /// # Arguments
 /// * `branches` – All branches spawned this night, across every lineage.
@@ -274,8 +270,7 @@ pub struct StalePurge<'state_lf, 'bank_config> {
 ///
 /// Removing a lineage from the live set is about **cost and contamination**:
 /// a coasting zombie keeps widening its error box, keeps mis-associating, and
-/// keeps paying a full [`KFBank`](crate::topocentric_kf::kalman_bank::KFBank)
-/// propagation every visit. None of that requires throwing away what it
+/// keeps paying a Kalman propagation every visit. None of that requires throwing away what it
 /// already reconstructed. So a lineage credible enough to be worth reporting
 /// (at least `archive_min_real_updates` real observations) leaves as an
 /// [`ArchivedTrajectory`] — its association history preserved, its Kalman
@@ -289,7 +284,7 @@ pub struct StalePurge<'state_lf, 'bank_config> {
 ///
 /// A stale lineage whose class is [`LineageClass::Protected`] (see
 /// [`classify_lineage`]) is neither archived nor discarded: its best
-/// protected branch, bank included, leaves as a [`TrashedLineage`], and only
+/// protected branch, filter included, leaves as a [`TrashedLineage`], and only
 /// an admin command takes it out (see [`lifecycle`](super::lifecycle)). The
 /// best *protected* branch rather than the best overall, so that a
 /// reactivated lineage is still protected and goes back to the trash if it
@@ -421,11 +416,8 @@ pub(crate) fn archive_entry(
         return None;
     }
 
-    // The MAP hypothesis is what keeps the closed arc propagatable — see
-    // `ArchivedTrajectory::map_state`. No live hypothesis means nothing to
-    // link against later, so the arc is not worth archiving.
-    let best = branch.bank.best()?;
-
+    // The filter state is what keeps the closed arc propagatable — see
+    // `ArchivedTrajectory::map_state`.
     Some(ArchivedTrajectory {
         designation: branch.designation(),
         lineage_id: branch.lineage_id,
@@ -434,9 +426,9 @@ pub(crate) fn archive_entry(
         n_real_updates: branch.n_real_updates,
         last_real_update_step: branch.last_real_update_step,
         archived_at_step: current_step,
-        map_state: best.kf.to_snapshot(),
-        absolute_magnitude_estimate: branch.bank.absolute_magnitude_estimate(),
-        absolute_magnitude_sample_count: branch.bank.absolute_magnitude_sample_count(),
+        map_state: branch.filter.kf().to_snapshot(),
+        absolute_magnitude_estimate: branch.filter.absolute_magnitude_estimate(),
+        absolute_magnitude_sample_count: branch.filter.absolute_magnitude_sample_count(),
     })
 }
 

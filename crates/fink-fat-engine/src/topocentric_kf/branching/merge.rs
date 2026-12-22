@@ -1047,7 +1047,7 @@ fn candidate_pairs(
 /// is ever lost — the worst case is that linkage did nothing for them.
 ///
 /// This does **not** touch any filter state: it consumes arcs and returns
-/// groupings, leaving banks, hypotheses and the snapshot schema untouched.
+/// groupings, leaving filters and the snapshot schema untouched.
 pub fn merge_fragments(fragments: &[MergeFragment<'_, '_>], params: &MergeParams) -> MergeOutcome {
     let pairs = candidate_pairs(fragments, params);
 

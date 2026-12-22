@@ -16,7 +16,7 @@ depends on it.
 | `tracking_analysis` | Full night-after-night tracking: advances a `BranchCollection` over the run and reports recall, purity, completeness and fragmentation, broken down by population. | `tracking_report.json`, plots (PNG) |
 | `kalman_full_traj_eval` | Runs the topocentric Kalman filter bank on every ground-truth trajectory: dataset-wide statistics, best/worst trajectories by predictive-region coverage, detailed per-step reports. NEES/RMSE with `--ground-truth`. | report on stdout, optional Parquet |
 | `kf_calibrate` | Automatic calibration of the search-region, gating and process-noise parameters: progressive-sampling coordinate descent that keeps recall high while shrinking the mean search-region radius. | `kf_calibration_report.json` |
-| `mot_analysis` | Contamination study of the predicted search regions: per visit, how many detections fall inside besides the true one. | report on stdout |
+| `mot_analysis` | Contamination study of the predicted search regions: each true trajectory is seeded from the orbit of its first three nights, then, per visit, how many detections fall inside its lineage filter's region besides the true one. | report on stdout |
 | `kalman_single_traj_eval`, `helio_kf_update` | Development probes on a few hard-coded trajectories (per-step Kalman reports, heliocentric update). | stdout |
 
 Every binary is selected with `--bin`:
@@ -101,6 +101,7 @@ FINKFAT_LOG=info cargo run --profile evaluation -p fink-fat-eval --bin mot_analy
 | `kalman_traj_plots` | Per-trajectory NIS/NEES time series. |
 | `kf_calibration` | Parameter search of `kf_calibrate`. |
 | `candidate_filters` | Candidate filters evaluated by the contamination study. |
+| `seed_arc` | Start of a lineage from the Gauss orbit of a true trajectory's first three nights, as the night loop starts it. |
 | `ground_truth_state` | Lookup of the true topocentric state, for NEES/RMSE. |
 | `population` | Orbital population of a trajectory (main belt, NEO, …), for per-population metrics. |
 | `length_bin` | Trajectory-length bins. |

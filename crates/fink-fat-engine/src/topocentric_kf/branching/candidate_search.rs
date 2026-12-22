@@ -1,6 +1,6 @@
-//! Match next-night observations against a bank's predicted search ellipse.
+//! Match a visit's observations against a lineage's predicted search ellipse.
 //!
-//! Works on the [`KFBank`](crate::topocentric_kf::kalman_bank::KFBank)'s
+//! Works on the [`LineageFilter`](crate::topocentric_kf::lineage_filter::LineageFilter)'s
 //! [`SearchRegion`] with a two-stage gate: a cone query, then a
 //! Mahalanobis/likelihood filter.
 //!
@@ -8,7 +8,7 @@
 //! 1. Build a spatial index over the next night's observations once
 //!    ([`build_alert_bucket_index`](crate::spacetime_bucket::bucket::build_alert_bucket_index)
 //!    + [`HealpixBinner`]) — O(N log N).
-//! 2. For a bank's predicted [`SearchRegion`], cone-query the spatial index
+//! 2. For a lineage's predicted [`SearchRegion`], cone-query the spatial index
 //!    around `(center_ra, center_dec, radius_rad)`, then for each candidate
 //!    apply a cheap per-component Mahalanobis gate
 //!    ([`SearchRegion::any_component_contains`]) before paying for the full
@@ -34,11 +34,11 @@ use crate::{
 use crate::logging::LogTarget;
 
 /// Structured log events for matching next-night observations against a
-/// bank's predicted search ellipse. See [`crate::logging`] for the
+/// lineage's predicted search ellipse. See [`crate::logging`] for the
 /// `.emit()` pattern. Deliberately `trace`-only: called once per lineage per
 /// visit, i.e. potentially thousands of times a night.
 pub enum CandidateSearchEvent {
-    BankSearchResult {
+    LineageSearchResult {
         n_region_candidates: usize,
         n_matches: usize,
     },
@@ -47,37 +47,37 @@ pub enum CandidateSearchEvent {
 crate::impl_log_target!(
     CandidateSearchEvent,
     "candidate_search",
-    "Matching next-night observations against a bank's predicted search ellipse",
+    "Matching next-night observations against a lineage's predicted search ellipse",
     [tracing::Level::TRACE]
 );
 
 impl CandidateSearchEvent {
     pub fn emit(&self) {
         match self {
-            CandidateSearchEvent::BankSearchResult {
+            CandidateSearchEvent::LineageSearchResult {
                 n_region_candidates,
                 n_matches,
             } => tracing::trace!(
-                target: CandidateSearchEvent::TARGET, n_region_candidates, n_matches, "Bank candidate search result"
+                target: CandidateSearchEvent::TARGET, n_region_candidates, n_matches, "Lineage candidate search result"
             ),
         }
     }
 }
 
-/// A next-night observation accepted inside at least one Kalman hypothesis'
-/// error ellipse, with its full mixture-likelihood score.
+/// A visit observation accepted inside the lineage's predicted error
+/// ellipse, with its predictive likelihood.
 #[derive(Debug, Clone, Copy)]
 pub struct CandidateMatch<'obs> {
     pub observation: &'obs Observation,
     pub likelihood: f64,
 }
 
-/// Candidate matches found for a single bank.
+/// Candidate matches found for a single lineage.
 #[derive(Debug, Clone)]
-pub struct BankCandidates<'obs> {
-    /// Association history of the bank these candidates were matched
-    /// against, i.e. [`KFBank::track_ids`](crate::topocentric_kf::kalman_bank::KFBank::track_ids) —
-    /// identifies the bank without needing a fictional pair-id type.
+pub struct LineageCandidates<'obs> {
+    /// Association history of the lineage these candidates were matched
+    /// against, i.e. [`LineageFilter::track_ids`](crate::topocentric_kf::lineage_filter::LineageFilter::track_ids) —
+    /// identifies the lineage without needing a fictional pair-id type.
     pub track_ids: Vec<ObsId>,
     /// Predicted search region the candidates were evaluated against.
     pub search_region: SearchRegion,
@@ -172,34 +172,32 @@ fn filter_candidates<'obs>(
         .collect()
 }
 
-/// Like [`find_candidates_for_bank`], but fetches the coarse candidate pool
+/// Like [`find_candidates`], but fetches the coarse candidate pool
 /// from the union of several `(center_ra, center_dec, radius_rad)` regions
 /// (see
 /// [`sky_cover_regions`](crate::topocentric_kf::kalman_bank::ellipse_region_finder::sky_cover_regions))
-/// instead of one. The fine per-hypothesis gate still runs against
-/// `full_region` (built normally, over every hypothesis of the bank) — only
+/// instead of one. The fine gate still runs against `full_region` — only
 /// the coarse recall changes, matching precision is unaffected.
 ///
-/// Used whenever the bank's predicted sky footprint is wider than
-/// `full_region`'s (clamped) radius — typically steps 1–2, while the
-/// post-bootstrap (ρ, ρ̇) grid still spans degrees along-track. There
-/// `full_region`'s single MAP-centered cone covers only a fraction of the
-/// mixture and drops every mode further out, including the correct one. See
+/// Used whenever the lineage's predicted ellipse is wider than
+/// `full_region`'s (clamped) radius — a young lineage, or one that coasted
+/// for weeks. There `full_region`'s single cone covers only the center of
+/// the ellipse and drops its far ends. See
 /// [`SearchRegion::radius_pinned_at_clamp`](crate::topocentric_kf::kalman_bank::ellipse_region_finder::SearchRegion::radius_pinned_at_clamp)
 /// for the trigger and `sky_cover_regions`'s doc for the measurements.
 ///
 /// # Arguments
 /// * `cluster_regions` – Coarse `(center_ra, center_dec, radius_rad)` cones
 ///   (rad) whose union is queried for candidates.
-/// * `full_region` – The bank's full search region, used for the fine gate
-///   and returned in [`BankCandidates`].
+/// * `full_region` – The lineage's full search region, used for the fine gate
+///   and returned in [`LineageCandidates`].
 /// * `track_ids`, `bucket_index`, `spatial_binner`, `gate_chi2`,
-///   `likelihood_threshold` – Same as [`find_candidates_for_bank`].
+///   `likelihood_threshold` – Same as [`find_candidates`].
 ///
 /// # Returns
-/// The bank's [`BankCandidates`], with candidates deduplicated across
+/// The lineage's [`LineageCandidates`], with candidates deduplicated across
 /// overlapping cones.
-pub fn find_candidates_for_bank_multi_region<'obs>(
+pub fn find_candidates_multi_region<'obs>(
     cluster_regions: &[(f64, f64, f64)],
     full_region: &SearchRegion,
     track_ids: Vec<ObsId>,
@@ -207,7 +205,7 @@ pub fn find_candidates_for_bank_multi_region<'obs>(
     spatial_binner: &HealpixBinner,
     gate_chi2: f64,
     likelihood_threshold: f64,
-) -> BankCandidates<'obs> {
+) -> LineageCandidates<'obs> {
     let mut seen = ahash::AHashSet::new();
     let candidates: Vec<&'obs Observation> = cluster_regions
         .iter()
@@ -226,58 +224,57 @@ pub fn find_candidates_for_bank_multi_region<'obs>(
     let n_region_candidates = candidates.len();
     let matches = filter_candidates(full_region, candidates, gate_chi2, likelihood_threshold);
 
-    CandidateSearchEvent::BankSearchResult {
+    CandidateSearchEvent::LineageSearchResult {
         n_region_candidates,
         n_matches: matches.len(),
     }
     .emit();
 
-    BankCandidates {
+    LineageCandidates {
         track_ids,
         search_region: full_region.clone(),
         matches,
     }
 }
 
-/// Find the observations of the current visit falling inside one bank's
+/// Find the observations of the current visit falling inside one lineage's
 /// predicted search ellipse.
 ///
 /// # Arguments
-/// * `search_region` – Bank's predicted region, e.g. from
-///   [`KFBank::predict_search_region`](crate::topocentric_kf::kalman_bank::KFBank::predict_search_region).
-/// * `track_ids` – Association history of the bank, used to identify it in
-///   the returned [`BankCandidates`] (see
-///   [`KFBank::track_ids`](crate::topocentric_kf::kalman_bank::KFBank::track_ids)).
+/// * `search_region` – The lineage's predicted region, from
+///   [`LineageFilter::search_region`](crate::topocentric_kf::lineage_filter::LineageFilter::search_region).
+/// * `track_ids` – Association history of the lineage, used to identify it
+///   in the returned [`LineageCandidates`].
 /// * `bucket_index` – Spatial index of the current visit's observations
-///   (built once per visit, shared across every bank — see
+///   (built once per visit, shared across every lineage — see
 ///   [`SingleBinTimeBinner`]).
 /// * `spatial_binner` – Same binner used to build `bucket_index`.
 /// * `gate_chi2`, `likelihood_threshold` – Two-stage gate parameters (cheap
 ///   Mahalanobis pre-filter, then mixture-likelihood threshold).
 ///
 /// # Returns
-/// The bank's [`BankCandidates`] — possibly with an empty `matches` list,
+/// The lineage's [`LineageCandidates`] — possibly with an empty `matches` list,
 /// which is the common case at LSST cadence and simply means the following
 /// branching step will spawn only the null branch.
-pub fn find_candidates_for_bank<'obs>(
+pub fn find_candidates<'obs>(
     search_region: &SearchRegion,
     track_ids: Vec<ObsId>,
     bucket_index: &BucketIndex<&'obs Observation>,
     spatial_binner: &HealpixBinner,
     gate_chi2: f64,
     likelihood_threshold: f64,
-) -> BankCandidates<'obs> {
+) -> LineageCandidates<'obs> {
     let candidates = query_region_candidates(bucket_index, spatial_binner, search_region);
     let n_region_candidates = candidates.len();
     let matches = filter_candidates(search_region, candidates, gate_chi2, likelihood_threshold);
 
-    CandidateSearchEvent::BankSearchResult {
+    CandidateSearchEvent::LineageSearchResult {
         n_region_candidates,
         n_matches: matches.len(),
     }
     .emit();
 
-    BankCandidates {
+    LineageCandidates {
         track_ids,
         search_region: search_region.clone(),
         matches,
@@ -285,7 +282,7 @@ pub fn find_candidates_for_bank<'obs>(
 }
 
 /// Diagonal observation-noise matrix `[σ_RA², σ_Dec²]`, as consumed by
-/// [`KFBank::predict_search_region`](crate::topocentric_kf::kalman_bank::KFBank::predict_search_region).
+/// [`LineageFilter::search_region`](crate::topocentric_kf::lineage_filter::LineageFilter::search_region).
 ///
 /// Small helper kept here (rather than duplicated at every call site) since
 /// candidate search is the first place in the per-night flow that needs it.
@@ -334,7 +331,7 @@ mod candidate_search_tests {
 
     /// Build a single-component region: an isotropic Gaussian of `sigma_rad`
     /// standard deviation centered at `(center_ra, center_dec)`, mirroring the
-    /// shape `KFBank::predict_search_region` would produce for one hypothesis.
+    /// shape `LineageFilter::search_region` produces.
     fn mk_region(center_ra: f64, center_dec: f64, sigma_rad: f64, gate_chi2: f64) -> SearchRegion {
         let s = Matrix2::identity() * (sigma_rad * sigma_rad);
         let component = SearchComponent::new(1.0, center_ra, center_dec, s, gate_chi2)
@@ -424,7 +421,7 @@ mod candidate_search_tests {
     }
 
     #[test]
-    fn find_candidates_for_bank_wires_track_ids_through_to_the_result() {
+    fn find_candidates_wires_track_ids_through_to_the_result() {
         let center_ra = 1.0;
         let center_dec = 0.2;
         let sigma = arcsec_to_rad(5.0);
@@ -443,7 +440,7 @@ mod candidate_search_tests {
         );
 
         let track_ids = vec![10u64, 11u64];
-        let result = find_candidates_for_bank(
+        let result = find_candidates(
             &region,
             track_ids.clone(),
             &bucket_index,

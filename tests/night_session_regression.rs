@@ -1,7 +1,7 @@
 //! Non-regression guard for the per-night tracking pipeline
 //! ([`BranchCollection::advance_one_night`]).
 //!
-//! Runs the engine night by night over the first `N_NIGHTS` nights of the
+//! Runs the engine night by night over `N_NIGHTS` nights (from `FIRST_NIGHT`) of the
 //! `tests/data` fixture and reduces the collection after every night to an
 //! **id-agnostic fingerprint** line: branch / archive / consumed-then-pruned
 //! counts plus order-independent hashes of their content. The lines are
@@ -17,7 +17,7 @@
 //! `ancestor_at_scan_horizon`) is therefore zeroed before hashing, and
 //! per-item hashes are sorted before being combined, so neither id values nor
 //! branch order influence the fingerprint. Everything else — Kalman states,
-//! hypothesis weights, LLRs, track ids, step counters, designations — is
+//! magnitude estimates, LLRs, track ids, step counters, designations — is
 //! hashed bit for bit.
 //!
 //! # Blessing the golden

@@ -26,7 +26,7 @@ use fink_fat_eval::{
             determine_last_processed_night,
         },
         plots::{
-            plot_cumulative_llr_per_lineage_histogram, plot_hypotheses_per_branch_histogram,
+            plot_cumulative_llr_per_lineage_histogram,
             plot_observations_per_night as plot_snapshot_observations_per_night,
             plot_reconstruction_coverage_histogram, plot_reconstruction_outcome_breakdown,
             plot_track_length_histogram,
@@ -34,7 +34,6 @@ use fink_fat_eval::{
         stats::{SnapshotStats, build_obs_to_night_map, compute_snapshot_stats},
     },
     tracking_report::{
-        bank_population::BankPopulationStats,
         contamination_origin::ContaminationOriginStats,
         gold_trajectory::GoldTrajectoryTracker,
         lineage_lifecycle::LineageTracker,
@@ -199,9 +198,6 @@ fn main() -> Result<()> {
     let mut collection = BranchCollection::empty();
     let mut gold_tracker = GoldTrajectoryTracker::new();
     let mut lineage_tracker = LineageTracker::new();
-    // Sampled from the propagation `compute_night_tracking_stats` already does,
-    // so it costs nothing beyond the accumulator itself.
-    let mut bank_population = BankPopulationStats::default();
     let mut contamination_origin = ContaminationOriginStats::default();
     let mut object_outcome_tracker = ObjectOutcomeTracker::new();
     let mut gate_selectivity =
@@ -254,7 +250,6 @@ fn main() -> Result<()> {
             &spatial_binner,
             elapsed_ms,
             cli.completeness_coverage_threshold,
-            &mut bank_population,
             &mut contamination_origin,
         );
 
@@ -321,9 +316,6 @@ fn main() -> Result<()> {
         collection.current_step,
     );
 
-    // Settles whether hypothesis banks are over-retaining, and whether that is
-    // what keeps old lineages' gates wide enough to admit other objects.
-    bank_population.print_summary();
     // Says whether the contamination chantier is seeding or association — the
     // two point at unrelated subsystems.
     contamination_origin.print_summary();
@@ -578,17 +570,15 @@ fn write_snapshot_plots(
     efficacy: Option<&ReconstructionEfficacy>,
     output_dir: &Utf8Path,
 ) -> Result<()> {
-    let hyp_path = output_dir.join("hypotheses_per_branch_histogram.png");
     let len_path = output_dir.join("track_length_per_branch_histogram.png");
     let llr_path = output_dir.join("cumulative_llr_per_lineage_histogram.png");
     let night_path = output_dir.join("observations_per_night.png");
-    plot_hypotheses_per_branch_histogram(stats, &hyp_path)?;
     plot_track_length_histogram(stats, &len_path)?;
     plot_cumulative_llr_per_lineage_histogram(stats, &llr_path)?;
     plot_snapshot_observations_per_night(stats, &night_path)?;
 
     println!("Plots written to:");
-    for p in [&hyp_path, &len_path, &llr_path, &night_path] {
+    for p in [&len_path, &llr_path, &night_path] {
         println!("  {p}");
     }
 

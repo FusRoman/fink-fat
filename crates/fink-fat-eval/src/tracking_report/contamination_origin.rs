@@ -10,8 +10,8 @@
 //!   association gate could have prevented it; the fault is in tracklet linking
 //!   and seeding;
 //! * **turned mixed** — the lineage was pure and then associated a foreign
-//!   observation; the fault is in the association gate, and the bank's width at
-//!   that moment says which regime it happened in.
+//!   observation; the fault is in the association gate, and the nights since
+//!   the lineage's last real update say which regime it happened in.
 //!
 //! Without this split, "76 % of what old lineages gate is wrong" and "19.8 % of
 //! trajectories are contaminated" are two numbers with no established link
@@ -33,11 +33,10 @@ use fink_fat_engine::topocentric_kf::branching::{BranchCollection, orchestrate::
 
 use crate::obs_truth::{ObsTrajLookup, SeedPurity};
 
-/// Counts for one bank-width band.
+/// Counts for one staleness band.
 #[derive(Default, Clone)]
-struct WidthCell {
+struct StalenessCell {
     n_transitions: usize,
-    sum_n_steps: usize,
     sum_nights_since_seed: usize,
 }
 
@@ -49,8 +48,9 @@ pub struct ContaminationOriginStats {
     n_born_pure: usize,
     /// Lineages that appeared unscorable (no ground truth for their arc).
     n_born_unknown: usize,
-    /// Pure → mixed transitions, keyed by the bank width when the gate ran.
-    by_width: AHashMap<usize, WidthCell>,
+    /// Pure → mixed transitions, keyed by the staleness band (nights since
+    /// the last real update) when the gate ran.
+    by_staleness: AHashMap<usize, StalenessCell>,
     /// Transitions for which no gate record was found — the lineage turned
     /// mixed without going through `spawn_branches_for_lineage` this night
     /// (e.g. it was rebuilt from a different path). Reported rather than
@@ -81,13 +81,13 @@ impl ContaminationOriginStats {
         let after = purity_of(current);
 
         // Gate state per lineage this night. A lineage can appear more than
-        // once; the widest bank is kept, being the one that opened the door.
+        // once; the stalest branch is kept, its error box being the widest.
         let mut gate_by_lineage: AHashMap<u64, &GateRecord> = AHashMap::default();
         for rec in gate_records {
             gate_by_lineage
                 .entry(rec.lineage_id)
                 .and_modify(|held| {
-                    if rec.n_hypotheses > held.n_hypotheses {
+                    if rec.nights_since_seed > held.nights_since_seed {
                         *held = rec;
                     }
                 })
@@ -116,11 +116,10 @@ impl ContaminationOriginStats {
             match gate_by_lineage.get(&lineage_id) {
                 Some(rec) => {
                     let cell = self
-                        .by_width
-                        .entry(width_bucket(rec.n_hypotheses))
+                        .by_staleness
+                        .entry(staleness_bucket(rec.nights_since_seed))
                         .or_default();
                     cell.n_transitions += 1;
-                    cell.sum_n_steps += rec.n_steps;
                     cell.sum_nights_since_seed += rec.nights_since_seed;
                 }
                 None => self.n_transitions_unattributed += 1,
@@ -129,7 +128,7 @@ impl ContaminationOriginStats {
     }
 
     fn n_transitions(&self) -> usize {
-        self.by_width
+        self.by_staleness
             .values()
             .map(|c| c.n_transitions)
             .sum::<usize>()
@@ -193,28 +192,27 @@ impl ContaminationOriginStats {
             return;
         }
 
-        // Which regime the association happened in. If transitions concentrate
-        // on wide banks, the never-confirmed-seed story holds; if they spread
-        // evenly, it does not and the gate itself is at fault.
-        println!("\n  Pure -> mixed transitions, by bank width at the gate");
+        // Which regime the association happened in: a fresh lineage has a
+        // tight error box, a coasting one a box widened by every night
+        // without a real update.
+        println!("\n  Pure -> mixed transitions, by nights since the last real update");
         println!(
-            "  {:<14} {:>12} {:>10} {:>12} {:>18}",
-            "hypotheses", "transitions", "share", "mean n_steps", "mean nights stale"
+            "  {:<14} {:>12} {:>10} {:>18}",
+            "nights stale", "transitions", "share", "mean nights stale"
         );
-        let mut widths: Vec<usize> = self.by_width.keys().copied().collect();
-        widths.sort_unstable();
-        for w in widths {
-            let c = &self.by_width[&w];
+        let mut bands: Vec<usize> = self.by_staleness.keys().copied().collect();
+        bands.sort_unstable();
+        for band in bands {
+            let c = &self.by_staleness[&band];
             if c.n_transitions == 0 {
                 continue;
             }
             let n = c.n_transitions as f64;
             println!(
-                "  {:<14} {:>12} {:>9.1}% {:>12.1} {:>18.1}",
-                label_width(w),
+                "  {:<14} {:>12} {:>9.1}% {:>18.1}",
+                label_staleness(band),
                 c.n_transitions,
                 100.0 * n / transitions as f64,
-                c.sum_n_steps as f64 / n,
                 c.sum_nights_since_seed as f64 / n,
             );
         }
@@ -222,29 +220,27 @@ impl ContaminationOriginStats {
     }
 }
 
-/// Lower edge of the bank-width band, matching
-/// [`gate_selectivity`](super::gate_selectivity)'s banding so the two tables
-/// can be read against each other.
-fn width_bucket(n_hypotheses: usize) -> usize {
-    match n_hypotheses {
+/// Lower edge of the staleness band of `nights` since the last real
+/// update. Geometric: the contrast of interest is between a lineage updated
+/// the night before and one coasting for weeks.
+fn staleness_bucket(nights: usize) -> usize {
+    match nights {
         0..=1 => 1,
-        2..=4 => 2,
-        5..=9 => 5,
-        10..=24 => 10,
-        25..=49 => 25,
-        50..=99 => 50,
-        _ => 100,
+        2..=3 => 2,
+        4..=7 => 4,
+        8..=15 => 8,
+        16..=31 => 16,
+        _ => 32,
     }
 }
 
-fn label_width(lower: usize) -> &'static str {
+fn label_staleness(lower: usize) -> &'static str {
     match lower {
-        1 => "1",
-        2 => "2-4",
-        5 => "5-9",
-        10 => "10-24",
-        25 => "25-49",
-        50 => "50-99",
-        _ => "100+",
+        1 => "0-1",
+        2 => "2-3",
+        4 => "4-7",
+        8 => "8-15",
+        16 => "16-31",
+        _ => "32+",
     }
 }

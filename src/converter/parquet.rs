@@ -31,7 +31,7 @@ where
 /// The five tables a [`BranchCollection`] is translated into, joined by
 /// `branch_id` (`branches`/`kf_bank`/`branch_observations`) and
 /// `hypothesis_id` (`hypotheses`/`kf_state`). `archived_trajectories` stands
-/// alone (no live bank to join against), keyed by its own `designation`.
+/// alone (no live filter to join against), keyed by its own `designation`.
 pub struct BranchCollectionDataFrames {
     pub branches: DataFrame,
     pub kf_bank: DataFrame,
@@ -43,7 +43,7 @@ pub struct BranchCollectionDataFrames {
 
 /// Columns shared by the `kf_state` and `archived_trajectories` tables,
 /// built from a single [`KFStateSnapshot`] — used both for a live
-/// hypothesis's `kf.to_snapshot()` and an archived trajectory's already-
+/// branch filter's `kf().to_snapshot()` and an archived trajectory's already-
 /// snapshotted `map_state`, so the two tables encode a `KFState` identically.
 #[derive(Default)]
 pub(crate) struct KfStateColumns {
@@ -147,8 +147,9 @@ pub fn to_dataframes(
 ) -> Result<BranchCollectionDataFrames, PolarsError> {
     let published: Vec<_> = branch_collection.published_branches().collect();
     let n_branches = published.len();
-    let n_track_id_rows: usize = published.iter().map(|b| b.bank.track_ids().len()).sum();
-    let n_hypotheses: usize = published.iter().map(|b| b.bank.hypotheses().len()).sum();
+    let n_track_id_rows: usize = published.iter().map(|b| b.track_ids().len()).sum();
+    // One hypothesis per branch: its single Kalman filter.
+    let n_hypotheses = n_branches;
     let n_archived = branch_collection.archived.len();
 
     // `branches`
@@ -185,9 +186,8 @@ pub fn to_dataframes(
     let mut kf_state_hypothesis_id = Vec::with_capacity(n_hypotheses);
     let mut kf_state_columns = KfStateColumns::with_capacity(n_hypotheses);
 
-    let mut next_hypothesis_id: u64 = 0;
-
-    for branch in published {
+    // One hypothesis per branch, numbered in publication order.
+    for (this_hypothesis_id, branch) in (0_u64..).zip(published) {
         branch_id.push(branch.branch_id);
         lineage_id.push(branch.lineage_id);
         parent_branch_id.push(branch.parent_branch_id);
@@ -199,32 +199,29 @@ pub fn to_dataframes(
         lineage_designation.push(branch.lineage_designation.to_string());
         designation.push(branch.designation().to_string());
 
-        let bank_snapshot = branch.bank.to_snapshot();
+        let filter = &branch.filter;
 
         bank_branch_id.push(branch.branch_id);
-        n_steps.push(bank_snapshot.n_steps as u64);
-        absolute_magnitude_estimate.push(bank_snapshot.absolute_magnitude_estimate);
-        absolute_magnitude_sample_count.push(bank_snapshot.absolute_magnitude_sample_count);
+        // Kalman updates consumed: every detection but the first, which only
+        // anchors the filter's starting state.
+        n_steps.push(filter.track_ids().len().saturating_sub(1) as u64);
+        absolute_magnitude_estimate.push(filter.absolute_magnitude_estimate());
+        absolute_magnitude_sample_count.push(filter.absolute_magnitude_sample_count());
 
-        for (position, id) in bank_snapshot.track_ids.iter().enumerate() {
+        for (position, id) in filter.track_ids().iter().enumerate() {
             obs_branch_id.push(branch.branch_id);
             obs_position.push(position as u32);
             obs_id.push(*id);
         }
 
-        for hyp_snapshot in bank_snapshot.hypotheses {
-            let this_hypothesis_id = next_hypothesis_id;
-            next_hypothesis_id += 1;
+        hypothesis_id.push(this_hypothesis_id);
+        hyp_branch_id.push(branch.branch_id);
+        local_hyp_id.push(0_u64);
+        log_weight.push(0.0);
+        recent_log_liks.push(Vec::<f64>::new());
 
-            hypothesis_id.push(this_hypothesis_id);
-            hyp_branch_id.push(branch.branch_id);
-            local_hyp_id.push(hyp_snapshot.id);
-            log_weight.push(hyp_snapshot.log_weight);
-            recent_log_liks.push(hyp_snapshot.recent_log_liks);
-
-            kf_state_hypothesis_id.push(this_hypothesis_id);
-            kf_state_columns.push(&hyp_snapshot.kf);
-        }
+        kf_state_hypothesis_id.push(this_hypothesis_id);
+        kf_state_columns.push(&filter.kf().to_snapshot());
     }
 
     let branches = DataFrame::new_infer_height(vec![

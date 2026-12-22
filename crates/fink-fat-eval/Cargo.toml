@@ -16,6 +16,7 @@ indicatif = { workspace = true }
 clap = { workspace = true }
 fink-fat-engine = { workspace = true }
 fink-fat-io = { workspace = true }
+fink-fat-orbit = { workspace = true }
 camino = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -27,6 +28,7 @@ outfit = { workspace = true }
 polars = { workspace = true }
 nalgebra = {workspace = true }
 rayon = { workspace = true }
+thiserror = { workspace = true }
 
 anyhow = "1.0.102"
 plotters = "0.3.7"

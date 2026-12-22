@@ -4,7 +4,7 @@
 //! relates to the object it is trying to track:
 //!
 //! - [`lineage_designation`] — `FF{YYYY}{12-letter suffix}`, computed once
-//!   from the night-0 seed bank and copied unchanged by every descendant
+//!   from the lineage's root branch and copied unchanged by every descendant
 //!   branch. Groups all sibling candidates for the same tracked object.
 //! - [`branch_designation`] — `{lineage}-{8-letter suffix}`, the id actually
 //!   safe to use as a `trajectory_id` when persisting `(trajectory_id,
@@ -18,7 +18,7 @@
 //! the older `trajectory::track_id` module — see that module's docs for the
 //! full rationale. That module is no longer wired into the crate (it depends
 //! on seeding types that no longer exist), so the algorithm is reimplemented
-//! here against the flat `ObsId` sequences that `KFBank` actually retains.
+//! here against the flat `ObsId` sequences a lineage filter retains.
 //!
 //! As with the original, the hash seeds are constants and **must not
 //! change** once identifiers are in use, or previously persisted ids will no
@@ -53,17 +53,17 @@ impl fmt::Display for BranchId {
     }
 }
 
-/// Compute the lineage-level id `FF{YYYY}{12-letter suffix}` from a night-0
-/// seed bank's association history.
+/// Compute the lineage-level id `FF{YYYY}{12-letter suffix}` from a root
+/// branch's association history.
 ///
-/// * `track_ids` – The seed bank's `track_ids()` (chronological `ObsId`s),
+/// * `track_ids` – The root filter's `track_ids()` (chronological `ObsId`s),
 ///   used to derive the suffix.
 /// * `epoch_mjd_tt` – Epoch (MJD TT) anchoring the seed, used to derive the
 ///   `YYYY` prefix (see `mjd_to_year`).
 ///
 /// # Panics
-/// Panics if `track_ids` is empty — a seed bank always has at least the two
-/// observations of its founding pair.
+/// Panics if `track_ids` is empty — a root filter always holds the
+/// detections of its seed arc.
 pub fn lineage_designation(track_ids: &[ObsId], epoch_mjd_tt: f64) -> BranchId {
     assert!(
         !track_ids.is_empty(),

@@ -37,9 +37,33 @@ pub const GOLDEN_PATH: &str = concat!(
 );
 /// Environment variable forcing the golden file to be (re)written.
 pub const BLESS_ENV: &str = "FINK_FAT_BLESS_GOLDEN";
-/// Nights to run — enough for lineages to be seeded, extended, coasted,
-/// N-scan pruned and archived, without paying for the whole fixture.
+/// Fixture nights skipped before the nights the tests run. A lineage starts
+/// from a chain of three nights with a tracklet (two detections at least
+/// `min_span` apart), and the fixture's first nights are too sparse for that:
+/// over its first 20 nights, the only lineages start on the last one. From
+/// the 41st night (night id 3090), the objects are seen often enough to be
+/// seeded early, extended and then coast.
+pub const FIRST_NIGHT: usize = 40;
+/// Nights to run — enough for lineages to be seeded, extended, coasted and
+/// N-scan pruned, without paying for the whole fixture. None is archived in
+/// it with `tests/config.yaml`: the fixture's lineages stay well scored until
+/// their objects leave, near the fixture's end.
 pub const N_NIGHTS: usize = 20;
+/// Nights of the window from [`FIRST_NIGHT`] closed before the first
+/// lineages exist: they start on the fifth (night 3094), from the
+/// three-night chains of its tracklets (see the golden file). A test that
+/// needs branches runs at least `NIGHTS_TO_FIRST_LINEAGES + 1` nights.
+pub const NIGHTS_TO_FIRST_LINEAGES: usize = 4;
+/// Unconditional staleness cap, in nights, of the tests that need archived
+/// trajectories (`advance_params.hard_stale_nights`, unset in
+/// `tests/config.yaml`).
+///
+/// A lineage is otherwise archived only once it has gone
+/// `max_lineage_lifetime_nights` without a detection **and** its LLR has
+/// fallen to zero: the fixture's lineages are pure and well scored, so none
+/// is archived in the [`N_NIGHTS`] nights from [`FIRST_NIGHT`]. This cap
+/// archives lineages at their first gaps, whatever their LLR.
+pub const HARD_STALE_NIGHTS: usize = 3;
 /// Nights advanced before the resume test persists and reloads the snapshot.
 pub const RESUME_AFTER: usize = N_NIGHTS / 2;
 
@@ -167,17 +191,21 @@ pub fn night_fingerprint(night_id: NightId, collection: &BranchCollection) -> St
     )
 }
 
-/// The fixture's first [`N_NIGHTS`] nights as one dataset, with their ids in
-/// chronological order. The [`TempDir`] holds the combined parquet and must
+/// [`N_NIGHTS`] fixture nights from [`FIRST_NIGHT`] as one dataset, with
+/// their ids in chronological order. The [`TempDir`] holds the combined parquet and must
 /// outlive the dataset.
 pub fn load_fixture() -> (TempDir, ObsDataset, Vec<NightId>) {
     load_nights(N_NIGHTS)
 }
 
-/// The fixture's first `n_nights` nights (all of them if it has fewer), as
-/// [`load_fixture`] gives them.
+/// `n_nights` fixture nights from [`FIRST_NIGHT`] (fewer if the fixture
+/// ends first), as [`load_fixture`] gives them.
 pub fn load_nights(n_nights: usize) -> (TempDir, ObsDataset, Vec<NightId>) {
-    let paths: Vec<PathBuf> = sorted_night_paths().into_iter().take(n_nights).collect();
+    let paths: Vec<PathBuf> = sorted_night_paths()
+        .into_iter()
+        .skip(FIRST_NIGHT)
+        .take(n_nights)
+        .collect();
     assert!(!paths.is_empty(), "tests/data must contain night fixtures");
     load_night_files(&paths)
 }

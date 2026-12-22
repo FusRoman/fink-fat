@@ -17,7 +17,7 @@
 //! a stale lineage, seeds and young lineages keep the automatic behavior:
 //! archived when credible enough, discarded otherwise. A **protected**
 //! lineage is instead moved to the trash as a [`TrashedLineage`]: it stops
-//! being propagated, but keeps its whole bank, so tracking can resume where
+//! being propagated, but keeps its filter, so tracking can resume where
 //! it stopped. The trash is persisted with the collection and its branches
 //! stay in the database's trajectory tables.
 //!
@@ -129,7 +129,7 @@ pub fn classify_lineage(
 /// [module doc](self#the-trash)).
 #[derive(Clone)]
 pub struct TrashedLineage<'state_lf, 'bank_config> {
-    /// The lineage's best protected branch at trashing time, bank included:
+    /// The lineage's best protected branch at trashing time, filter included:
     /// a reactivation resumes tracking from it.
     pub branch: Branch<'state_lf, 'bank_config>,
     /// When the lineage was trashed.

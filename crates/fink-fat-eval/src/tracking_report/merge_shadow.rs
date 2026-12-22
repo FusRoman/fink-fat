@@ -357,13 +357,7 @@ fn build_fragments<'a>(
         };
 
         let state = if index < n_live {
-            match collection.branches[index].bank.best() {
-                Some(best) => best.kf.clone(),
-                None => {
-                    n_skipped += 1;
-                    continue;
-                }
-            }
+            collection.branches[index].filter.kf().clone()
         } else {
             collection.archived[index - n_live]
                 .map_state
@@ -373,7 +367,7 @@ fn build_fragments<'a>(
 
         let h = if index < n_live {
             collection.branches[index]
-                .bank
+                .filter
                 .absolute_magnitude_estimate()
         } else {
             collection.archived[index - n_live].absolute_magnitude_estimate

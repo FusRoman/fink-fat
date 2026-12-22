@@ -2,7 +2,7 @@
 //!
 //! This module defines [`NightAdvanceParams`], the tuning knobs consumed by
 //! [`crate::topocentric_kf::branching::NightSession`] every time a visit is
-//! folded into a collection of tracklet hypothesis banks, and when the night
+//! folded into the collection of lineages, and when the night
 //! is closed (pruning).
 //!
 //! The fields are grouped, and documented below, in the order the pipeline
@@ -12,7 +12,7 @@
 //! 2. Cheaply pre-filter which lineages are even worth propagating this
 //!    visit (`quick_reject_radius_rad`).
 //! 3. Build a search region for surviving lineages and look up candidate
-//!    observations in it (`obs_noise`, `top_k`, `radius_strategy`,
+//!    observations in it (`obs_noise`, `radius_strategy`,
 //!    `likelihood_threshold`), then refine the surviving candidates with an
 //!    optional post-gate filter cascade (`candidate_photometric_max_delta_mag`,
 //!    `candidate_cross_track_k_sigma`, `candidate_cross_track_floor_arcsec`,
@@ -25,7 +25,7 @@
 //! 5. Score the null-detection hypothesis for lineages predicted bright
 //!    enough to have been seen (`limiting_magnitude`,
 //!    `completeness_width_mag`), and score each real candidate's
-//!    photometric plausibility against the bank's magnitude history
+//!    photometric plausibility against the lineage's magnitude history
 //!    (`photometric_sigma_mag`).
 //!
 //! This configuration is `serde`-deserializable (YAML) and uses the
@@ -57,7 +57,7 @@ use crate::topocentric_kf::kalman_bank::ellipse_region_finder::{
 /// primary inputs rather than tuning knobs.
 ///
 /// Grouped in the order they're consumed by the pipeline: visit grouping →
-/// the cheap pre-filter → candidate search → cross-bank pruning →
+/// the cheap pre-filter → candidate search → cross-branch pruning →
 /// null-branch detection probability.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -111,7 +111,7 @@ pub struct NightAdvanceParams {
     /// lineage that fails this test never pays for the real (expensive)
     /// propagation this visit. Too small silently drops real associations (a
     /// lineage never gets the chance to match); too large costs a wasted
-    /// full propagation (`n_hypotheses` Kepler solves) per lineage per visit,
+    /// Kepler propagation per lineage per visit,
     /// which is the dominant cost of a night.
     ///
     /// # This value is quantized to whole HEALPix cells
@@ -134,7 +134,7 @@ pub struct NightAdvanceParams {
     ///
     /// # This is no longer the knob that fixes missed associations
     ///
-    /// Historically the extrapolation started from the branch's own bank
+    /// Historically the extrapolation started from the branch's own filter
     /// epoch, which could be weeks stale, so its `dt²` error dwarfed any
     /// sane radius and widening this value was the only (bad) remedy. The
     /// origin is now re-anchored once per night
@@ -150,8 +150,9 @@ pub struct NightAdvanceParams {
     pub quick_reject_radius_rad: f64,
 
     /// **A priori** diagonal astrometric noise `[σ_RA², σ_Dec²]`, added to
-    /// each hypothesis's predicted sky covariance solely to size the search
-    /// region in [`crate::topocentric_kf::kalman_bank::KFBank::predict_search_region`].
+    /// the lineage filter's predicted sky covariance solely to size the
+    /// search region in
+    /// [`LineageFilter::search_region`](crate::topocentric_kf::lineage_filter::LineageFilter::search_region).
     ///
     /// Units
     /// -----
@@ -176,8 +177,8 @@ pub struct NightAdvanceParams {
     /// up scattered by this much in a real observation, due to
     /// instrumental/astrometric noise. The combined innovation covariance
     /// $S = HPH^\top + R$ is the standard Kalman formula — the exact same
-    /// additive pattern `Hypothesis::score_and_update` uses downstream for
-    /// the real update. Dropping this term would make the search ellipse
+    /// additive pattern [`LineageFilter::branch_with`](crate::topocentric_kf::lineage_filter::LineageFilter::branch_with)
+    /// uses downstream for the real update. Dropping this term would make the search ellipse
     /// too small and miss valid associations.
     ///
     /// # Why "a priori" instead of the real per-alert error
@@ -187,8 +188,8 @@ pub struct NightAdvanceParams {
     /// typical astrometric precision stands in instead (e.g. `σ ≈ 0.1"` →
     /// `σ_rad ≈ 4.85e-7`, so `σ² ≈ 2.35e-13`). Once candidates are actually
     /// found, every real scoring/update step downstream —
-    /// [`crate::topocentric_kf::kalman_bank::KFBank::branch_with`]'s mixture-likelihood scoring and the Kalman
-    /// update itself — ignores this field entirely and instead uses the
+    /// [`LineageFilter::branch_with`](crate::topocentric_kf::lineage_filter::LineageFilter::branch_with)'s
+    /// likelihood scoring and the Kalman update itself — ignores this field entirely and instead uses the
     /// candidate observation's *own* `ra_error`/`dec_error` (via
     /// `Observation::equ_coord`), which is always the more accurate value
     /// once it's available.
@@ -199,10 +200,15 @@ pub struct NightAdvanceParams {
     #[serde(deserialize_with = "de_angle_var_rad2_pair")]
     pub obs_noise: [f64; 2],
 
-    /// Which of a bank's live hypotheses contribute to its predicted
-    /// search region this visit — see [`TopK`] for the available policies
-    /// (`All`, `Map`, `Best(k)`, `WeightThreshold`). Passed straight
-    /// through to [`crate::topocentric_kf::kalman_bank::KFBank::predict_search_region`].
+    /// Which of a [`KFBank`](crate::topocentric_kf::kalman_bank::KFBank)'s
+    /// live hypotheses contribute to its predicted search region — see
+    /// [`TopK`] for the available policies (`All`, `Map`, `Best(k)`,
+    /// `WeightThreshold`).
+    ///
+    /// Read only by the standalone bank replays (`fink-fat-eval`'s
+    /// `kalman_traj`, the explorer's filter replay). The tracking ignores
+    /// it: each lineage carries a single Kalman filter, whose search region
+    /// has one component.
     ///
     /// No dedicated `units.rs` parser applies here: `TopK` is a plain enum
     /// defined outside `engine_config` (in `topocentric_kf`), deserialized
@@ -210,9 +216,9 @@ pub struct NightAdvanceParams {
     pub top_k: TopK,
 
     /// How the search region's bounding radius is computed from the
-    /// selected hypotheses' covariances — see [`RadiusStrategy`]
+    /// predicted covariance — see [`RadiusStrategy`]
     /// (`MixtureCovariance` vs. `MaxEllipse`). Passed straight through to
-    /// [`crate::topocentric_kf::kalman_bank::KFBank::predict_search_region`].
+    /// [`LineageFilter::search_region`](crate::topocentric_kf::lineage_filter::LineageFilter::search_region).
     ///
     /// No dedicated `units.rs` parser applies here either, for the same
     /// reason as `top_k`; note that `RadiusStrategy::Clamped`'s own
@@ -231,8 +237,7 @@ pub struct NightAdvanceParams {
     ///
     /// This cap bounds *both* the number of HEALPix cone queries the coarse
     /// search issues and the greedy cover's own scan (which stops as soon as
-    /// it has emitted this many cones). Cones are seeded in descending weight
-    /// order, so hitting the cap drops the least likely hypotheses first.
+    /// it has emitted this many cones).
     ///
     /// Dimensionless count. **`0` disables the cover entirely** and is the
     /// current default.
@@ -275,7 +280,7 @@ pub struct NightAdvanceParams {
     /// [`SearchRegion::mixture_likelihood`](crate::topocentric_kf::kalman_bank::ellipse_region_finder::SearchRegion::mixture_likelihood))
     /// a candidate observation must reach, *after* passing the coarse
     /// per-component Mahalanobis gate, to be kept by
-    /// [`crate::topocentric_kf::branching::candidate_search::find_candidates_for_bank`]. A second-stage cut on top of the gate:
+    /// [`crate::topocentric_kf::branching::candidate_search::find_candidates`]. A second-stage cut on top of the gate:
     /// the gate says "geometrically plausible," this says "and not
     /// negligibly unlikely." Must be `≥ 0.0`; `0.0` disables this stage
     /// (keep everything the gate accepts).
@@ -295,10 +300,10 @@ pub struct NightAdvanceParams {
     pub candidate_photometric_max_delta_mag: f64,
 
     /// Cross-track gate: rejects a candidate whose offset perpendicular to
-    /// the bank's predicted apparent-motion direction exceeds
+    /// the lineage's predicted apparent-motion direction exceeds
     /// `candidate_cross_track_k_sigma · σ_cross` (floored at
     /// [`Self::candidate_cross_track_floor_arcsec`]), where `σ_cross` is the
-    /// predicted mixture's cross-track spread — see
+    /// search region's cross-track spread — see
     /// [`crate::topocentric_kf::branching::candidate_filters::apply_candidate_filters`].
     /// Motivated by prediction error being along-track dominated (rate/
     /// timing uncertainty) while astrometric clutter lands isotropically in
@@ -311,8 +316,8 @@ pub struct NightAdvanceParams {
 
     /// Floor (arcsec) applied to σ_cross before scaling by
     /// [`Self::candidate_cross_track_k_sigma`], avoiding an overly tight
-    /// gate when the mixture's cross-track spread is numerically tiny (e.g.
-    /// a well-converged bank with very few surviving hypotheses). Only used
+    /// gate when the predicted cross-track spread is numerically tiny (a
+    /// well-converged filter). Only used
     /// while the gate above is enabled.
     ///
     /// Units: arcseconds. Validated value: `2.0`.
@@ -340,10 +345,6 @@ pub struct NightAdvanceParams {
     /// Unlike the gates above, this bounds a visit's surviving candidate
     /// count (and therefore branching cost) *by construction*, regardless
     /// of how many candidates pass the other stages.
-    ///
-    /// Not to be confused with [`Self::top_k`] (which selects hypotheses
-    /// *within* a bank's own mixture) — this field caps *candidates*, a
-    /// different stage of the pipeline.
     ///
     /// Dimensionless count. `0` **disables this stage** and is the current
     /// default. Validated: `5` removes ~30% of remaining bad candidates for
@@ -391,7 +392,7 @@ pub struct NightAdvanceParams {
     ///
     /// A purged lineage stops being propagated, which is the entire point:
     /// no more widening error box, no more mis-associations, no more
-    /// per-visit `KFBank` propagation. Its already-accumulated reconstruction
+    /// per-visit Kalman propagation. Its already-accumulated reconstruction
     /// is **not** necessarily lost — see
     /// [`Self::archive_min_real_updates`], which decides whether the arc
     /// leaves as an
@@ -518,7 +519,7 @@ pub struct NightAdvanceParams {
     pub completeness_width_mag: f64,
 
     /// Assumed 1-sigma spread (magnitudes) of a candidate observation's
-    /// apparent-magnitude residual against a bank's photometric prediction
+    /// apparent-magnitude residual against a lineage's photometric prediction
     /// — see
     /// [`crate::topocentric_kf::branching::llr_score::photometric_llr_delta`].
     /// An *additional* LLR term alongside the astrometric one, used to help

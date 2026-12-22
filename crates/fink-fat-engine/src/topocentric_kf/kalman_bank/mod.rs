@@ -1,5 +1,11 @@
 //! Multi-hypothesis Kalman filter bank for angles-only initial orbit tracking.
 //!
+//! The tracking does not use it: a lineage starts from a Gauss orbit and
+//! carries a single filter
+//! ([`LineageFilter`](crate::topocentric_kf::lineage_filter::LineageFilter)).
+//! The bank remains for the standalone replays of `fink-fat-eval` and of the
+//! explorer, which start a tracklet from the admissible-region grid.
+//!
 //! A single observation pair (tracklet) only constrains 4 of the 6 state
 //! degrees of freedom: the two sky angles and the two angular rates. The
 //! topocentric range `ρ` and range-rate `ρ̇` are **unobservable** and must be
@@ -71,7 +77,6 @@
 //! seed.
 
 pub mod ellipse_region_finder;
-pub mod from_orbit;
 pub mod hypothesis;
 pub mod logging;
 pub mod seed_grid;

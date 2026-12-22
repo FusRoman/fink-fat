@@ -21,7 +21,7 @@ pub enum SqlError {
     Migration(#[from] refinery::Error),
 
     /// A branch cannot get a [`hypothesis_id`](crate::build::hypothesis_id)
-    /// per hypothesis: its bank holds
+    /// per hypothesis: it holds
     /// [`HYPOTHESIS_ID_STRIDE`](crate::build::HYPOTHESIS_ID_STRIDE)
     /// hypotheses or more, or its `branch_id` is too large. Nothing is
     /// written.

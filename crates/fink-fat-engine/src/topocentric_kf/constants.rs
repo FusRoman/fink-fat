@@ -24,7 +24,7 @@ pub const MIN_RHO_AU: f64 = 1e-4;
 pub const MAX_RHO_AU: f64 = 1e6;
 
 /// Ceiling on `det(S)` (rad⁴) before taking its logarithm — mirrors
-/// `llr_score::MAX_MIXTURE_LIKELIHOOD`'s rationale: an extreme determinant
+/// `llr_score::MAX_LIKELIHOOD`'s rationale: an extreme determinant
 /// (from a near-singular/ill-conditioned innovation covariance, e.g. a
 /// long-surviving lineage's drifting range estimate — see
 /// `single_kalman::propagate::PropagateError::IllConditionedRange`) must

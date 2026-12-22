@@ -32,6 +32,12 @@ use tempfile::TempDir;
 
 const CONFIG_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/config.yaml");
 const DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+/// Fixture nights skipped before the run. A lineage starts from a chain of
+/// three nights with a tracklet (two detections at least `min_span` apart),
+/// and the fixture's first nights are too sparse for that: no object of its
+/// first 20 nights can be reconstructed at [`SOLID_RECALL`]. From the 41st
+/// night (night id 3090), 17 objects of 20 can.
+const FIRST_NIGHT: usize = 40;
 /// Nights to run — enough to build up lineages (and let some coast) without
 /// paying for the whole 177-night fixture on every `cargo test`.
 const N_NIGHTS: usize = 20;
@@ -189,7 +195,11 @@ fn init_test_logging() {
 #[test]
 fn stale_pruning_preserves_real_objects_and_removes_lineages() {
     init_test_logging();
-    let paths: Vec<PathBuf> = sorted_night_paths().into_iter().take(N_NIGHTS).collect();
+    let paths: Vec<PathBuf> = sorted_night_paths()
+        .into_iter()
+        .skip(FIRST_NIGHT)
+        .take(N_NIGHTS)
+        .collect();
     assert!(!paths.is_empty(), "tests/data must contain night fixtures");
 
     let tmp = TempDir::new().expect("tempdir");

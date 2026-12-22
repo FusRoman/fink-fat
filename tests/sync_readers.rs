@@ -20,7 +20,7 @@ use std::{
 };
 
 use common::{
-    load_fixture,
+    NIGHTS_TO_FIRST_LINEAGES, load_fixture,
     sql::{
         advance, connect, count, kalman_context, lock_database, new_run, open_sink,
         publish_observations, reset_database, sync, trajectory_digests,
@@ -154,8 +154,9 @@ fn a_sync_never_waits_for_an_open_reader() {
     reset_database(&mut client);
     let mut sink = open_sink(&config);
 
+    // Up to the night the first lineages start, so the reader sees rows.
     let mut collection = new_run();
-    for &night_id in &night_ids[..2] {
+    for &night_id in &night_ids[..=NIGHTS_TO_FIRST_LINEAGES] {
         collection = advance(collection, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
         sync(&mut sink, &collection);
@@ -168,8 +169,9 @@ fn a_sync_never_waits_for_an_open_reader() {
     let seen = trajectory_digests(&mut reader);
 
     // A delta.
-    collection = advance(collection, &obs_dataset, night_ids[2], &config, &ctx);
-    publish_observations(&mut sink, &obs_dataset, night_ids[2]);
+    let next_night = night_ids[NIGHTS_TO_FIRST_LINEAGES + 1];
+    collection = advance(collection, &obs_dataset, next_night, &config, &ctx);
+    publish_observations(&mut sink, &obs_dataset, next_night);
     assert!(matches!(
         timed_sync(&mut sink, &collection, "delta"),
         SyncKind::Delta(_)

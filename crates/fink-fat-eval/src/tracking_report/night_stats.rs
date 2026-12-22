@@ -20,11 +20,10 @@ use fink_fat_engine::{
 use crate::{
     obs_truth::{ObsTrajLookup, SeedPurity},
     tracking_report::{
-        bank_population::{BankPopulationStats, BankSample},
         contamination_origin::ContaminationOriginStats,
         error_box::{
-            BankErrorBox, bank_predictive_error_box, build_next_night_context,
-            hypothesis_error_box_radii_arcsec,
+            PredictedErrorBox, build_next_night_context, error_box_radius_arcsec,
+            predictive_error_box,
         },
         gold_trajectory::GoldTrajectoryTracker,
         lineage_lifecycle::LineageTracker,
@@ -94,19 +93,12 @@ pub struct NightTrackingStats {
     pub object_outcome_counts: [usize; 7],
 
     pub cumulative_llr: MetricStats,
-    pub effective_sample_size: MetricStats,
-    pub hypotheses_per_branch: MetricStats,
 
-    pub hypothesis_error_box_radius_arcsec: MetricStats,
-    /// Number of live hypotheses this night whose per-hypothesis error-box
-    /// radius exceeded the sanity ceiling and were excluded from
-    /// [`Self::hypothesis_error_box_radius_arcsec`] — see
-    /// `error_box::hypothesis_error_box_radii_arcsec`'s doc. Should be 0;
-    /// nonzero indicates a numerically ill-conditioned hypothesis (e.g. a
-    /// long-surviving lineage whose range estimate drifted) still occurred
-    /// in the engine this night.
-    pub n_hypotheses_excessive_radius: usize,
-    pub bank_error_box_radius_arcsec: Option<MetricStats>,
+    /// Current 1σ sky-plane radius of each branch's filter (see
+    /// [`error_box_radius_arcsec`]; ill-conditioned radii excluded).
+    pub error_box_radius_arcsec: MetricStats,
+    /// Radius of each branch's search region predicted at the next night.
+    pub predicted_error_box_radius_arcsec: Option<MetricStats>,
     pub n_observations_in_box_next_night: Option<MetricStats>,
 }
 
@@ -153,7 +145,6 @@ pub fn compute_night_tracking_stats(
     spatial_binner: &HealpixBinner,
     elapsed_ms: f64,
     completeness_coverage_threshold: f64,
-    bank_population: &mut BankPopulationStats,
     contamination_origin: &mut ContaminationOriginStats,
 ) -> NightTrackingStats {
     // Attribution needs the lineage identities from *before* the advance, so it
@@ -247,69 +238,34 @@ pub fn compute_night_tracking_stats(
     // for a reason the tracker cannot fix.
     let n_trackable_objects_so_far = gold_tracker.n_trackable_so_far();
 
-    // ── Confidence / mixture health ──────────────────────────────────────
+    // ── Confidence ───────────────────────────────────────────────────────
     let cumulative_llr = metric_stats(branches, |b| b.cumulative_llr);
-    let effective_sample_size = metric_stats(branches, |b| b.bank.effective_sample_size());
-    let hypotheses_per_branch = metric_stats(branches, |b| b.bank.len() as f64);
 
     // ── Kalman error boxes ────────────────────────────────────────────────
-    // Per-bank error-box sizing is independent per branch and dominated by the
-    // same per-hypothesis geometry work `advance_one_night` parallelizes —
-    // compute it across branches with rayon, merge the (cheap) results serially.
-    let per_branch_radii: Vec<(Vec<f64>, usize)> = branches
+    let radii: Vec<f64> = branches
         .par_iter()
-        .map(|b| hypothesis_error_box_radii_arcsec(&b.bank))
+        .filter_map(|b| error_box_radius_arcsec(&b.filter))
         .collect();
-    let mut hypothesis_radii: Vec<f64> = Vec::new();
-    let mut n_hypotheses_excessive_radius = 0;
-    for (radii, n_excessive) in per_branch_radii {
-        hypothesis_radii.extend(radii);
-        n_hypotheses_excessive_radius += n_excessive;
-    }
-    let hypothesis_error_box_radius_arcsec = metric_stats(&hypothesis_radii, |&r| r);
+    let error_box_radius_arcsec = metric_stats(&radii, |&r| r);
 
-    let (bank_error_box_radius_arcsec, n_observations_in_box_next_night) = match next_night_obs {
-        Some(next_obs) => {
-            match build_next_night_context(obs_dataset, kalman_context, next_obs, spatial_binner) {
-                Some(next_night) => {
-                    // The dominant cost of this whole function: each bank is
-                    // propagated to the next night (Kepler solves) to size its
-                    // predictive box — the same embarrassingly-parallel per-bank
-                    // work as `advance_one_night`, so run it with rayon too.
-                    //
-                    // The bank-population sample rides along here rather than in
-                    // its own pass: it needs exactly this box radius, and the
-                    // propagation that produces it is the expensive part.
-                    let boxes: Vec<(Option<BankErrorBox>, BankSample)> = branches
-                        .par_iter()
-                        .map(|b| {
-                            let error_box = bank_predictive_error_box(
-                                &b.bank,
-                                &next_night,
-                                spatial_binner,
-                                engine_config,
-                            );
-                            let sample = BankSample {
-                                n_steps: b.bank.n_steps(),
-                                n_hypotheses: b.bank.len(),
-                                applied_cap: b.bank.last_applied_cap(),
-                                effective_sample_size: b.bank.effective_sample_size(),
-                                radius_arcsec: error_box.as_ref().map(|bx| bx.radius_arcsec),
-                            };
-                            (error_box, sample)
-                        })
-                        .collect();
-
-                    let (boxes, samples): (Vec<_>, Vec<_>) = boxes.into_iter().unzip();
-                    bank_population.observe_night(samples);
-                    let boxes: Vec<BankErrorBox> = boxes.into_iter().flatten().collect();
-
-                    let radii = metric_stats(&boxes, |bx| bx.radius_arcsec);
-                    let in_box = metric_stats(&boxes, |bx| bx.n_observations_in_box as f64);
-                    (Some(radii), Some(in_box))
-                }
-                None => (None, None),
-            }
+    let (predicted_error_box_radius_arcsec, n_observations_in_box_next_night) = match next_night_obs
+        .and_then(|next_obs| {
+            build_next_night_context(obs_dataset, kalman_context, next_obs, spatial_binner)
+        }) {
+        Some(next_night) => {
+            // The dominant cost of this whole function: each filter is
+            // propagated to the next night (a Kepler solve) to size its
+            // predictive box — independent per branch, so run it with
+            // rayon.
+            let boxes: Vec<PredictedErrorBox> = branches
+                .par_iter()
+                .filter_map(|b| {
+                    predictive_error_box(&b.filter, &next_night, spatial_binner, engine_config)
+                })
+                .collect();
+            let radii = metric_stats(&boxes, |bx| bx.radius_arcsec);
+            let in_box = metric_stats(&boxes, |bx| bx.n_observations_in_box as f64);
+            (Some(radii), Some(in_box))
         }
         None => (None, None),
     };
@@ -348,11 +304,8 @@ pub fn compute_night_tracking_stats(
         // out of this function so its signature doesn't grow further.
         object_outcome_counts: [0; 7],
         cumulative_llr,
-        effective_sample_size,
-        hypotheses_per_branch,
-        hypothesis_error_box_radius_arcsec,
-        n_hypotheses_excessive_radius,
-        bank_error_box_radius_arcsec,
+        error_box_radius_arcsec,
+        predicted_error_box_radius_arcsec,
         n_observations_in_box_next_night,
     }
 }

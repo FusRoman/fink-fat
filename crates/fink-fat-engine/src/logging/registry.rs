@@ -45,6 +45,7 @@ pub fn all_targets() -> Vec<TargetInfo> {
                 ellipse_region_finder::EllipseRegionEvent, logging::BankEvent,
                 seed_grid::SeedGridEvent,
             },
+            lineage_filter::LineageFilterEvent,
             single_kalman::{init::InitEvent, propagate::PropagationEvent, update::UpdateEvent},
         },
     };
@@ -59,6 +60,7 @@ pub fn all_targets() -> Vec<TargetInfo> {
         TargetInfo::of::<LlrScoreEvent>(),
         TargetInfo::of::<DetectionProbabilityEvent>(),
         TargetInfo::of::<BankEvent>(),
+        TargetInfo::of::<LineageFilterEvent>(),
         TargetInfo::of::<EllipseRegionEvent>(),
         TargetInfo::of::<SeedGridEvent>(),
         TargetInfo::of::<InitEvent>(),

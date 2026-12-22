@@ -463,7 +463,7 @@ pub fn search_region_from_mixture(
 /// one the MAP hypothesis happens to sit on.
 ///
 /// Returns `(center_ra, center_dec, radius_rad)` triples for
-/// [`find_candidates_for_bank_multi_region`](crate::topocentric_kf::branching::candidate_search::find_candidates_for_bank_multi_region).
+/// [`find_candidates_multi_region`](crate::topocentric_kf::branching::candidate_search::find_candidates_multi_region).
 /// The fine per-hypothesis gate still runs against the full-mixture
 /// [`SearchRegion`], so this changes coarse *recall* only — matching precision
 /// is untouched.

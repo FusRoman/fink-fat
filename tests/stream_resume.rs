@@ -20,7 +20,7 @@ mod common;
 
 use common::{
     archived_hash, combine_unordered, load_fixture, night_fingerprint, seeding_context,
-    stream::{day_obs_of, engine_config, storage_dir, synthetic_alerts},
+    stream::{archiving_engine_config, day_obs_of, engine_config, storage_dir, synthetic_alerts},
 };
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
@@ -67,7 +67,8 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     let alerts = synthetic_alerts(&obs_dataset);
 
     // Reference: start to finish.
-    let reference_config = engine_config(&storage_dir(&tmp, "reference"));
+    // Archiving: the archive comparison needs archived trajectories.
+    let reference_config = archiving_engine_config(&storage_dir(&tmp, "reference"));
     let reference_ctx =
         fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
             .expect("load the ephemeris");
@@ -94,7 +95,7 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     );
 
     // Interrupted: stop mid-night, once a visit of the open night was advanced.
-    let config = engine_config(&storage_dir(&tmp, "interrupted"));
+    let config = archiving_engine_config(&storage_dir(&tmp, "interrupted"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
     let seeding = seeding_context(&config);

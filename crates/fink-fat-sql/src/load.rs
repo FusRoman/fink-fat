@@ -171,7 +171,7 @@ fn replaces_another_run(recorded: Option<&RunPosition>, loaded: Option<&RunPosit
 /// # Errors
 ///
 /// [`SqlError::Migration`] when step 0 fails (see [`schema::migrate`]).
-/// [`SqlError::HypothesisIdOverflow`] when a bank is too large (see
+/// [`SqlError::HypothesisIdOverflow`] when a `branch_id` is too large (see
 /// [`TrajectoryRows::build_for`]).
 /// [`SqlError::Postgres`] when connecting to Postgres or any statement
 /// within the transaction fails. The transaction is never explicitly rolled

@@ -104,6 +104,14 @@ pub fn engine_config(storage: &Utf8Path) -> EngineConfig {
     engine_config_from(Utf8Path::new(CONFIG_PATH), storage)
 }
 
+/// [`engine_config`] with the staleness cap [`super::HARD_STALE_NIGHTS`], for
+/// the tests that need archived trajectories.
+pub fn archiving_engine_config(storage: &Utf8Path) -> EngineConfig {
+    let mut config = engine_config(storage);
+    config.advance_params.hard_stale_nights = Some(super::HARD_STALE_NIGHTS);
+    config
+}
+
 /// The engine configuration of the YAML file `path`, its top-level
 /// `storage_path` replaced by (or set to) `storage`.
 pub fn engine_config_from(path: &Utf8Path, storage: &Utf8Path) -> EngineConfig {

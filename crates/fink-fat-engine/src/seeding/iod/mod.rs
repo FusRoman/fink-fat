@@ -101,6 +101,51 @@ enum ChainFit {
     Kept(Box<SeedOrbit>),
 }
 
+/// The outcome of the Gauss fit of an arc ([`fit_arc`]).
+#[derive(Clone, Debug)]
+pub enum ArcFit {
+    /// No Gauss orbit.
+    NoOrbit,
+    /// An orbit whose RMS is above [`ChainFitter::max_normalized_rms`] (or
+    /// not a number).
+    RmsCut {
+        /// RMS of the normalized residuals.
+        normalized_rms: f64,
+    },
+    /// A kept orbit (boxed: the fit is much larger than the other variants).
+    Kept(Box<GaussFit>),
+}
+
+/// Gauss fit of an arc of detections, as the seeding fits a chain: the
+/// error model and the batch correction, a generator seeded by the
+/// detections' identifiers, then the RMS cut.
+///
+/// # Arguments
+///
+/// - `observations` — the detections, sorted by `(epoch, id)`; their
+///   observer states must be in `fitter.geometry`.
+/// - `fitter` — the fit's settings and geometry.
+///
+/// # Returns
+///
+/// The [`ArcFit`]. It depends only on the detections, not on the order of
+/// the fits nor on the threads.
+pub fn fit_arc(observations: &[Observation], fitter: &ChainFitter<'_>) -> ArcFit {
+    let references: Vec<&Observation> = observations.iter().collect();
+    let prepared = fitter.error_model.prepare(&references);
+    let prepared: Vec<&Observation> = prepared.iter().collect();
+    let seed = seed_from_ids(observations.iter().map(|o| *o.id()));
+    let Ok(fit) = fit_gauss(&prepared, fitter.gauss, fitter.geometry, fitter.jpl, seed) else {
+        return ArcFit::NoOrbit;
+    };
+    if fit.normalized_rms > fitter.max_normalized_rms || fit.normalized_rms.is_nan() {
+        return ArcFit::RmsCut {
+            normalized_rms: fit.normalized_rms,
+        };
+    }
+    ArcFit::Kept(Box::new(fit))
+}
+
 /// Fit every chain, then [`select`] the orbits that start objects.
 ///
 /// # Arguments
@@ -170,27 +215,23 @@ fn fit_chain(
         }
     }
     // The tracklets are of increasing nights, each sorted: so is the chain.
-    let references: Vec<&Observation> = observations.iter().collect();
-    let prepared = fitter.error_model.prepare(&references);
-    let prepared: Vec<&Observation> = prepared.iter().collect();
-    let seed = seed_from_ids(observations.iter().map(|o| *o.id()));
-    let Ok(GaussFit {
-        orbit,
-        normalized_rms,
-    }) = fit_gauss(&prepared, fitter.gauss, fitter.geometry, fitter.jpl, seed)
-    else {
-        return Ok(ChainFit::NoOrbit);
-    };
-    if normalized_rms > fitter.max_normalized_rms || normalized_rms.is_nan() {
-        return Ok(ChainFit::RmsCut);
-    }
-    Ok(ChainFit::Kept(Box::new(SeedOrbit {
-        chain: *chain,
-        observations,
-        observer_states,
-        orbit,
-        normalized_rms,
-    })))
+    Ok(match fit_arc(&observations, fitter) {
+        ArcFit::NoOrbit => ChainFit::NoOrbit,
+        ArcFit::RmsCut { .. } => ChainFit::RmsCut,
+        ArcFit::Kept(fit) => {
+            let GaussFit {
+                orbit,
+                normalized_rms,
+            } = *fit;
+            ChainFit::Kept(Box::new(SeedOrbit {
+                chain: *chain,
+                observations,
+                observer_states,
+                orbit,
+                normalized_rms,
+            }))
+        }
+    })
 }
 
 /// The orbits that start objects: by increasing RMS (then chain), each

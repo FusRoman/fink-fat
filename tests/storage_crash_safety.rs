@@ -11,15 +11,17 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use camino::Utf8PathBuf;
-use common::{CONFIG_PATH, archived_hash, sorted_night_paths, write_combined_parquet};
+use common::{
+    CONFIG_PATH, FIRST_NIGHT, HARD_STALE_NIGHTS, archived_hash, sorted_night_paths,
+    write_combined_parquet,
+};
 use fink_fat_engine::topocentric_kf::branching::{ARCHIVE_LOG_FILENAME, SNAPSHOT_FILENAME};
 use fink_fat_io::{archive, snapshot};
 use tempfile::TempDir;
 
-/// Nights of each of the two `track` runs: enough for the first run to
-/// archive trajectories (see [`common::N_NIGHTS`]) and the second to archive
-/// more.
-const NIGHTS_PER_RUN: usize = 20;
+/// Nights of the first `track` run: with [`HARD_STALE_NIGHTS`], enough to
+/// archive trajectories at the lineages' first gaps.
+const FIRST_RUN_NIGHTS: usize = 20;
 
 /// The `fink-fat` binary, with its storage under `storage`.
 fn fink_fat(storage: &Path) -> Command {
@@ -28,9 +30,16 @@ fn fink_fat(storage: &Path) -> Command {
     command
 }
 
-/// `fink-fat track` over `alerts`, asserting success.
+/// `fink-fat track` over `alerts`, asserting success, with the staleness cap
+/// [`HARD_STALE_NIGHTS`] (set through the environment) so that the run
+/// archives trajectories at the lineages' first gaps, and the lineages of the
+/// objects that leave before the fixture's end (from night 3203 on).
 fn track(storage: &Path, alerts: &Path) {
     fink_fat(storage)
+        .env(
+            "FINK_FAT__ADVANCE_PARAMS__HARD_STALE_NIGHTS",
+            HARD_STALE_NIGHTS.to_string(),
+        )
         .args(["track", "--alerts"])
         .arg(alerts)
         .args(["--config", CONFIG_PATH])
@@ -38,14 +47,21 @@ fn track(storage: &Path, alerts: &Path) {
         .success();
 }
 
-/// The two consecutive `track` inputs: nights `[0, N)` and `[N, 2N)` of the
-/// fixture, each combined into one parquet under `dir`.
+/// The two consecutive `track` inputs, each combined into one parquet under
+/// `dir`: the [`FIRST_RUN_NIGHTS`] nights from [`FIRST_NIGHT`], then every
+/// later night of the fixture.
+///
+/// The fixture's earlier nights are too sparse to start lineages early
+/// enough for the first run to archive any (see [`FIRST_NIGHT`]). The second
+/// run goes to the end of the fixture so that it surely archives more: the
+/// objects that leave the fixture before its end stop updating their
+/// lineages, which then go stale ([`HARD_STALE_NIGHTS`]).
 fn two_runs(dir: &Path) -> [PathBuf; 2] {
     let nights = sorted_night_paths();
-    assert!(nights.len() >= 2 * NIGHTS_PER_RUN, "fixture too small");
-    [0, 1].map(|run| {
+    let split = FIRST_NIGHT + FIRST_RUN_NIGHTS;
+    assert!(nights.len() > split, "fixture too small");
+    [(0, FIRST_NIGHT..split), (1, split..nights.len())].map(|(run, range)| {
         let path = dir.join(format!("run_{run}.parquet"));
-        let range = run * NIGHTS_PER_RUN..(run + 1) * NIGHTS_PER_RUN;
         write_combined_parquet(&nights[range], &path);
         path
     })

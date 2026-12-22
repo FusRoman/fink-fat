@@ -177,23 +177,23 @@ pub fn plot_llr_and_ess_per_night(report: &TrackingReport, output_path: &Utf8Pat
     )
 }
 
-/// Mean Kalman error-box radius (bank-level predictive box, and
-/// per-hypothesis 1σ box), per night.
+/// Mean Kalman error-box radius (the filters' 1σ box, and their
+/// predictive search region at the next night), per night.
 pub fn plot_error_box_radius_per_night(
     report: &TrackingReport,
     output_path: &Utf8Path,
 ) -> Result<()> {
-    let hypothesis = report
+    let current = report
         .per_night
         .iter()
-        .map(|n| (n.step as f64, n.hypothesis_error_box_radius_arcsec.mean))
+        .map(|n| (n.step as f64, n.error_box_radius_arcsec.mean))
         .filter(|(_, y)| y.is_finite())
         .collect();
-    let bank = report
+    let predicted = report
         .per_night
         .iter()
         .filter_map(|n| {
-            n.bank_error_box_radius_arcsec
+            n.predicted_error_box_radius_arcsec
                 .as_ref()
                 .map(|s| (n.step as f64, s.mean))
         })
@@ -207,21 +207,21 @@ pub fn plot_error_box_radius_per_night(
         "Radius (arcsec)",
         &[
             Series {
-                label: "Per-hypothesis (1σ)",
+                label: "Filter (1σ)",
                 color: BLUE,
-                points: hypothesis,
+                points: current,
             },
             Series {
-                label: "Per-bank (predictive)",
+                label: "Predicted search region",
                 color: RED,
-                points: bank,
+                points: predicted,
             },
         ],
         &[],
     )
 }
 
-/// Mean number of next-night observations landing inside a bank's predicted
+/// Mean number of next-night observations landing inside a filter's predicted
 /// error box, per night — a crowding/ambiguity proxy.
 pub fn plot_observations_in_box_per_night(
     report: &TrackingReport,
@@ -450,8 +450,8 @@ pub fn plot_best_pure_coverage_histogram(samples: &[f64], output_path: &Utf8Path
     )
 }
 
-/// Aggregated histograms over the whole run: error-box radii (bank +
-/// hypothesis level, one sample per night-mean — see
+/// Aggregated histograms over the whole run: error-box radii (current and
+/// predicted, one sample per night-mean — see
 /// [`AggregatedTrackingStats`]'s doc), branches-per-lineage, and lineage
 /// survival duration.
 pub fn plot_aggregated_histograms(
@@ -460,15 +460,15 @@ pub fn plot_aggregated_histograms(
 ) -> Result<Vec<Utf8PathBuf>> {
     let plots = [
         (
-            "hypothesis_error_box_radius_histogram.png",
-            aggregated.hypothesis_error_box_radius_samples.as_slice(),
-            "Per-hypothesis error-box radius (nightly mean, arcsec)",
+            "error_box_radius_histogram.png",
+            aggregated.error_box_radius_samples.as_slice(),
+            "Filter 1σ error-box radius (nightly mean, arcsec)",
             "Radius (arcsec)",
         ),
         (
-            "bank_error_box_radius_histogram.png",
-            aggregated.bank_error_box_radius_samples.as_slice(),
-            "Per-bank predictive error-box radius (nightly mean, arcsec)",
+            "predicted_error_box_radius_histogram.png",
+            aggregated.predicted_error_box_radius_samples.as_slice(),
+            "Predicted search-region radius (nightly mean, arcsec)",
             "Radius (arcsec)",
         ),
         (

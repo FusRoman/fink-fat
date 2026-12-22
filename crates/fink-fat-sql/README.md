@@ -24,11 +24,11 @@ Every table is created and evolved by the versioned migrations of
 | --- | --- | --- | --- |
 | `observations` | engine | LOGGED | One row per alert: `id` (the source: ZTF `candid` / LSST `diaSourceId`, the processing key), `night_id`, `object_id` (the object Fink indexes it by: ZTF `objectId` / LSST `diaObjectId`), `survey` (`ZTF` / `LSST`), `ra`/`dec` and their errors, `magnitude`/`mag_err`, `filter`, `mjd_tt`, `mpc_code_obs`. |
 | `branches` | engine | LOGGED | One row per live or trashed branch (candidate track of a lineage), with its score and precomputed arc / night statistics. |
-| `kf_bank` | engine | LOGGED | Per-branch Kalman bank summary (steps, absolute magnitude). |
+| `kf_bank` | engine | LOGGED | Per-branch Kalman filter summary (updates, absolute magnitude). |
 | `branch_observations` | engine | LOGGED | Branch ↔ observation join, in track order. |
-| `hypotheses` | engine | LOGGED | The (ρ, ρ̇) hypotheses of each branch's Gaussian mixture. |
-| `kf_state` | engine | LOGGED | Kalman state of each hypothesis, with its dynamical family. |
-| `branch_best_state` | engine | LOGGED | Denormalized best-hypothesis state per branch, for the explorer homepage. |
+| `hypotheses` | engine | LOGGED | One row per branch: its single Kalman filter (index 0, log-weight 0). |
+| `kf_state` | engine | LOGGED | Kalman state of each branch's filter, with its dynamical family. |
+| `branch_best_state` | engine | LOGGED | Denormalized filter state per branch, for the explorer homepage. |
 | `archived_trajectories` | engine | LOGGED | Closed trajectories and their final state. |
 | `fink_fat_sync_state` | engine | LOGGED | Record of the last write of the trajectory tables (nightly sync or `convert`): night, generation, tracking run and its id counters, pending requests, counts. |
 | `lineage_status` | engine | LOGGED | One row per lineage of the trajectory tables: its class (`seed`, `young`, `protected`) and whether it is tracked or in the trash (see [Lineage lifecycle](#lineage-lifecycle)). |
@@ -155,7 +155,7 @@ size of the tables.
    inserts every branch.
 2. Build the rows of the created branches only
    (`TrajectoryRows::build_for`). A `hypothesis_id` is
-   `branch_id × 2¹⁶ + position in the bank`, so a branch's rows are the
+   `branch_id × 2¹⁶` (the branch's single filter), so a branch's rows are the
    same whether they are built in a delta or in a full load.
 3. One transaction (`night_sync::apply_night_delta`): delete the removed
    branches from the 6 tables, `COPY` the created ones into the live tables

@@ -6,24 +6,24 @@ use crate::engine_config::kalman_context::KalmanContext;
 use crate::engine_config::kf_bank_config::KFBankConfig;
 use crate::topocentric_kf::branching::branch_id::{self, BranchId};
 use crate::topocentric_kf::branching::lifecycle::LifecycleMark;
-use crate::topocentric_kf::kalman_bank::{KFBank, KFBankSnapshot};
+use crate::topocentric_kf::lineage_filter::{LineageFilter, LineageFilterSnapshot, Rejection};
 
-/// One candidate history for a single object: a bank state plus the
+/// One candidate history for a single object: a Kalman filter plus the
 /// cumulative log-likelihood-ratio (LLR) that justifies it against the
 /// clutter/no-detection background.
 ///
 /// A `Branch` is produced once per candidate observation (or the null
-/// hypothesis) each time a bank's search region contains ambiguous matches.
-/// See the module-level design note in `kalman_update_instruction.md`.
+/// hypothesis) each time a filter's search region contains candidates. The
+/// ambiguity between associations lives across branches; each branch
+/// carries a single [`LineageFilter`].
 #[derive(Clone)]
 pub struct Branch<'state_lf, 'bank_config> {
-    /// Bank state for this branch (post `branch_with`/`branch_null` + the
-    /// usual intra-bank `moment_match_merge` cleanup).
-    pub bank: KFBank<'state_lf, 'bank_config>,
-    /// Cumulative log-LR since this branch's root (night-0) bank.
+    /// Kalman filter of this branch (after [`LineageFilter::branch_with`] or
+    /// [`LineageFilter::branch_null`]).
+    pub filter: LineageFilter<'state_lf, 'bank_config>,
+    /// Cumulative log-LR since this lineage's root branch.
     pub cumulative_llr: f64,
-    /// Identity of the original (night-0) bank this branch ultimately
-    /// traces back to — distinct from `branch_id` (this specific candidate
+    /// Identity of the root branch this branch ultimately traces back to — distinct from `branch_id` (this specific candidate
     /// history). Used to group sibling branches for top-B pruning.
     pub lineage_id: u64,
     /// `branch_id` of the branch this one was spawned from.
@@ -40,7 +40,7 @@ pub struct Branch<'state_lf, 'bank_config> {
     /// *when* the N-scan window has elapsed and the horizon should roll
     /// forward, without retaining the full branch tree.
     pub ancestor_creation_step: usize,
-    /// Night index at which this lineage's bank last consumed a real
+    /// Night index at which this lineage's filter last consumed a real
     /// (non-null) observation — as opposed to `ancestor_creation_step`, which
     /// tracks the N-scan window anchor. Left unchanged by `from_null` (a
     /// "blank observation night" never counts as a real update), so
@@ -51,7 +51,7 @@ pub struct Branch<'state_lf, 'bank_config> {
     /// [`Self::staleness_origin`]).
     pub last_real_update_step: usize,
     /// Count of real (non-null) observations this lineage has consumed since
-    /// [`Self::seed`] (which starts it at 1, for the bootstrap pair) —
+    /// [`Self::from_seed_orbit`] (which counts the seed arc's detections) —
     /// incremented by [`Self::from_observation`], left unchanged by
     /// [`Self::from_null`]. Lets a diagnostic normalize `cumulative_llr` by
     /// evidence volume (`cumulative_llr / n_real_updates`) instead of reading
@@ -61,10 +61,10 @@ pub struct Branch<'state_lf, 'bank_config> {
     /// `print_coasting_llr_by_class`.
     pub n_real_updates: usize,
     /// Count of distinct nights on which this lineage consumed a real
-    /// observation, its founding night included: [`Self::seed`] starts it at
-    /// 1, [`Self::from_observation`] adds one when its night differs from
-    /// the parent's last real update, [`Self::from_null`] leaves it
-    /// unchanged. One of the two protection criteria of
+    /// observation, its founding nights included: [`Self::from_seed_orbit`]
+    /// starts it at the seed arc's nights, [`Self::from_observation`] adds
+    /// one when its night differs from the parent's last real update,
+    /// [`Self::from_null`] leaves it unchanged. One of the two protection criteria of
     /// [`classify`](super::lifecycle::classify).
     pub n_nights: usize,
     /// When an admin last took this lineage out of the trash (see
@@ -87,7 +87,7 @@ pub struct Branch<'state_lf, 'bank_config> {
 /// [`Branch::to_snapshot`]).
 #[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct BranchSnapshot {
-    pub bank: KFBankSnapshot,
+    pub filter: LineageFilterSnapshot,
     pub cumulative_llr: f64,
     pub lineage_id: u64,
     pub parent_branch_id: u64,
@@ -106,7 +106,7 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     /// persistence (see [`BranchSnapshot`]).
     pub fn to_snapshot(&self) -> BranchSnapshot {
         BranchSnapshot {
-            bank: self.bank.to_snapshot(),
+            filter: self.filter.to_snapshot(),
             cumulative_llr: self.cumulative_llr,
             lineage_id: self.lineage_id,
             parent_branch_id: self.parent_branch_id,
@@ -129,7 +129,7 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
         config: &'bank_config KFBankConfig,
     ) -> Self {
         Self {
-            bank: KFBank::from_snapshot(snapshot.bank, shared_ctx, config),
+            filter: LineageFilter::from_snapshot(snapshot.filter, shared_ctx, config),
             cumulative_llr: snapshot.cumulative_llr,
             lineage_id: snapshot.lineage_id,
             parent_branch_id: snapshot.parent_branch_id,
@@ -146,30 +146,33 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
 }
 
 impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
-    /// Create the initial branch for a freshly built (night-0) bank: its own
-    /// lineage root, zero cumulative LLR, anchoring its own N-scan horizon.
+    /// Create the root branch of a lineage started from a seed orbit
+    /// ([`filter_from_orbit`](crate::topocentric_kf::lineage_filter::from_orbit::filter_from_orbit)):
+    /// its own lineage, zero cumulative LLR, anchoring its own N-scan
+    /// horizon, the whole seed arc as founding evidence.
     ///
     /// # Arguments
-    /// * `bank` – A freshly built bank (one observation pair of evidence).
+    /// * `filter` – The filter, run through every detection of the arc.
     /// * `lineage_id`, `branch_id` – Identity assigned by the caller (see the
     ///   per-night orchestrator's monotonic id counters).
     /// * `current_step` – Night index this lineage is born on; seeds
     ///   `last_real_update_step` so a freshly discovered lineage starts at
     ///   age zero, not "already stale".
-    pub fn seed(
-        bank: KFBank<'state_lf, 'bank_config>,
+    /// * `n_nights` – Nights of the arc.
+    pub fn from_seed_orbit(
+        filter: LineageFilter<'state_lf, 'bank_config>,
         lineage_id: u64,
         branch_id: u64,
         current_step: usize,
+        n_nights: usize,
     ) -> Self {
-        let epoch = bank
-            .best()
-            .expect("a freshly built bank has at least one live hypothesis")
-            .kf
-            .epoch;
-        let lineage_designation = branch_id::lineage_designation(bank.track_ids(), epoch);
+        let lineage_designation =
+            branch_id::lineage_designation(filter.track_ids(), filter.kf().epoch);
+        // Every detection but the first is a real update, the first two
+        // counting as one, as for a pair seed.
+        let n_real_updates = filter.track_ids().len().saturating_sub(1).max(1);
         Self {
-            bank,
+            filter,
             cumulative_llr: 0.0,
             lineage_id,
             parent_branch_id: branch_id,
@@ -177,48 +180,23 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             ancestor_at_scan_horizon: branch_id,
             ancestor_creation_step: 0,
             last_real_update_step: current_step,
-            // The bootstrap pair is this lineage's first real evidence.
-            n_real_updates: 1,
-            n_nights: 1,
+            n_real_updates,
+            n_nights,
             reactivated_at: None,
             lineage_designation,
         }
     }
 
-    /// Create the initial branch of a lineage started from a seed orbit
-    /// ([`bank_from_orbit`](crate::topocentric_kf::kalman_bank::from_orbit::bank_from_orbit)):
-    /// as [`Self::seed`], with the whole arc as founding evidence.
+    /// Spawn an "observation branch": `predicted_filter` (already
+    /// [`LineageFilter::predict_to`]'d) associated with `obs`.
     ///
     /// # Arguments
-    /// * `bank` – The bank, filtered through every detection of the arc.
-    /// * `lineage_id`, `branch_id`, `current_step` – As for [`Self::seed`].
-    /// * `n_nights` – Nights of the arc.
-    pub fn from_seed_orbit(
-        bank: KFBank<'state_lf, 'bank_config>,
-        lineage_id: u64,
-        branch_id: u64,
-        current_step: usize,
-        n_nights: usize,
-    ) -> Self {
-        // Every detection but the first is a real update, the first two
-        // counting as one, as for a pair seed.
-        let n_real_updates = bank.track_ids().len().saturating_sub(1).max(1);
-        Self {
-            n_real_updates,
-            n_nights,
-            ..Self::seed(bank, lineage_id, branch_id, current_step)
-        }
-    }
-
-    /// Spawn an "observation branch": `predicted_bank` (already
-    /// [`KFBank::predict_to`]'d) associated with `obs`.
-    ///
-    /// # Arguments
-    /// * `predicted_bank` – The parent branch's bank, propagated once to
-    ///   `obs`'s epoch (shared across every candidate branch spawned this
-    ///   night — see [`KFBank::predict_to`]).
+    /// * `predicted_filter` – The parent branch's filter, propagated once to
+    ///   `obs`'s epoch (shared across every candidate branch spawned at this
+    ///   visit — see [`LineageFilter::predict_to`]).
     /// * `parent` – Branch this one is spawned from; supplies
     ///   `cumulative_llr`, lineage/ancestry bookkeeping.
+    /// * `obs` – The candidate observation.
     /// * `llr_delta` – This candidate's LLR contribution, from
     ///   [`observation_llr_delta`](super::llr_score::observation_llr_delta).
     /// * `branch_id` – Id assigned to the new branch.
@@ -226,47 +204,21 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     ///   `last_real_update_step` since this branch just consumed a real
     ///   observation.
     ///
-    /// # Returns
-    /// `None` if every hypothesis in `predicted_bank` was gated or failed
-    /// against `obs` (see [`KFBank::branch_with`]) — this candidate history
-    /// is not viable.
+    /// # Errors
+    /// The [`Rejection`] of [`LineageFilter::branch_with`]: `obs` is outside
+    /// the filter's gate, or the update failed. This candidate history is
+    /// not viable.
     pub fn from_observation(
-        predicted_bank: &KFBank<'state_lf, 'bank_config>,
+        predicted_filter: &LineageFilter<'state_lf, 'bank_config>,
         parent: &Branch<'state_lf, 'bank_config>,
         obs: &Observation,
         llr_delta: f64,
         branch_id: u64,
         current_step: usize,
-    ) -> Option<Self> {
-        Self::from_observation_diag(
-            predicted_bank,
-            parent,
-            obs,
-            llr_delta,
-            branch_id,
-            current_step,
-        )
-        .0
-    }
-
-    /// Like [`Self::from_observation`], but also reports how many of
-    /// `predicted_bank`'s hypotheses were rejected by the chi-square gate
-    /// vs. failed numerically (see [`KFBank::branch_with_diag`]) — lets
-    /// diagnostic tooling (`mot_analysis`) classify *why* a real-observation
-    /// update collapsed, not just *that* it did.
-    ///
-    /// Returns `(from_observation_result, n_gated, n_failed)`.
-    pub fn from_observation_diag(
-        predicted_bank: &KFBank<'state_lf, 'bank_config>,
-        parent: &Branch<'state_lf, 'bank_config>,
-        obs: &Observation,
-        llr_delta: f64,
-        branch_id: u64,
-        current_step: usize,
-    ) -> (Option<Self>, usize, usize) {
-        let (result, n_gated, n_failed) = predicted_bank.branch_with_diag(obs);
-        let branch = result.map(|(branched_bank, _mixture_likelihood_z)| Self {
-            bank: branched_bank,
+    ) -> Result<Self, Rejection> {
+        let (filter, _likelihood) = predicted_filter.branch_with(obs)?;
+        Ok(Self {
+            filter,
             cumulative_llr: parent.cumulative_llr + llr_delta,
             lineage_id: parent.lineage_id,
             parent_branch_id: parent.branch_id,
@@ -278,28 +230,27 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             n_nights: parent.n_nights + usize::from(current_step != parent.last_real_update_step),
             reactivated_at: parent.reactivated_at,
             lineage_designation: parent.lineage_designation.clone(),
-        });
-        (branch, n_gated, n_failed)
+        })
     }
 
-    /// Spawn the "null" (missed-detection) branch: `predicted_bank` left
-    /// unassociated this night.
+    /// Spawn the "null" (missed-detection) branch: `predicted_filter` left
+    /// unassociated at this visit.
     ///
     /// # Arguments
-    /// * `predicted_bank` – The parent branch's bank, propagated to the
-    ///   target epoch (see [`KFBank::predict_to`]).
+    /// * `predicted_filter` – The parent branch's filter, propagated to the
+    ///   target epoch (see [`LineageFilter::predict_to`]).
     /// * `parent` – Branch this one is spawned from.
     /// * `llr_delta` – From
     ///   [`null_branch_llr_delta`](super::llr_score::null_branch_llr_delta).
     /// * `branch_id` – Id assigned to the new branch.
     pub fn from_null(
-        predicted_bank: &KFBank<'state_lf, 'bank_config>,
+        predicted_filter: &LineageFilter<'state_lf, 'bank_config>,
         parent: &Branch<'state_lf, 'bank_config>,
         llr_delta: f64,
         branch_id: u64,
     ) -> Self {
         Self {
-            bank: predicted_bank.branch_null(),
+            filter: predicted_filter.branch_null(),
             cumulative_llr: parent.cumulative_llr + llr_delta,
             lineage_id: parent.lineage_id,
             parent_branch_id: parent.branch_id,
@@ -328,9 +279,9 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             })
     }
 
-    /// Association history of this branch's bank, in chronological order.
+    /// Association history of this branch's filter, in chronological order.
     pub fn track_ids(&self) -> &[ObsId] {
-        self.bank.track_ids()
+        self.filter.track_ids()
     }
 
     /// Human-readable id unique to this branch's exact association history
@@ -341,7 +292,7 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     /// covers exactly the same observation set.
     ///
     /// Computed on demand rather than stored, since it depends only on
-    /// `lineage_designation` (fixed after `seed`) and this branch's own
+    /// `lineage_designation` (fixed at the lineage's root) and this branch's own
     /// (also fixed) `track_ids`.
     pub fn designation(&self) -> BranchId {
         branch_id::branch_designation(&self.lineage_designation, self.track_ids())

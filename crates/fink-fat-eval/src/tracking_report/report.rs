@@ -48,15 +48,9 @@ pub struct AggregatedTrackingStats {
     #[serde(with = "crate::trajectory_processing::finite_f64")]
     pub final_completeness_relaxed_pct: f64,
     pub branches_per_lineage: MetricStats,
-    pub hypotheses_per_branch: MetricStats,
     pub cumulative_llr: MetricStats,
-    pub effective_sample_size: MetricStats,
-    pub hypothesis_error_box_radius_arcsec: MetricStats,
-    /// Sum, over every night, of
-    /// [`NightTrackingStats::n_hypotheses_excessive_radius`] — should be 0;
-    /// see that field's doc.
-    pub total_hypotheses_excessive_radius: usize,
-    pub bank_error_box_radius_arcsec: MetricStats,
+    pub error_box_radius_arcsec: MetricStats,
+    pub predicted_error_box_radius_arcsec: MetricStats,
     pub n_observations_in_box_next_night: MetricStats,
     pub lineage_survival_nights: MetricStats,
     pub elapsed_ms: MetricStats,
@@ -65,14 +59,14 @@ pub struct AggregatedTrackingStats {
     /// Raw samples backing the aggregated histograms in
     /// [`plots`](super::plots). The error-box/branching-factor samples are
     /// one value **per night** (that night's mean) rather than one value
-    /// per individual branch/hypothesis — a deliberate size/detail
+    /// per individual branch — a deliberate size/detail
     /// trade-off, since a full per-branch history across hundreds of nights
     /// with thousands of branches each would make the JSON report
     /// unreasonably large. `lineage_survival_samples` is the one exception:
     /// it's already bounded by the number of lineages that died over the
     /// run, so it's kept at full per-lineage resolution.
-    pub hypothesis_error_box_radius_samples: Vec<f64>,
-    pub bank_error_box_radius_samples: Vec<f64>,
+    pub error_box_radius_samples: Vec<f64>,
+    pub predicted_error_box_radius_samples: Vec<f64>,
     pub n_observations_in_box_samples: Vec<f64>,
     pub branches_per_lineage_samples: Vec<f64>,
     pub lineage_survival_samples: Vec<f64>,
@@ -99,16 +93,16 @@ impl TrackingReport {
             .map(|n| n.completeness_relaxed_pct_so_far)
             .unwrap_or(f64::NAN);
 
-        let all_hypothesis_radii: Vec<f64> = self
+        let all_radii: Vec<f64> = self
             .per_night
             .iter()
-            .map(|n| n.hypothesis_error_box_radius_arcsec.mean)
+            .map(|n| n.error_box_radius_arcsec.mean)
             .filter(|v| v.is_finite())
             .collect();
-        let all_bank_radii: Vec<f64> = self
+        let all_predicted_radii: Vec<f64> = self
             .per_night
             .iter()
-            .filter_map(|n| n.bank_error_box_radius_arcsec.as_ref())
+            .filter_map(|n| n.predicted_error_box_radius_arcsec.as_ref())
             .map(|s| s.mean)
             .filter(|v| v.is_finite())
             .collect();
@@ -130,22 +124,10 @@ impl TrackingReport {
             .map(|n| n.branches_per_lineage.mean)
             .filter(|v| v.is_finite())
             .collect();
-        let all_hypotheses_per_branch: Vec<f64> = self
-            .per_night
-            .iter()
-            .map(|n| n.hypotheses_per_branch.mean)
-            .filter(|v| v.is_finite())
-            .collect();
         let all_cumulative_llr: Vec<f64> = self
             .per_night
             .iter()
             .map(|n| n.cumulative_llr.mean)
-            .filter(|v| v.is_finite())
-            .collect();
-        let all_effective_sample_size: Vec<f64> = self
-            .per_night
-            .iter()
-            .map(|n| n.effective_sample_size.mean)
             .filter(|v| v.is_finite())
             .collect();
 
@@ -165,18 +147,15 @@ impl TrackingReport {
             final_completeness_pct,
             final_completeness_relaxed_pct,
             branches_per_lineage: metric_stats(&all_branches_per_lineage, |&r| r),
-            hypotheses_per_branch: metric_stats(&all_hypotheses_per_branch, |&r| r),
             cumulative_llr: metric_stats(&all_cumulative_llr, |&r| r),
-            effective_sample_size: metric_stats(&all_effective_sample_size, |&r| r),
-            hypothesis_error_box_radius_arcsec: metric_stats(&all_hypothesis_radii, |&r| r),
-            total_hypotheses_excessive_radius: sum_by(|n| n.n_hypotheses_excessive_radius),
-            bank_error_box_radius_arcsec: metric_stats(&all_bank_radii, |&r| r),
+            error_box_radius_arcsec: metric_stats(&all_radii, |&r| r),
+            predicted_error_box_radius_arcsec: metric_stats(&all_predicted_radii, |&r| r),
             n_observations_in_box_next_night: metric_stats(&all_in_box, |&r| r),
             lineage_survival_nights: metric_stats(&all_survival, |&r| r),
             elapsed_ms: metric_stats(&self.per_night, |n| n.elapsed_ms),
             total_elapsed_ms: sum_by_f64(&self.per_night, |n| n.elapsed_ms),
-            hypothesis_error_box_radius_samples: all_hypothesis_radii,
-            bank_error_box_radius_samples: all_bank_radii,
+            error_box_radius_samples: all_radii,
+            predicted_error_box_radius_samples: all_predicted_radii,
             n_observations_in_box_samples: all_in_box,
             branches_per_lineage_samples: all_branches_per_lineage,
             lineage_survival_samples: all_survival,
@@ -238,31 +217,16 @@ impl AggregatedTrackingStats {
             fmt_stats(&self.branches_per_lineage)
         );
         println!(
-            "  Hypotheses per branch                       : {}",
-            fmt_stats(&self.hypotheses_per_branch)
-        );
-        println!(
             "  Cumulative LLR                              : {}",
             fmt_stats(&self.cumulative_llr)
         );
         println!(
-            "  Effective sample size                       : {}",
-            fmt_stats(&self.effective_sample_size)
+            "  Error box radius, 1σ (arcsec)               : {}",
+            fmt_stats(&self.error_box_radius_arcsec)
         );
         println!(
-            "  Error box radius, per hypothesis (arcsec)   : {}",
-            fmt_stats(&self.hypothesis_error_box_radius_arcsec)
-        );
-        if self.total_hypotheses_excessive_radius > 0 {
-            println!(
-                "  Hypotheses excluded (radius > {:.0} arcsec)   : {}",
-                crate::tracking_report::error_box::MAX_HYPOTHESIS_RADIUS_ARCSEC,
-                self.total_hypotheses_excessive_radius
-            );
-        }
-        println!(
-            "  Error box radius, per bank (arcsec)         : {}",
-            fmt_stats(&self.bank_error_box_radius_arcsec)
+            "  Error box radius, predicted (arcsec)        : {}",
+            fmt_stats(&self.predicted_error_box_radius_arcsec)
         );
         println!(
             "  Observations inside next-night box          : {}",
