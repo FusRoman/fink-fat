@@ -37,8 +37,33 @@ and uses [Semantic Versioning](https://semver.org/).
   its normalized χ. A first pass searches 1–100 au; a causal second pass
   searches 0.05–1 au for the seeds the first one has not linked. Configured
   by the new `seeding.inter_night` section.
+- Orbit determination of the chains (`seeding::iod`): each chain of three
+  nights completed tonight gets a Gauss orbit (`fink-fat-orbit`, Rubin error
+  model by default); orbits with a normalized RMS above 1 are dropped, and a
+  tracklet shared by two chains goes to the one of lower RMS. Configured by
+  the new `seeding.iod` section.
+- `KFBank` started from an orbit (`kalman_bank::from_orbit`): a single
+  hypothesis at the first detection of the chain, with a loose diagonal
+  prior (`seeding.iod.lineage_prior`), updated by every other detection of
+  the chain through the tracking's own predict and update.
+- `SeedingState::close_night` and `SeedingContext`: the seeding of one night
+  in one call (intra-night linking, inter-night search, orbit determination,
+  window eviction), and its read-only context built once at start-up.
+  `fink_fat_io::seeding::context` builds the context from the configuration
+  and the link-prior file it names.
+- `tests/seeding_discovery.rs`: three nights of a synthetic object give its
+  orbit, and one lineage, on the night that completes the chain.
 
 ### Changed
+
+- **Discovery of new lineages**: the leftovers of a night go through the new
+  seeding; a lineage starts only from a three-night chain with a good orbit,
+  no longer from every intra-night pair with a grid of `(ρ, ρ̇)` hypotheses.
+  With no night id, a night seeds nothing (a warning is logged).
+- **API**: `BranchCollection::advance_one_night` and `NightSession::close`
+  take the `SeedingContext`; `close` no longer takes the dataset and the
+  HEALPix binner. `fink_fat_stream::LiveNight::begin` and `Driver::new` take
+  the `SeedingContext` too.
 
 - **Snapshot format 5**: the snapshot holds the seeding state. A version-4
   snapshot is refused with a message; the run starts again from an empty
@@ -53,6 +78,20 @@ and uses [Semantic Versioning](https://semver.org/).
   runs a second correction to recover its residuals: the correction returns
   them. Outfit 6's Gauss parameters replace `IODParams`; the form is
   unchanged.
+
+### Removed
+
+- **Configuration**: the `pairs` and `triplets` sections. A configuration
+  that still has them is refused (unknown key); the intra-night thresholds
+  are now in `seeding.intra_night`.
+- The pair seeding: `seeding::pairs`, `seeding::triplets`,
+  `seeding::tracklet_linker`, `kalman_bank::from_seeds`, and the
+  `SeedingEvent` and `BankBuildEvent` log events.
+- `fink-fat-eval`: the `seed_to_bank_analysis` binary and the
+  `seed_bank_report` module (a bank per intra-night pair no longer exists).
+  Its ground-truth lookup moves to `obs_truth`, its chart primitives to
+  `charts`. The never-touched diagnosis of `tracking_analysis` replays the
+  new intra-night linking.
 
 ## [1.2.0] - 2026-12-08
 

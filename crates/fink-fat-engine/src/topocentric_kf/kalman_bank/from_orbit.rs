@@ -1,0 +1,307 @@
+//! A single-hypothesis bank started from an orbit.
+//!
+//! The seeding's Gauss fit gives an orbit, not a covariance. The filter
+//! starts at the first detection of the orbit's arc with the orbit's state
+//! as mean and a loose diagonal prior ([`OrbitPrior`]), then takes every
+//! other detection of the arc through the same code as the tracking
+//! ([`KFBank::predict_to`], [`KFBank::branch_with`], χ² gate included). The
+//! covariance is built on the real arc before the tracking takes over, and
+//! the bank comes out at the epoch of the last detection, every detection
+//! of the arc in its track history.
+//!
+//! Conventions (those of [`KFState`]): the attributable state holds the
+//! *apparent* angles at the observation epoch `t`, and its Cartesian form is
+//! the object's true heliocentric state at the emission epoch `t − ρ/c`,
+//! ecliptic J2000. The orbit (ecliptic J2000) is therefore propagated to the
+//! emission epoch, found by a fixed-point iteration on the light time.
+
+use std::collections::VecDeque;
+
+use fink_fat_orbit::ObserverState;
+use nalgebra::{Matrix6, Vector3, Vector6};
+use outfit::{OrbitalElements, VLIGHT_AU, constants::ROT_EQUMJ2000_TO_ECLMJ2000};
+use photom::observation_dataset::observation::Observation;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    engine_config::{
+        Validate,
+        error::FieldError,
+        kalman_context::KalmanContext,
+        kf_bank_config::KFBankConfig,
+        units::{de_ang_speed_rad_per_day, de_angle_rad, de_speed_au_per_day},
+        validate_helpers::{check_finite_nonneg, check_finite_positive},
+    },
+    topocentric_kf::{
+        conversion::{CartesianState, cartesian_to_attributable},
+        kalman_bank::{KFBank, hypothesis::Hypothesis},
+        single_kalman::KFState,
+    },
+};
+
+/// One arcsecond, in radians.
+const ARCSEC: f64 = std::f64::consts::PI / (180.0 * 3600.0);
+/// Light-time iterations.
+const LIGHT_TIME_ITERATIONS: usize = 3;
+
+/// Width of the prior around the orbit's state, by component.
+///
+/// The defaults are those of the end-to-end validation of the seeding
+/// prototype (2″, 10 % of the rate + 60″/day, 20 % of `ρ`, 20 % of `|ρ̇|`
+/// + 0.001 au/day).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OrbitPrior {
+    /// 1σ of the sky position, rad.
+    #[serde(deserialize_with = "de_angle_rad")]
+    pub position: f64,
+    /// 1σ of the sky rate, as a fraction of the rate…
+    pub rate_fraction: f64,
+    /// …plus this, rad/day.
+    #[serde(deserialize_with = "de_ang_speed_rad_per_day")]
+    pub rate_floor: f64,
+    /// 1σ of `ρ`, as a fraction of `ρ`.
+    pub rho_fraction: f64,
+    /// 1σ of `ρ̇`, as a fraction of `|ρ̇|`…
+    pub rho_dot_fraction: f64,
+    /// …plus this, au/day.
+    #[serde(deserialize_with = "de_speed_au_per_day")]
+    pub rho_dot_floor: f64,
+}
+
+impl Default for OrbitPrior {
+    fn default() -> Self {
+        Self {
+            position: 2.0 * ARCSEC,
+            rate_fraction: 0.1,
+            rate_floor: 60.0 * ARCSEC,
+            rho_fraction: 0.2,
+            rho_dot_fraction: 0.2,
+            rho_dot_floor: 1e-3,
+        }
+    }
+}
+
+impl OrbitPrior {
+    /// The diagonal covariance around the attributable state `attr`.
+    fn covariance(&self, attr: &Vector6<f64>) -> Matrix6<f64> {
+        let cos_dec = attr[1].cos();
+        let rate = (attr[2] * cos_dec).hypot(attr[3]);
+        let s_rate = self.rate_fraction * rate + self.rate_floor;
+        let s_rho = self.rho_fraction * attr[4];
+        let s_rho_dot = self.rho_dot_fraction * attr[5].abs() + self.rho_dot_floor;
+        Matrix6::from_diagonal(&Vector6::new(
+            (self.position / cos_dec).powi(2),
+            self.position.powi(2),
+            (s_rate / cos_dec).powi(2),
+            s_rate.powi(2),
+            s_rho.powi(2),
+            s_rho_dot.powi(2),
+        ))
+    }
+}
+
+impl Validate for OrbitPrior {
+    fn validate(&self) -> Result<(), Vec<FieldError>> {
+        let mut errors = Vec::new();
+        for (name, value, hint) in [
+            ("position", self.position, "set an angle, e.g. \"2 arcsec\""),
+            (
+                "rho_fraction",
+                self.rho_fraction,
+                "set a fraction, e.g. 0.2",
+            ),
+        ] {
+            errors.extend(check_finite_positive(name, value, hint));
+        }
+        for (name, value, hint) in [
+            (
+                "rate_fraction",
+                self.rate_fraction,
+                "set a fraction, e.g. 0.1",
+            ),
+            (
+                "rate_floor",
+                self.rate_floor,
+                "set a rate, e.g. \"60 arcsec/day\"",
+            ),
+            (
+                "rho_dot_fraction",
+                self.rho_dot_fraction,
+                "set a fraction, e.g. 0.2",
+            ),
+            (
+                "rho_dot_floor",
+                self.rho_dot_floor,
+                "set a speed in au/day, e.g. 0.001",
+            ),
+        ] {
+            errors.extend(check_finite_nonneg(name, value, hint));
+        }
+        if self.rate_fraction == 0.0 && self.rate_floor == 0.0 {
+            errors.push(
+                FieldError::new("rate_floor", "must be positive when rate_fraction is 0")
+                    .with_hint("set a rate, e.g. \"60 arcsec/day\""),
+            );
+        }
+        if self.rho_dot_fraction == 0.0 && self.rho_dot_floor == 0.0 {
+            errors.push(
+                FieldError::new(
+                    "rho_dot_floor",
+                    "must be positive when rho_dot_fraction is 0",
+                )
+                .with_hint("set a speed in au/day, e.g. 0.001"),
+            );
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// Why an orbit could not start a bank.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FromOrbitError {
+    /// The arc has no detection.
+    #[error("the arc has no detection")]
+    EmptyArc,
+    /// The orbit has no equinoctial form (unbound or degenerate).
+    #[error("the orbit has no equinoctial form")]
+    Unbound,
+    /// A propagation failed or gave a non-finite state.
+    #[error("a propagation failed")]
+    Numerical,
+    /// A detection of the arc fell outside the filter's gate.
+    #[error("detection {index} of the arc is outside the filter's gate")]
+    Gated {
+        /// Rank of the detection in the arc.
+        index: usize,
+    },
+}
+
+/// Start a single-hypothesis bank from `orbit` and filter it through the
+/// arc's detections.
+///
+/// # Arguments
+///
+/// - `orbit` — the orbit, ecliptic J2000.
+/// - `arc` — the detections, sorted by epoch, each with the observer's
+///   heliocentric state at its epoch (equatorial mean J2000, as the
+///   seeding's geometry gives it).
+/// - `context`, `bank_config` — the Kalman context and bank settings.
+/// - `prior` — the width of the prior around the orbit's state.
+///
+/// # Returns
+///
+/// The bank at the epoch of the last detection, every detection in its
+/// track history.
+///
+/// # Errors
+///
+/// [`FromOrbitError`]: no detection, an unbound orbit, a failed
+/// propagation, or a detection out of the gate.
+pub fn bank_from_orbit<'s, 'b>(
+    orbit: &OrbitalElements,
+    arc: &[(&Observation, ObserverState)],
+    context: &'s KalmanContext,
+    bank_config: &'b KFBankConfig,
+    prior: &OrbitPrior,
+) -> Result<KFBank<'s, 'b>, FromOrbitError> {
+    let ecliptic = |state: &ObserverState| {
+        (
+            ROT_EQUMJ2000_TO_ECLMJ2000 * state.position,
+            ROT_EQUMJ2000_TO_ECLMJ2000 * state.velocity,
+        )
+    };
+    let (&(first, ref first_state), rest) = arc.split_first().ok_or(FromOrbitError::EmptyArc)?;
+    let epoch = first.mjd_tt();
+    let (r_obs, v_obs) = ecliptic(first_state);
+    let attr = attributable(orbit, epoch, &r_obs, &v_obs)?;
+    let kf = KFState {
+        state: attr,
+        covariance: prior.covariance(&attr),
+        epoch,
+        r_obs,
+        v_obs,
+        universal_anomaly: None,
+        kalman_gain: None,
+        nis_ema: None,
+        shared_ctx: context,
+    };
+    let hypothesis = Hypothesis {
+        kf,
+        log_weight: 0.0,
+        id: 0,
+        recent_log_liks: VecDeque::new(),
+    };
+    let mut bank =
+        KFBank::with_hypotheses(vec![hypothesis], bank_config, 0, vec![*first.id()], None, 0);
+    for (k, (observation, state)) in rest.iter().enumerate() {
+        let (r, v) = ecliptic(state);
+        let predicted = bank.predict_to(observation.mjd_tt(), r, v);
+        if predicted.is_empty() {
+            return Err(FromOrbitError::Numerical);
+        }
+        bank = predicted
+            .branch_with(observation)
+            .ok_or(FromOrbitError::Gated { index: k + 1 })?
+            .0;
+    }
+    Ok(bank)
+}
+
+/// Attributable state of `orbit` seen from `(r_obs, v_obs)` (ecliptic) at
+/// `t` (MJD TT), with the light time.
+fn attributable(
+    orbit: &OrbitalElements,
+    t: f64,
+    r_obs: &Vector3<f64>,
+    v_obs: &Vector3<f64>,
+) -> Result<Vector6<f64>, FromOrbitError> {
+    let elements = fink_fat_orbit::to_equinoctial(orbit).map_err(|_| FromOrbitError::Unbound)?;
+    let mut light_time = 0.0;
+    let mut cartesian = CartesianState {
+        pos: Vector3::zeros(),
+        vel: Vector3::zeros(),
+    };
+    for _ in 0..LIGHT_TIME_ITERATIONS {
+        let (pos, vel, _) = elements
+            .propagate_twobody(0.0, t - light_time - elements.reference_epoch, false)
+            .map_err(|_| FromOrbitError::Numerical)?;
+        cartesian = CartesianState { pos, vel };
+        light_time = (pos - r_obs).norm() / VLIGHT_AU;
+    }
+    let attr = cartesian_to_attributable(&cartesian, r_obs, v_obs);
+    if attr.iter().all(|x| x.is_finite()) {
+        Ok(attr)
+    } else {
+        Err(FromOrbitError::Numerical)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_prior_validates_and_is_positive_definite() {
+        let prior = OrbitPrior::default();
+        assert!(prior.validate().is_ok());
+        let attr = Vector6::new(1.0, 0.3, 0.01, -0.002, 2.0, 0.001);
+        let p = prior.covariance(&attr);
+        assert!(p.diagonal().iter().all(|&d| d > 0.0));
+        assert!((p[(1, 1)].sqrt() - 2.0 * ARCSEC).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_prior_without_any_rate_width_is_refused() {
+        let prior = OrbitPrior {
+            rate_fraction: 0.0,
+            rate_floor: 0.0,
+            ..OrbitPrior::default()
+        };
+        assert!(prior.validate().is_err());
+    }
+}

@@ -13,8 +13,10 @@ pub mod stream;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use fink_fat_engine::topocentric_kf::branching::{
-    ArchivedTrajectory, BranchCollection, BranchSnapshot,
+use fink_fat_engine::{
+    engine_config::EngineConfig,
+    seeding::SeedingContext,
+    topocentric_kf::branching::{ArchivedTrajectory, BranchCollection, BranchSnapshot},
 };
 use fink_fat_eval::cli::load_data;
 use photom::{
@@ -40,6 +42,11 @@ pub const BLESS_ENV: &str = "FINK_FAT_BLESS_GOLDEN";
 pub const N_NIGHTS: usize = 20;
 /// Nights advanced before the resume test persists and reloads the snapshot.
 pub const RESUME_AFTER: usize = N_NIGHTS / 2;
+
+/// The seeding context of `config` (with the link prior it names, if any).
+pub fn seeding_context(config: &EngineConfig) -> SeedingContext {
+    fink_fat_io::seeding::context(&config.seeding).expect("build the seeding context")
+}
 
 /// Night fixture files of `tests/data`, sorted by night id.
 pub fn sorted_night_paths() -> Vec<PathBuf> {

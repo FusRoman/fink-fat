@@ -71,7 +71,7 @@
 //! seed.
 
 pub mod ellipse_region_finder;
-pub mod from_seeds;
+pub mod from_orbit;
 pub mod hypothesis;
 pub mod logging;
 pub mod seed_grid;

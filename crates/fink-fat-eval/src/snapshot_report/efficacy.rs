@@ -19,8 +19,8 @@ use fink_fat_engine::topocentric_kf::branching::BranchCollection;
 
 use crate::{
     length_bin::LengthBin,
+    obs_truth::{ObsTrajLookup, SeedPurity},
     population::Population,
-    seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity},
     tracking_report::gold_trajectory::GoldTrajectoryTracker,
     trajectory_processing::{MetricStats, fmt_stats, metric_stats},
 };

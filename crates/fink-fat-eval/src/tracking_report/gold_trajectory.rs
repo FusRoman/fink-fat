@@ -1,7 +1,7 @@
 //! Cumulative ground-truth bookkeeping across nights.
 //!
-//! [`seed_bank_report::night_stats::compute_night_stats`](crate::seed_bank_report::night_stats::compute_night_stats)
-//! only judges a night's branches against *that night's* multi-detection
+//! The per-night recall of [`super::night_stats`] only judges a night's
+//! branches against *that night's* multi-detection
 //! objects. Once a `BranchCollection` persists across nights, a stronger
 //! question becomes answerable: does some branch's association history
 //! exactly match *every* observation of a gold trajectory seen so far (not
@@ -14,7 +14,7 @@ use photom::{
     observation_dataset::{ObsId, observation::Observation},
 };
 
-use crate::seed_bank_report::ground_truth::ObsTrajLookup;
+use crate::obs_truth::ObsTrajLookup;
 
 /// Every ground-truth trajectory's observation set, as seen through the
 /// nights processed so far.

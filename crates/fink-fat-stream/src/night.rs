@@ -51,6 +51,7 @@
 
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
+    seeding::SeedingContext,
     spacetime_bucket::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         AdminCommand, AppliedCommand, BranchCollection, NightRefused, NightSession, VisitOutcome,
@@ -71,8 +72,8 @@ use crate::error::{Result, StreamError};
 /// An open night: the engine's [`NightSession`] plus the night's dataset
 /// (see the [module doc](self)).
 ///
-/// `'ctx` / `'cfg` are the lifetimes of the [`KalmanContext`] and
-/// [`EngineConfig`] the branches borrow; they outlive the night and are
+/// `'ctx` / `'cfg` are the lifetimes of the [`KalmanContext`] (and of the
+/// [`SeedingContext`]) and of the [`EngineConfig`] the branches borrow; they outlive the night and are
 /// handed back with the collection at [`Self::close`].
 pub struct LiveNight<'ctx, 'cfg> {
     /// The night being advanced (MJD of its `dayObs`).
@@ -83,10 +84,13 @@ pub struct LiveNight<'ctx, 'cfg> {
     dataset: ObsDataset,
     /// Engine context: observer ephemerides, Kalman parameters.
     kalman_context: &'ctx KalmanContext,
+    /// Seeding context: configuration, link prior and error model of the
+    /// discovery of new lineages.
+    seeding_context: &'ctx SeedingContext,
     /// Engine configuration: advance / pruning / discovery parameters.
     engine_config: &'cfg EngineConfig,
     /// HEALPix binner at the configured depth, built once per night and
-    /// shared by every visit and by discovery.
+    /// shared by every visit.
     spatial_binner: HealpixBinner,
     /// Observations added through [`Self::add_leftovers`].
     n_leftovers: usize,
@@ -108,8 +112,8 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// * `error_model` – Astrometric error model of the night's dataset,
     ///   needed to resolve MPC-coded observers (see the
     ///   [module doc](self#a-dataset-per-night)).
-    /// * `kalman_context`, `engine_config` – Engine context, borrowed for
-    ///   the whole night.
+    /// * `kalman_context`, `seeding_context`, `engine_config` – Engine
+    ///   context, borrowed for the whole night.
     ///
     /// # Errors
     /// [`NightRefused`] when `night_id` is not after the collection's last
@@ -120,6 +124,7 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
         night_id: NightId,
         error_model: ObsErrorModel,
         kalman_context: &'ctx KalmanContext,
+        seeding_context: &'ctx SeedingContext,
         engine_config: &'cfg EngineConfig,
     ) -> std::result::Result<Self, NightRefused<'ctx, 'cfg>> {
         let current_step = collection.current_step;
@@ -129,6 +134,7 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
             session,
             dataset: ObsDataset::empty().with_error_model(error_model),
             kalman_context,
+            seeding_context,
             engine_config,
             spatial_binner: HealpixBinner::new(engine_config.healpix_depth),
             n_leftovers: 0,
@@ -270,11 +276,13 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// 1. N-scan pruning and stale-lineage purge (stale lineages with enough
     ///    evidence become archived trajectories);
     /// 2. discovery: observations no surviving branch claimed tonight are
-    ///    linked into tracklets and seed new lineages.
+    ///    linked into tracklets, searched against the seeds of the previous
+    ///    nights, and the chains completed tonight with a good orbit seed
+    ///    new lineages ([`fink_fat_engine::seeding`]).
     ///
-    /// Discovery does not depend on that order (its tracklet sweep sorts by
-    /// `(epoch, id)`), so the result is the batch pipeline's whatever order
-    /// the alerts arrived in.
+    /// Discovery does not depend on that order (the intra-night sweep sorts
+    /// by `(epoch, id)`), so the result is the batch pipeline's whatever
+    /// order the alerts arrived in.
     ///
     /// # Returns
     /// The collection for the next night (`current_step + 1`, this night as
@@ -288,10 +296,9 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
         let night_obs: Vec<&Observation> = self.dataset.iter_observations().collect();
         Ok(self.session.close(
             &night_obs,
-            &self.dataset,
             self.kalman_context,
+            self.seeding_context,
             self.engine_config,
-            &self.spatial_binner,
         )?)
     }
 

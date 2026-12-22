@@ -50,7 +50,7 @@ use std::path::Path;
 use camino::Utf8PathBuf;
 use common::{
     BLESS_ENV, CONFIG_PATH, GOLDEN_PATH, RESUME_AFTER, check_against_golden, load_fixture,
-    night_fingerprint, night_observations, observation_input,
+    night_fingerprint, night_observations, observation_input, seeding_context,
 };
 use fink_fat_engine::{
     engine_config::EngineConfig,
@@ -64,7 +64,8 @@ use fink_fat_io::snapshot;
 use fink_fat_stream::LiveNight;
 use photom::{NightId, observation_dataset::ObsDataset};
 
-/// Advance `collection` through `night_id`, as `fink-fat track` does.
+/// Advance `collection` through `night_id`, as `fink-fat track` does (the
+/// seeding context is rebuilt from `config` each night: it is deterministic).
 fn advance<'a>(
     collection: BranchCollection<'a, 'a>,
     obs_dataset: &ObsDataset,
@@ -78,6 +79,7 @@ fn advance<'a>(
         obs_dataset,
         config,
         ctx,
+        &seeding_context(config),
         step,
         Some(night_id),
     )
@@ -218,6 +220,7 @@ fn streamed_visits_match_golden_fingerprint() {
         .expect("load engine config");
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
     let error_model = *obs_dataset
         .get_error_model()
         .expect("the fixture dataset carries an error model");
@@ -227,7 +230,7 @@ fn streamed_visits_match_golden_fingerprint() {
     let mut collection = BranchCollection::empty();
     for &night_id in &night_ids {
         let night_obs = night_observations(&obs_dataset, night_id);
-        let mut live = LiveNight::begin(collection, night_id, error_model, &ctx, &config)
+        let mut live = LiveNight::begin(collection, night_id, error_model, &ctx, &seeding, &config)
             .expect("each fixture night is new");
         for visit in group_observations_into_visits(&night_obs, tolerance) {
             let inputs = visit

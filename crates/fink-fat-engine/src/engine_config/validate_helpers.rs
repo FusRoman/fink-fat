@@ -111,24 +111,6 @@ pub(crate) fn check_lt(
     }
 }
 
-/// Require `a <= b` (non-strict ordering between two related f64 fields).
-pub(crate) fn check_le(
-    field_a: &str,
-    a: f64,
-    field_b: &str,
-    b: f64,
-    hint: &str,
-) -> Option<FieldError> {
-    if a > b {
-        Some(
-            FieldError::new(field_a, format!("must be <= `{field_b}` ({b}), got {a}"))
-                .with_hint(hint),
-        )
-    } else {
-        None
-    }
-}
-
 /// Require a non-empty string field.
 pub(crate) fn check_non_empty(field: &str, value: &str, hint: &str) -> Option<FieldError> {
     if value.is_empty() {

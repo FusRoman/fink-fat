@@ -1,143 +1,175 @@
-//! Seed brand-new lineages from observations no existing lineage claimed.
+//! New lineages from the observations no existing lineage claimed.
 //!
 //! [`orchestrate`](super::orchestrate) only ever *advances* lineages that
-//! already exist — it has no way to notice a previously untracked object.
-//! This module closes that gap: night-0 seeding
-//! ([`build_kf_bank_collection`](crate::topocentric_kf::kalman_bank::from_seeds::build_kf_bank_collection))
-//! and this "discovery" step are the same intra-night pairing algorithm
-//! ([`build_kf_bank_collection_from_observations`]), applied to a different
-//! observation subset — all of `night_obs` at night 0, only the leftover
-//! (unclaimed) observations afterward.
+//! already exist. This step adds the new ones: the night's leftover
+//! observations go to the seeding
+//! ([`SeedingState::close_night`]), which links them into tracklets,
+//! links those to the tracklets of the earlier nights and fits the
+//! three-night chains completed tonight; each orbit it returns starts a
+//! single-hypothesis bank ([`bank_from_orbit`]) filtered through the
+//! chain's detections, and that bank a new lineage.
 
-use std::collections::HashSet;
-
-use photom::observation_dataset::{ObsDataset, ObsId, observation::Observation};
+use photom::{NightId, observation_dataset::observation::Observation};
+use rayon::prelude::*;
 
 use crate::{
     engine_config::{kalman_context::KalmanContext, main_config::EngineConfig},
     error::EngineError,
-    spacetime_bucket::healpix_binner::HealpixBinner,
+    logging::LogTarget,
+    seeding::{SeedingContext, SeedingReport, SeedingState},
     topocentric_kf::{
-        branching::Branch, kalman_bank::from_seeds::build_kf_bank_collection_from_observations,
+        branching::{Branch, IdCounters},
+        kalman_bank::from_orbit::{FromOrbitError, bank_from_orbit},
     },
 };
 
-use crate::logging::LogTarget;
-
-/// Structured log events for new-lineage discovery from unclaimed
-/// observations. See [`crate::logging`] for the `.emit()` pattern.
+/// Structured log events of the discovery of new lineages. See
+/// [`crate::logging`] for the `.emit()` pattern.
 pub enum DiscoveryEvent {
+    /// The counts of one night's seeding and lineage starts.
     Summary {
-        n_leftover_observations: usize,
-        n_banks_built: usize,
-        n_dead_banks: usize,
+        /// The seeding's counts.
+        report: Box<SeedingReport>,
+        /// Lineages started.
         n_new_lineages: usize,
+        /// Orbits whose filter could not start (unbound orbit, failed
+        /// propagation, detection out of the gate).
+        n_start_failures: usize,
     },
+    /// The night has no identifier: nothing is seeded.
+    NoNightId,
 }
 
 crate::impl_log_target!(
     DiscoveryEvent,
     "discovery",
     "Seeding brand-new lineages from observations no existing lineage claimed",
-    [tracing::Level::DEBUG]
+    [tracing::Level::INFO, tracing::Level::WARN]
 );
 
 impl DiscoveryEvent {
+    /// Emit the event.
     pub fn emit(&self) {
-        use DiscoveryEvent::*;
         match self {
-            Summary {
-                n_leftover_observations,
-                n_banks_built,
-                n_dead_banks,
+            DiscoveryEvent::Summary {
+                report,
                 n_new_lineages,
-            } => tracing::debug!(
-                target: DiscoveryEvent::TARGET, n_leftover_observations, n_banks_built, n_dead_banks, n_new_lineages,
-                "Discovery: new-lineage seeding summary"
+                n_start_failures,
+            } => tracing::info!(
+                target: DiscoveryEvent::TARGET,
+                night = report.night.0,
+                leftovers = report.intra_night.detections,
+                tracklets = report.intra_night.first_pass_tracklets
+                    + report.intra_night.second_pass_tracklets,
+                seeds = report.inter_night.seeds,
+                links = report.links,
+                chains = report.iod.chains,
+                no_orbit = report.iod.no_orbit,
+                rms_cut = report.iod.rms_cut,
+                conflicts = report.iod.conflicts,
+                orbits = report.iod.orbits,
+                evicted = report.eviction.evicted,
+                never_linked = report.eviction.never_linked,
+                tracklets_held = report.tracklets_held,
+                n_new_lineages,
+                n_start_failures,
+                "Discovery: seeding summary"
+            ),
+            DiscoveryEvent::NoNightId => tracing::warn!(
+                target: DiscoveryEvent::TARGET,
+                "Discovery: the night has no identifier, no new lineage is seeded"
             ),
         }
     }
 }
 
-/// Build brand-new lineages from the observations this night's existing
-/// lineages did not claim.
+/// Seed the night's new lineages.
 ///
 /// # Arguments
-/// * `night_obs` – This night's full observation set.
-/// * `consumed_observation_ids` – Ids claimed by an existing lineage this
-///   night and still held by a surviving branch (see
-///   [`NightSession::close`](super::NightSession::close)). Empty at night 0,
-///   when every observation is up for grabs.
-/// * `next_lineage_id` – Monotonic counter; advanced by one per new lineage
-///   created ([`IdCounters::next_lineage_id`](super::IdCounters::next_lineage_id)).
-///   Persisted with the collection, so a `lineage_id` is never reused, even
-///   after the lineage that held it was archived.
-/// * `next_branch_id` – Monotonic counter for the `branch_id` of each new
-///   lineage's root branch. **Deliberately separate from `next_lineage_id`**:
-///   it is the same counter the visit-level branching step
-///   ([`NightSession::advance_visit`](super::NightSession::advance_visit))
-///   drew from all night, which grows independently of — and much faster
-///   than — `next_lineage_id` (one new value per branching event vs. one per
-///   newly discovered object). Reusing `next_lineage_id`'s value as a
-///   `branch_id` here would let a freshly seeded lineage collide with a
-///   `branch_id` already handed out this same night.
-/// * `current_step` – Current night index; recorded as each new lineage's
-///   `last_real_update_step` (birth counts as a real update, so a freshly
-///   seeded lineage starts at staleness age zero).
+/// * `leftovers` – The night's observations no surviving branch claimed,
+///   in any order.
+/// * `night_id` – The night; without one nothing is seeded (the seeding's
+///   window is indexed by night).
+/// * `seeding`, `seeding_context` – The seeding's state and read-only
+///   context.
+/// * `kalman_context`, `engine_config` – The Kalman context (ephemerides
+///   included) and the bank settings of the new lineages.
+/// * `ids` – The id counters; advanced by one `lineage_id` and one
+///   `branch_id` per new lineage.
+/// * `current_step` – Current night index; each new lineage's
+///   `last_real_update_step`.
 ///
 /// # Returns
-/// One [`Branch::seed`] per new bank built from the leftover observations.
+/// One branch per new lineage, by increasing RMS of its orbit.
+///
+/// # Errors
+/// [`EngineError::Seeding`] when the seeding fails (see
+/// [`SeedingState::close_night`]).
 #[allow(clippy::too_many_arguments)]
-pub fn seed_new_lineages_from_leftovers<'state_lf, 'bank_config>(
-    night_obs: &[&Observation],
-    consumed_observation_ids: &HashSet<ObsId>,
-    obs_dataset: &ObsDataset,
+pub fn seed_new_lineages<'state_lf, 'bank_config>(
+    leftovers: &[&Observation],
+    night_id: Option<NightId>,
+    seeding: &mut SeedingState,
+    seeding_context: &SeedingContext,
     kalman_context: &'state_lf KalmanContext,
     engine_config: &'bank_config EngineConfig,
-    spatial_binner: &HealpixBinner,
-    next_lineage_id: &mut u64,
-    next_branch_id: &mut u64,
+    ids: &mut IdCounters,
     current_step: usize,
 ) -> Result<Vec<Branch<'state_lf, 'bank_config>>, EngineError> {
-    let leftover_obs: Vec<&Observation> = night_obs
-        .iter()
-        .copied()
-        .filter(|obs| !consumed_observation_ids.contains(obs.id()))
-        .collect();
-
-    let new_banks = build_kf_bank_collection_from_observations(
-        obs_dataset,
-        &leftover_obs,
-        kalman_context,
-        engine_config,
-        spatial_binner,
+    let Some(night_id) = night_id else {
+        DiscoveryEvent::NoNightId.emit();
+        return Ok(Vec::new());
+    };
+    let seeds = seeding.close_night(
+        seeding_context,
+        kalman_context.get_ephem(),
+        night_id,
+        leftovers,
     )?;
-
-    let n_before_filter = new_banks.len();
-    let live_banks: Vec<_> = new_banks
-        .into_iter()
-        .filter(|bank| bank.is_alive())
-        .collect();
-    let n_dead = n_before_filter - live_banks.len();
-
-    let new_lineages: Vec<_> = live_banks
-        .into_iter()
-        .map(|bank| {
-            let lineage_id = *next_lineage_id;
-            *next_lineage_id += 1;
-            let branch_id = *next_branch_id;
-            *next_branch_id += 1;
-            Branch::seed(bank, lineage_id, branch_id, current_step)
+    let prior = &seeding_context.config().iod.lineage_prior;
+    let banks: Vec<Result<_, FromOrbitError>> = seeds
+        .orbits
+        .par_iter()
+        .map(|seed| {
+            let arc: Vec<_> = seed
+                .observations
+                .iter()
+                .zip(seed.observer_states.iter().copied())
+                .collect();
+            bank_from_orbit(
+                &seed.orbit,
+                &arc,
+                kalman_context,
+                &engine_config.kfbank_config,
+                prior,
+            )
         })
         .collect();
-
+    let mut lineages = Vec::new();
+    let mut n_start_failures = 0;
+    for (seed, bank) in seeds.orbits.iter().zip(banks) {
+        let Ok(bank) = bank else {
+            n_start_failures += 1;
+            continue;
+        };
+        let lineage_id = ids.next_lineage_id;
+        ids.next_lineage_id += 1;
+        let branch_id = ids.next_branch_id;
+        ids.next_branch_id += 1;
+        let n_nights = seed.chain.tracklets().len();
+        lineages.push(Branch::from_seed_orbit(
+            bank,
+            lineage_id,
+            branch_id,
+            current_step,
+            n_nights,
+        ));
+    }
     DiscoveryEvent::Summary {
-        n_leftover_observations: leftover_obs.len(),
-        n_banks_built: n_before_filter,
-        n_dead_banks: n_dead,
-        n_new_lineages: new_lineages.len(),
+        report: Box::new(seeds.report),
+        n_new_lineages: lineages.len(),
+        n_start_failures,
     }
     .emit();
-
-    Ok(new_lineages)
+    Ok(lineages)
 }

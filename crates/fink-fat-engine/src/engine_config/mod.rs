@@ -29,7 +29,6 @@
 //!
 //! Submodules
 //! ----------
-//! - [`pair_config`] / [`triplet_config`]: intra-night pair/triplet seeding.
 //! - [`kalman_context`] / [`single_kalman_config`]: shared ephemeris state
 //!   and per-hypothesis Kalman filter tuning.
 //! - [`kf_bank_config`] / [`hypothesis_cap`]: hypothesis-bank pruning/merging
@@ -54,9 +53,7 @@ pub mod lifecycle_config;
 pub mod log_level;
 pub mod main_config;
 pub mod night_advance_params;
-pub mod pair_config;
 pub mod single_kalman_config;
-pub mod triplet_config;
 pub mod units;
 pub(crate) mod validate_helpers;
 

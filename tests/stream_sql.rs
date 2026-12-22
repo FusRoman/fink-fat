@@ -68,7 +68,7 @@ mod common;
 use std::collections::HashSet;
 
 use common::{
-    database_url, load_fixture, night_observations,
+    database_url, load_fixture, night_observations, seeding_context,
     sql::{
         TRAJECTORY_TABLES, UNREACHABLE_DATABASE_URL, advance, assert_tables_match_convert,
         build_rows, connect, count, database, digest, file_len, final_collection, fink_fat_db,
@@ -80,6 +80,7 @@ use common::{
 };
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
+    seeding::SeedingContext,
     topocentric_kf::branching::{Branch, BranchCollection, RunId},
 };
 use fink_fat_sql::{
@@ -115,6 +116,7 @@ fn sink_driver<'a>(
     batch_size: usize,
     database: fink_fat_stream::DatabaseConfig,
     ctx: &'a KalmanContext,
+    seeding: &'a SeedingContext,
     config: &'a EngineConfig,
 ) -> Driver<'a, 'a, ReplaySource> {
     let driver_config = DriverConfig {
@@ -125,6 +127,7 @@ fn sink_driver<'a>(
         ReplaySource::from_records(alerts, batch_size),
         driver_config,
         ctx,
+        seeding,
         config,
     )
     .expect("start driver")
@@ -1278,7 +1281,15 @@ fn an_interrupted_replay_publishes_the_same_identifiers() {
     reset_database(&mut client);
     let config = engine_config(&storage_dir(&tmp, "interrupted"));
     let ctx = kalman_context(&config);
-    let mut first = sink_driver(alerts.clone(), 1, database(&database_url()), &ctx, &config);
+    let seeding = seeding_context(&config);
+    let mut first = sink_driver(
+        alerts.clone(),
+        1,
+        database(&database_url()),
+        &ctx,
+        &seeding,
+        &config,
+    );
     // Stop inside a night, after a few closed ones, at an arbitrary alert.
     let stop_here = |driver: &Driver<'_, '_, ReplaySource>| {
         let stats = driver.stats();
@@ -1291,9 +1302,16 @@ fn an_interrupted_replay_publishes_the_same_identifiers() {
         );
     }
     drop(first);
-    sink_driver(alerts, 1, database(&database_url()), &ctx, &config)
-        .run()
-        .expect("resumed run");
+    sink_driver(
+        alerts,
+        1,
+        database(&database_url()),
+        &ctx,
+        &seeding,
+        &config,
+    )
+    .run()
+    .expect("resumed run");
 
     assert_eq!(digest(&mut client, "observations"), reference);
     assert_identifiers_published(&observation_rows(&mut client));

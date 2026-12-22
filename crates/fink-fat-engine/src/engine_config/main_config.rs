@@ -14,8 +14,6 @@ use crate::engine_config::{
     lifecycle_config::LifecycleConfig,
     log_level::LogLevel,
     night_advance_params::NightAdvanceParams,
-    pair_config::PairConfig,
-    triplet_config::TripletConfig,
     units::de_time_days,
     validate_helpers::{check_finite_positive, check_non_empty},
 };
@@ -34,9 +32,6 @@ use crate::engine_config::{
 /// ------
 /// - `version`: schema version. Must match the expected version in
 ///   [`EngineConfig::validate`].
-/// - `pairs`: configuration for intra-night pair generation ([`PairConfig`]).
-/// - `triplets`: configuration for intra-night triplet generation
-///   ([`TripletConfig`]).
 /// - `kalman_shared_context`: shared ephemeris/UT1 state and per-hypothesis
 ///   Kalman tuning ([`KalmanContextConfig`]).
 /// - `kfbank_config`: hypothesis-bank pruning/merging tuning ([`KFBankConfig`]).
@@ -63,12 +58,6 @@ use crate::engine_config::{
 pub struct EngineConfig {
     /// Schema version for forward compatibility.
     pub version: u32,
-
-    /// Intra-night pair generation configuration.
-    pub pairs: PairConfig,
-
-    /// Intra-night triplet generation configuration.
-    pub triplets: TripletConfig,
 
     /// Shared ephemeris/UT1 state and per-hypothesis Kalman filter tuning,
     /// built once at startup by `fink_fat_io::ephem::build_kalman_context`.
@@ -206,15 +195,13 @@ impl Default for EngineConfig {
     ///
     /// Defaults are chosen to be safe and conservative for typical pipelines:
     /// - version 1 schema,
-    /// - LSST/ZTF-like seeding defaults for pairs/triplets,
+    /// - the seeding settings validated on the Rubin simulation,
     /// - defaults for the Kalman context, hypothesis-bank and seeding-grid
     ///   sections as documented on their respective types,
     /// - `./storage` as the persistence root.
     fn default() -> Self {
         Self {
             version: CONFIGURATION_VERSION,
-            pairs: PairConfig::default(),
-            triplets: TripletConfig::default(),
             kalman_shared_context: KalmanContextConfig::default(),
             kfbank_config: KFBankConfig::default(),
             merge_params: MergeParams::default(),
@@ -373,9 +360,8 @@ impl Validate for EngineConfig {
     /// - `time_binner_width`: must be finite and strictly positive.
     /// - Every nested section, delegated to its own
     ///   [`Validate`] implementation and re-prefixed with the field name
-    ///   (`pairs`, `triplets`, `kalman_shared_context`, `merge_params`,
-    ///   `kfbank_config`, `seeding_grid_config`, `advance_params`,
-    ///   `lifecycle`).
+    ///   (`kalman_shared_context`, `merge_params`, `kfbank_config`,
+    ///   `seeding_grid_config`, `seeding`, `advance_params`, `lifecycle`).
     /// - `log_level`, `log_targets` and `log_retention_days` are not
     ///   validated here (`log_level` is checked by serde; the CLI resolves
     ///   `log_targets`).
@@ -432,12 +418,6 @@ impl Validate for EngineConfig {
             errors.push(e);
         }
 
-        if let Err(e) = self.pairs.validate() {
-            errors.extend(prefix_errors(e, "pairs"));
-        }
-        if let Err(e) = self.triplets.validate() {
-            errors.extend(prefix_errors(e, "triplets"));
-        }
         if let Err(e) = self.kalman_shared_context.validate() {
             errors.extend(prefix_errors(e, "kalman_shared_context"));
         }
@@ -536,7 +516,11 @@ version: 1
         // A few stable default checks:
         assert_eq!(cfg.storage_path(), Utf8Path::new("./storage"));
 
-        assert_ulps_eq!(cfg.pairs.max_dt, 0.06, max_ulps = 0);
+        assert_ulps_eq!(
+            cfg.seeding.intra_night.first_pass.max_dt,
+            5.0 / 24.0,
+            max_ulps = 0
+        );
     }
 
     #[test]
@@ -556,13 +540,14 @@ unknown_key: 123
 
     #[test]
     fn load_yaml_rejects_unknown_nested_keys() {
-        // `pairs` has `deny_unknown_fields`.
+        // `seeding.intra_night` has `deny_unknown_fields`.
         let err = load_from_yaml_str(
             r#"
 version: 1
-pairs:
-  max_dt: "86.4 min"
-  not_a_real_field: 1
+seeding:
+  intra_night:
+    min_span: "10 min"
+    not_a_real_field: 1
 "#,
         )
         .unwrap_err();
@@ -590,34 +575,15 @@ version: 2
     }
 
     #[test]
-    fn validate_rejects_invalid_pairs() {
+    fn validate_rejects_an_invalid_intra_night_pass() {
         // max_dt < 0
         let err = load_from_yaml_str(
             r#"
 version: 1
-pairs:
-  max_dt: -0.01
-"#,
-        )
-        .unwrap_err();
-
-        match err {
-            ConfigError::Validation(errs) => {
-                assert!(errs.0.iter().any(|e| e.field == "pairs.max_dt"));
-            }
-            _ => panic!("expected ConfigError::Validation, got {err:?}"),
-        }
-    }
-
-    #[test]
-    fn validate_rejects_invalid_triplets_inconsistent_residual() {
-        // max_predicted_residual > max_pair_sep
-        let err = load_from_yaml_str(
-            r#"
-version: 1
-triplets:
-  max_pair_sep: "1 arcmin"
-  max_predicted_residual: "2 arcmin"
+seeding:
+  intra_night:
+    first_pass:
+      max_dt: -0.01
 "#,
         )
         .unwrap_err();
@@ -627,7 +593,34 @@ triplets:
                 assert!(
                     errs.0
                         .iter()
-                        .any(|e| e.field == "triplets.max_predicted_residual")
+                        .any(|e| e.field == "seeding.intra_night.first_pass.max_dt")
+                );
+            }
+            _ => panic!("expected ConfigError::Validation, got {err:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_an_empty_distance_band() {
+        // rho_max <= rho_min
+        let err = load_from_yaml_str(
+            r#"
+version: 1
+seeding:
+  inter_night:
+    first_pass:
+      bands:
+        - { rho_min: 2.0, rho_max: 1.0, max_delay: 15 }
+"#,
+        )
+        .unwrap_err();
+
+        match err {
+            ConfigError::Validation(errs) => {
+                assert!(
+                    errs.0
+                        .iter()
+                        .any(|e| e.field == "seeding.inter_night.first_pass.bands[0].rho_max")
                 );
             }
             _ => panic!("expected ConfigError::Validation, got {err:?}"),
@@ -688,13 +681,14 @@ advance_params:
     #[test]
     fn validate_accumulates_every_error_across_the_whole_tree() {
         // Three independently-invalid fields at once: schema version, a
-        // pairs.* field, and a kfbank_config.* field. All three must show up
-        // in the same Err, not just the first one encountered.
+        // seeding.* field, and a kfbank_config.* field. All three must show
+        // up in the same Err, not just the first one encountered.
         let err = load_from_yaml_str(
             r#"
 version: 2
-pairs:
-  max_dt: -0.01
+seeding:
+  iod:
+    max_normalized_rms: -1.0
 kfbank_config:
   gate_chi2: -5.0
 "#,
@@ -705,7 +699,10 @@ kfbank_config:
             ConfigError::Validation(errs) => {
                 let fields: Vec<&str> = errs.0.iter().map(|e| e.field.as_str()).collect();
                 assert!(fields.contains(&"version"), "fields = {fields:?}");
-                assert!(fields.contains(&"pairs.max_dt"), "fields = {fields:?}");
+                assert!(
+                    fields.contains(&"seeding.iod.max_normalized_rms"),
+                    "fields = {fields:?}"
+                );
                 assert!(
                     fields.contains(&"kfbank_config.gate_chi2"),
                     "fields = {fields:?}"
@@ -719,21 +716,26 @@ kfbank_config:
     fn env_overrides_yaml_and_defaults() {
         let yaml = r#"
 version: 1
-pairs:
-  max_dt: 0.06
+seeding:
+  intra_night:
+    residual_sigma: 6.0
 "#;
         // env > yaml > defaults
         let cfg = EngineConfig::from_yaml_and_env(
             yaml,
             env(&[
-                ("FINK_FAT__PAIRS__MAX_DT", "0.05"),
-                ("FINK_FAT__PAIRS__ALLOW_SAME_TIMEBIN", "false"),
+                ("FINK_FAT__SEEDING__INTRA_NIGHT__RESIDUAL_SIGMA", "4.0"),
+                ("FINK_FAT__SEEDING__INTRA_NIGHT__MAX_MAG_DIFFERENCE", "1.5"),
             ]),
         )
         .expect("config should load with env overrides");
 
-        assert_relative_eq!(cfg.pairs.max_dt, 0.05, epsilon = 1e-15);
-        assert!(!cfg.pairs.allow_same_timebin);
+        assert_relative_eq!(cfg.seeding.intra_night.residual_sigma, 4.0, epsilon = 1e-15);
+        assert_relative_eq!(
+            cfg.seeding.intra_night.max_mag_difference,
+            1.5,
+            epsilon = 1e-15
+        );
     }
 
     #[test]
@@ -741,21 +743,24 @@ pairs:
         let cfg = EngineConfig::from_yaml_and_env(
             "version: 1\n",
             env(&[
-                ("fink_fat__pairs__max_dt", "0.04"),
+                ("fink_fat__seeding__intra_night__residual_sigma", "4.0"),
                 ("PATH", "/usr/bin"),
-                ("FINK_FAT_PAIRS__MAX_DT", "0.03"),
+                ("FINK_FAT_SEEDING__INTRA_NIGHT__RESIDUAL_SIGMA", "3.0"),
             ]),
         )
         .expect("config should load");
 
-        assert_relative_eq!(cfg.pairs.max_dt, 0.04, epsilon = 1e-15);
+        assert_relative_eq!(cfg.seeding.intra_night.residual_sigma, 4.0, epsilon = 1e-15);
     }
 
     #[test]
     fn env_bad_value_fails_to_load() {
         let err = EngineConfig::from_yaml_and_env(
             "version: 1\n",
-            env(&[("FINK_FAT__PAIRS__MAX_DT", "not-a-number")]),
+            env(&[(
+                "FINK_FAT__SEEDING__INTRA_NIGHT__RESIDUAL_SIGMA",
+                "not-a-number",
+            )]),
         )
         .unwrap_err();
         match err {
@@ -774,51 +779,47 @@ pairs:
     }
 
     #[test]
-    fn yaml_accepts_units_for_pairs_and_triplets() {
-        // pairs.max_dt: "86.4 min" = 0.06 day
-        // pairs.max_angular_speed: "180 arcsec/hour"
+    fn yaml_accepts_units_for_the_seeding() {
+        // min_span: "86.4 min" = 0.06 day
+        // first_pass.max_angular_speed: "180 arcsec/hour"
         //   = 180 arcsec * 24 = 4320 arcsec/day = 1.2 deg/day
         let cfg = load_from_yaml_str(
             r#"
 version: 1
 
-pairs:
-  max_dt: "86.4 min"
-  max_angular_speed: "180 arcsec/hour"
-  allow_same_timebin: true
-
-triplets:
-  max_dt_between: "57.6 min"
-  max_pair_sep: "9 arcmin"
-  max_predicted_residual: "48 arcsec"
-  enforce_time_order: true
+seeding:
+  intra_night:
+    min_span: "86.4 min"
+    first_pass:
+      max_angular_speed: "180 arcsec/hour"
+  inter_night:
+    miss_max: "9 arcmin"
+    disk_noise: "48 arcsec"
 "#,
         )
         .expect("config should load with unit strings");
 
         // Time → days
-        assert_relative_eq!(cfg.pairs.max_dt, 0.06, epsilon = 1e-15);
-        assert_relative_eq!(cfg.triplets.max_dt_between, 0.04, epsilon = 1e-15);
+        assert_relative_eq!(cfg.seeding.intra_night.min_span, 0.06, epsilon = 1e-15);
 
         // Angles → radians
-        let expected_pair_sep = (9.0_f64 / 60.0).to_radians();
+        let expected_miss = (9.0_f64 / 60.0).to_radians();
         assert_relative_eq!(
-            cfg.triplets.max_pair_sep,
-            expected_pair_sep,
+            cfg.seeding.inter_night.miss_max,
+            expected_miss,
             max_relative = 1e-13
         );
-
-        let expected_residual = (48.0_f64 / 3600.0).to_radians();
+        let expected_noise = (48.0_f64 / 3600.0).to_radians();
         assert_relative_eq!(
-            cfg.triplets.max_predicted_residual,
-            expected_residual,
+            cfg.seeding.inter_night.disk_noise,
+            expected_noise,
             max_relative = 1e-13
         );
 
         // Angular speed → rad/day
         let expected_speed = (1.2_f64).to_radians();
         assert_relative_eq!(
-            cfg.pairs.max_angular_speed,
+            cfg.seeding.intra_night.first_pass.max_angular_speed,
             expected_speed,
             max_relative = 1e-13
         );
@@ -829,8 +830,9 @@ triplets:
         let err = load_from_yaml_str(
             r#"
 version: 1
-triplets:
-  max_pair_sep: "10 parsec"
+seeding:
+  inter_night:
+    miss_max: "10 parsec"
 "#,
         )
         .unwrap_err();
@@ -847,8 +849,10 @@ triplets:
         let err = load_from_yaml_str(
             r#"
 version: 1
-pairs:
-  max_angular_speed: "10 arcmin"
+seeding:
+  intra_night:
+    first_pass:
+      max_angular_speed: "10 arcmin"
 "#,
         )
         .unwrap_err();
@@ -866,13 +870,14 @@ pairs:
         let cfg = load_from_yaml_str(
             r#"
 version: 1
-pairs:
-  max_dt: 0.123456
+seeding:
+  intra_night:
+    min_span: 0.123456
 "#,
         )
         .expect("numeric values should still be accepted");
 
-        assert_ulps_eq!(cfg.pairs.max_dt, 0.123456, max_ulps = 0);
+        assert_ulps_eq!(cfg.seeding.intra_night.min_span, 0.123456, max_ulps = 0);
     }
 
     /* --------------------------------------------------------------------- */
@@ -884,57 +889,61 @@ pairs:
         #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
 
         #[test]
-        fn prop_units_minutes_to_days_pairs_max_dt(minutes in 0u32..10_000u32) {
+        fn prop_units_minutes_to_days_min_span(minutes in 0u32..10_000u32) {
             let minutes_f = minutes as f64;
 
             let yaml = format!(r#"
 version: 1
-pairs:
-  max_dt: "{} min"
+seeding:
+  intra_night:
+    min_span: "{} min"
 "#, minutes);
 
             let cfg = load_from_yaml_str(&yaml).expect("config should load");
             let expected = days_from_minutes(minutes_f);
 
             // Small epsilon: exact rational / 1440 in f64.
-            assert_relative_eq!(cfg.pairs.max_dt, expected, epsilon = 1e-15);
+            assert_relative_eq!(cfg.seeding.intra_night.min_span, expected, epsilon = 1e-15);
         }
 
         #[test]
-        fn prop_units_arcsec_per_hour_to_rad_per_day_pairs_max_angular_speed(arcsec_per_hour in 0u32..50_000u32) {
+        fn prop_units_arcsec_per_hour_to_rad_per_day_first_pass_speed(arcsec_per_hour in 1u32..700u32) {
+            // Below the second pass's 300′/day (750″/hour): a valid config.
             let x = arcsec_per_hour as f64;
 
             let yaml = format!(r#"
 version: 1
-pairs:
-  max_angular_speed: "{} arcsec/hour"
+seeding:
+  intra_night:
+    first_pass:
+      max_angular_speed: "{} arcsec/hour"
 "#, arcsec_per_hour);
 
             let cfg = load_from_yaml_str(&yaml).expect("config should load");
             let expected = rad_per_day_from_arcsec_per_hour(x);
 
-            assert_relative_eq!(cfg.pairs.max_angular_speed, expected, max_relative = 1e-13);
+            assert_relative_eq!(
+                cfg.seeding.intra_night.first_pass.max_angular_speed,
+                expected,
+                max_relative = 1e-13
+            );
         }
 
         #[test]
-        fn prop_units_arcmin_to_rad_triplets_max_pair_sep(arcmin in 0u32..60_000u32) {
+        fn prop_units_arcmin_to_rad_miss_max(arcmin in 1u32..60_000u32) {
             let arcmin_f = arcmin as f64;
-
-            // Ensure config remains valid by also setting residual <= pair_sep.
-            // We use half the sep (integer division ok).
-            let residual_arcmin = arcmin / 2;
 
             let yaml = format!(r#"
 version: 1
-triplets:
-  max_pair_sep: "{} arcmin"
-  max_predicted_residual: "{} arcmin"
-"#, arcmin, residual_arcmin);
+seeding:
+  inter_night:
+    miss_max: "{} arcmin"
+"#, arcmin);
 
             let cfg = load_from_yaml_str(&yaml).expect("config should load");
             let expected = rad_from_arcmin(arcmin_f);
 
-            assert_relative_eq!(cfg.triplets.max_pair_sep, expected, max_relative = 1e-13);
+            assert_relative_eq!(cfg.seeding.inter_night.miss_max, expected, max_relative = 1e-13);
         }
     }
 }

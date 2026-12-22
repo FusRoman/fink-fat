@@ -22,7 +22,7 @@ mod common;
 use std::collections::{BTreeMap, HashMap};
 
 use common::{
-    database_url, load_fixture, night_fingerprint,
+    database_url, load_fixture, night_fingerprint, seeding_context,
     sql::{
         connect, database, final_collection, kalman_context, lock_database, night_digests, replay,
         reset_database,
@@ -31,6 +31,7 @@ use common::{
 };
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
+    seeding::SeedingContext,
     topocentric_kf::branching::{
         AlertCounts, BranchId, LineageNightUpdate, NightReport,
         best_branch::{best_index, ranked_llr},
@@ -82,6 +83,7 @@ fn driver<'a>(
     alerts: Vec<AlertRecord>,
     database: DatabaseConfig,
     ctx: &'a KalmanContext,
+    seeding: &'a SeedingContext,
     config: &'a EngineConfig,
 ) -> Driver<'a, 'a, ReplaySource> {
     let driver_config = DriverConfig {
@@ -92,6 +94,7 @@ fn driver<'a>(
         ReplaySource::from_records(alerts, 1),
         driver_config,
         ctx,
+        seeding,
         config,
     )
     .expect("start driver")
@@ -299,10 +302,12 @@ fn an_interrupted_night_publishes_the_same_reports() {
     reset_database(&mut client);
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
     let reference_ctx = kalman_context(&reference_config);
+    let reference_seeding = seeding_context(&reference_config);
     driver(
         alerts.clone(),
         database(&database_url()),
         &reference_ctx,
+        &reference_seeding,
         &reference_config,
     )
     .run()
@@ -316,7 +321,14 @@ fn an_interrupted_night_publishes_the_same_reports() {
     reset_database(&mut client);
     let config = engine_config(&storage_dir(&tmp, "interrupted"));
     let ctx = kalman_context(&config);
-    let mut first = driver(alerts.clone(), database(&database_url()), &ctx, &config);
+    let seeding = seeding_context(&config);
+    let mut first = driver(
+        alerts.clone(),
+        database(&database_url()),
+        &ctx,
+        &seeding,
+        &config,
+    );
     let mut states = Vec::new();
     let mut n_steps = 0;
     loop {
@@ -346,6 +358,7 @@ fn an_interrupted_night_publishes_the_same_reports() {
         alerts[n_steps - N_UNACKNOWLEDGED..].to_vec(),
         database(&database_url()),
         &ctx,
+        &seeding,
         &config,
     )
     .run()

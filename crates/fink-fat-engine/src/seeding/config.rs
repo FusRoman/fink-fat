@@ -8,6 +8,8 @@
 //!     # every other key has the validated default, see IntraNightConfig
 //!   inter_night:
 //!     # see InterNightConfig
+//!   iod:
+//!     # see IodConfig
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,7 @@ use crate::{
         Validate,
         error::{FieldError, prefix_errors},
     },
-    seeding::{inter_night::InterNightConfig, intra_night::IntraNightConfig},
+    seeding::{inter_night::InterNightConfig, intra_night::IntraNightConfig, iod::IodConfig},
 };
 
 /// Parameters of the seeding, by stage.
@@ -28,6 +30,8 @@ pub struct SeedingConfig {
     pub intra_night: IntraNightConfig,
     /// The inter-night search: tracklets of the window → links.
     pub inter_night: InterNightConfig,
+    /// The orbit determination of the chains, and the lineages they start.
+    pub iod: IodConfig,
 }
 
 impl Validate for SeedingConfig {
@@ -39,6 +43,9 @@ impl Validate for SeedingConfig {
         }
         if let Err(e) = self.inter_night.validate() {
             errors.extend(prefix_errors(e, "inter_night"));
+        }
+        if let Err(e) = self.iod.validate() {
+            errors.extend(prefix_errors(e, "iod"));
         }
         if errors.is_empty() {
             Ok(())
@@ -63,10 +70,15 @@ mod tests {
                 chi_max: -1.0,
                 ..InterNightConfig::default()
             },
+            iod: IodConfig {
+                max_normalized_rms: 0.0,
+                ..IodConfig::default()
+            },
         };
         let errors = config.validate().unwrap_err();
         assert_eq!(errors[0].field, "intra_night.residual_sigma");
         assert_eq!(errors[1].field, "inter_night.chi_max");
+        assert_eq!(errors[2].field, "iod.max_normalized_rms");
         assert!(SeedingConfig::default().validate().is_ok());
     }
 }

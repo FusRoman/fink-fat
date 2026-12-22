@@ -16,10 +16,13 @@
 mod common;
 
 use common::{
-    load_fixture,
+    load_fixture, seeding_context,
     stream::{engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_engine::{
+    engine_config::{EngineConfig, kalman_context::KalmanContext},
+    seeding::SeedingContext,
+};
 use fink_fat_stream::{
     AlertRecord, Driver, DriverConfig, DriverStats, NightJournal, ReplaySource, StreamError,
     StreamPaths,
@@ -34,10 +37,11 @@ const KNOWN_OBJECT_EVERY: usize = 4;
 fn driver<'a>(
     alerts: &[AlertRecord],
     ctx: &'a KalmanContext,
+    seeding: &'a SeedingContext,
     config: &'a EngineConfig,
 ) -> Result<Driver<'a, 'a, ReplaySource>, StreamError> {
     let source = ReplaySource::from_records(alerts.to_vec(), BATCH_SIZE);
-    Driver::new(source, DriverConfig::default(), ctx, config)
+    Driver::new(source, DriverConfig::default(), ctx, seeding, config)
 }
 
 /// The fixture's alerts, every [`KNOWN_OBJECT_EVERY`]-th one without a
@@ -82,8 +86,9 @@ fn alerts_without_dia_object_are_rejected_and_counted_apart() {
     let config = engine_config(&storage_dir(&tmp, "mixed"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
 
-    let stats = driver(&alerts, &ctx, &config)
+    let stats = driver(&alerts, &ctx, &seeding, &config)
         .expect("start driver")
         .run()
         .expect("replay");
@@ -109,8 +114,9 @@ fn a_stream_of_known_objects_only_tracks_nothing() {
     let config = engine_config(&storage_dir(&tmp, "known_only"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
 
-    let stats = driver(&alerts, &ctx, &config)
+    let stats = driver(&alerts, &ctx, &seeding, &config)
         .expect("start driver")
         .run()
         .expect("replay");
@@ -145,8 +151,9 @@ fn the_journal_holds_only_in_scope_alerts_with_their_dia_object_id() {
     let config = engine_config(&storage_dir(&tmp, "journal"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
 
-    let mut running = driver(&alerts, &ctx, &config).expect("start driver");
+    let mut running = driver(&alerts, &ctx, &seeding, &config).expect("start driver");
     while running.open_night_id().is_none() || running.stats().n_visits == 0 {
         assert!(
             running.step().expect("step"),
@@ -180,7 +187,7 @@ fn the_journal_holds_only_in_scope_alerts_with_their_dia_object_id() {
     }
 
     // The restart rebuilds the same open night from it.
-    let resumed = driver(&alerts, &ctx, &config).expect("restart");
+    let resumed = driver(&alerts, &ctx, &seeding, &config).expect("restart");
     assert_eq!(resumed.open_night_id(), stopped_at);
 }
 
@@ -191,6 +198,7 @@ fn a_non_empty_journal_of_the_previous_format_stops_the_start() {
     let config = engine_config(&storage_dir(&tmp, "legacy"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
     let journal = StreamPaths::under(&config).journal;
     let legacy = journal
         .parent()
@@ -199,12 +207,12 @@ fn a_non_empty_journal_of_the_previous_format_stops_the_start() {
 
     std::fs::write(&legacy, b"an acknowledged night").expect("write legacy journal");
     assert!(matches!(
-        driver(&alerts, &ctx, &config),
+        driver(&alerts, &ctx, &seeding, &config),
         Err(StreamError::LegacyLog { .. })
     ));
     assert!(legacy.exists(), "never deleted while it holds entries");
 
     std::fs::write(&legacy, b"").expect("empty legacy journal");
-    driver(&alerts, &ctx, &config).expect("an empty legacy journal does not block");
+    driver(&alerts, &ctx, &seeding, &config).expect("an empty legacy journal does not block");
     assert!(!legacy.exists(), "an empty legacy journal is removed");
 }

@@ -5,8 +5,8 @@
 //!
 //! 1. load the stream configuration, then the engine configuration it names;
 //! 2. install logging if `--logs` is given;
-//! 3. build the engine context and the configured source — a replayed
-//!    parquet dump, or Fink's Kafka livestream;
+//! 3. build the engine contexts (ephemerides, seeding) and the configured
+//!    source — a replayed parquet dump, or Fink's Kafka livestream;
 //! 4. run the [`Driver`], resuming from whatever state lies under the
 //!    engine's `storage_path`, until the source ends (a replay) or SIGTERM /
 //!    SIGINT asks for a graceful stop (see [`Driver::run_until`]); then print
@@ -15,7 +15,10 @@
 use std::sync::{Arc, atomic::AtomicBool};
 
 use camino::Utf8Path;
-use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_engine::{
+    engine_config::{EngineConfig, kalman_context::KalmanContext},
+    seeding::SeedingContext,
+};
 use fink_fat_stream::{
     AlertSource, Driver, DriverConfig, ReplaySource, StreamConfig, source::KafkaSource,
     source::SourceConfig,
@@ -72,6 +75,7 @@ pub fn stream(args: StreamCliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let kalman_context =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
+    let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
     let driver_config = config.driver_config();
     match config.source {
         SourceConfig::Replay(replay) => {
@@ -85,6 +89,7 @@ pub fn stream(args: StreamCliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 source,
                 driver_config,
                 &kalman_context,
+                &seeding_context,
                 &engine_config,
                 &stop,
             )
@@ -93,6 +98,7 @@ pub fn stream(args: StreamCliArgs) -> Result<(), Box<dyn std::error::Error>> {
             KafkaSource::new(kafka)?,
             driver_config,
             &kalman_context,
+            &seeding_context,
             &engine_config,
             &stop,
         ),
@@ -108,11 +114,18 @@ fn run_driver<S: AlertSource>(
     source: S,
     driver_config: DriverConfig,
     kalman_context: &KalmanContext,
+    seeding_context: &SeedingContext,
     engine_config: &EngineConfig,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let stats =
-        Driver::new(source, driver_config, kalman_context, engine_config)?.run_until(stop)?;
+    let stats = Driver::new(
+        source,
+        driver_config,
+        kalman_context,
+        seeding_context,
+        engine_config,
+    )?
+    .run_until(stop)?;
     println!("{stats:#?}");
     Ok(())
 }

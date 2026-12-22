@@ -14,7 +14,6 @@ depends on it.
 | Binary | Purpose | Main outputs |
 | --- | --- | --- |
 | `tracking_analysis` | Full night-after-night tracking: advances a `BranchCollection` over the run and reports recall, purity, completeness and fragmentation, broken down by population. | `tracking_report.json`, plots (PNG) |
-| `seed_to_bank_analysis` | Intra-night seeding in isolation: every night is seeded from an empty collection, as if it were night 0. Reports seed recall, purity and volume (banks, hypotheses). | report on stdout, plots (PNG) |
 | `kalman_full_traj_eval` | Runs the topocentric Kalman filter bank on every ground-truth trajectory: dataset-wide statistics, best/worst trajectories by predictive-region coverage, detailed per-step reports. NEES/RMSE with `--ground-truth`. | report on stdout, optional Parquet |
 | `kf_calibrate` | Automatic calibration of the search-region, gating and process-noise parameters: progressive-sampling coordinate descent that keeps recall high while shrinking the mean search-region radius. | `kf_calibration_report.json` |
 | `mot_analysis` | Contamination study of the predicted search regions: per visit, how many detections fall inside besides the true one. | report on stdout |
@@ -95,7 +94,8 @@ FINKFAT_LOG=info cargo run --profile evaluation -p fink-fat-eval --bin mot_analy
 | --- | --- |
 | `cli` | Shared command-line options and the alert loader. |
 | `tracking_report` | Night-after-night tracking statistics and plots. |
-| `seed_bank_report` | Intra-night seeding statistics. |
+| `obs_truth` | Ground-truth `ObsId → TrajId` lookup and seed purity. |
+| `charts` | Line-chart and histogram primitives shared by the reports. |
 | `snapshot_report` | Statistics and plots of a `BranchCollection` snapshot. |
 | `trajectory_processing`, `kalman_traj`, `reporting` | Running the Kalman filter bank on ground-truth trajectories, and its stdout reports. |
 | `kalman_traj_plots` | Per-trajectory NIS/NEES time series. |

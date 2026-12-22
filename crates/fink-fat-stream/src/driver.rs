@@ -124,6 +124,7 @@ use fink_fat_engine::{
     engine_config::{
         EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
     },
+    seeding::SeedingContext,
     topocentric_kf::branching::{AdminCommand, BranchCollection},
 };
 use fink_fat_io::{archive, snapshot};
@@ -279,7 +280,7 @@ enum Phase<'ctx, 'cfg> {
 /// The streaming loop (see the [module doc](self)).
 ///
 /// `'ctx` / `'cfg` are the lifetimes of the engine's [`KalmanContext`] and
-/// [`EngineConfig`], borrowed for the driver's whole life (every branch
+/// [`SeedingContext`], and of its [`EngineConfig`], borrowed for the driver's whole life (every branch
 /// borrows them); `S` is the alert source.
 pub struct Driver<'ctx, 'cfg, S> {
     /// Where alerts come from.
@@ -288,6 +289,8 @@ pub struct Driver<'ctx, 'cfg, S> {
     config: DriverConfig,
     /// Engine context, lent to every night.
     kalman_context: &'ctx KalmanContext,
+    /// Seeding context, lent to every night.
+    seeding_context: &'ctx SeedingContext,
     /// Engine configuration, lent to every night.
     engine_config: &'cfg EngineConfig,
     /// Snapshot / archive / journal locations.
@@ -350,8 +353,9 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// # Arguments
     /// * `source` – Alert source, read from by [`Self::step`].
     /// * `config` – Ingestion, assembly and clock parameters.
-    /// * `kalman_context`, `engine_config` – Engine context, borrowed for the
-    ///   driver's whole life; `engine_config` also sets the storage location.
+    /// * `kalman_context`, `seeding_context`, `engine_config` – Engine
+    ///   context, borrowed for the driver's whole life; `engine_config` also
+    ///   sets the storage location.
     ///
     /// # Errors
     /// The storage cannot be created, read or written, the snapshot is
@@ -361,6 +365,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         source: S,
         config: DriverConfig,
         kalman_context: &'ctx KalmanContext,
+        seeding_context: &'ctx SeedingContext,
         engine_config: &'cfg EngineConfig,
     ) -> Result<Self> {
         std::fs::create_dir_all(engine_config.storage_path())?;
@@ -379,6 +384,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             source,
             config,
             kalman_context,
+            seeding_context,
             engine_config,
             paths,
             journal,
@@ -929,6 +935,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             night_id,
             self.config.ingest.error_model,
             self.kalman_context,
+            self.seeding_context,
             self.engine_config,
         ) {
             Ok(live) => live,

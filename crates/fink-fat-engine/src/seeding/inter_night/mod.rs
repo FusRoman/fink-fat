@@ -75,7 +75,7 @@ pub enum InterNightError {
         /// The tracklet.
         tracklet: TrackletId,
         /// Why the state is unknown.
-        source: OrbitError,
+        source: Box<OrbitError>,
     },
 }
 
@@ -202,7 +202,7 @@ fn observer_ends(
             .state(&tracklet.detections[k])
             .map_err(|source| InterNightError::ObserverState {
                 tracklet: tracklet.id,
-                source,
+                source: Box::new(source),
             })
     };
     Ok((state(0)?, state(tracklet.detections.len() - 1)?))

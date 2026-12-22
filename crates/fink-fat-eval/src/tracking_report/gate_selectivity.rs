@@ -16,8 +16,8 @@ use fink_fat_engine::topocentric_kf::branching::{Branch, orchestrate::GateRecord
 use photom::TrajId;
 
 use crate::{
+    obs_truth::{ObsTrajLookup, SeedPurity},
     population::Population,
-    seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity},
 };
 
 /// Longest nights-since-seed tracked individually; deeper links fold into the

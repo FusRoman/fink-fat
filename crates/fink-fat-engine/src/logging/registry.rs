@@ -33,7 +33,6 @@ impl TargetInfo {
 /// uniqueness.
 pub fn all_targets() -> Vec<TargetInfo> {
     use crate::{
-        seeding::pairs::SeedingEvent,
         spacetime_bucket::bucket::SpacetimeBucketEvent,
         topocentric_kf::{
             branching::{
@@ -43,8 +42,8 @@ pub fn all_targets() -> Vec<TargetInfo> {
                 visit::VisitEvent,
             },
             kalman_bank::{
-                ellipse_region_finder::EllipseRegionEvent, from_seeds::BankBuildEvent,
-                logging::BankEvent, seed_grid::SeedGridEvent,
+                ellipse_region_finder::EllipseRegionEvent, logging::BankEvent,
+                seed_grid::SeedGridEvent,
             },
             single_kalman::{init::InitEvent, propagate::PropagationEvent, update::UpdateEvent},
         },
@@ -62,11 +61,9 @@ pub fn all_targets() -> Vec<TargetInfo> {
         TargetInfo::of::<BankEvent>(),
         TargetInfo::of::<EllipseRegionEvent>(),
         TargetInfo::of::<SeedGridEvent>(),
-        TargetInfo::of::<BankBuildEvent>(),
         TargetInfo::of::<InitEvent>(),
         TargetInfo::of::<PropagationEvent>(),
         TargetInfo::of::<UpdateEvent>(),
-        TargetInfo::of::<SeedingEvent>(),
         TargetInfo::of::<SpacetimeBucketEvent>(),
     ];
     targets.sort_by_key(|t| t.name);

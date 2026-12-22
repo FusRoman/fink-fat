@@ -9,17 +9,6 @@ storage_path: /data/storage
 time_binner_width: 0.021
 healpix_depth: 8
 
-pairs:
-  acc_prior_var: 0.0001
-  allow_same_timebin: true
-  max_angular_speed: "40 arcmin/day"
-  max_dt: "5 hours"
-  # 2.0 aligns seeding with the validated association gate
-  # (candidate_photometric_max_delta_mag). At 1.6 this gate accounted for
-  # 587 of the 897 analysed never-touched objects.
-  max_mag_difference: 2.0
-  tracklet_residual_sigma: 5.0
-
 kalman_shared_context:
   config:
     dt_ref: 1.0
@@ -211,11 +200,61 @@ seeding_grid_config:
   sigma_rho_dot_floor: 0.0001
   weight_floor: 1e-6
 
-# not used in the current pipeline
-triplets:
-  enforce_time_order: true
-  max_angular_speed: 0.05
-  max_dt_between: 0.04
-  max_mag_difference: 5.0
-  max_pair_sep: 0.0025
-  max_predicted_residual: 0.0008
+seeding:
+  # Intra-night linking: detections of one night -> tracklets.
+  intra_night:
+    # Link prior made by `fink-fat-eval prior calibrate`. The validated
+    # settings rank the second pass by likelihood (`cost: llr`,
+    # `keep_min_llr: 0.0`), which needs it; without a prior file the second
+    # pass falls back to the gates' own ranking.
+    # prior_file: /path/to/link_prior.ffllr
+    healpix_depth: 8
+    max_mag_difference: 2.0
+    residual_sigma: 5.0
+    model_sigma: "0.2 arcsec"
+    fallback_rank: dt_sep
+    matcher: assign
+    min_span: "10 min"
+    field_of_view_deg2: 9.6
+    first_pass:
+      max_dt: "5 h"
+      max_angular_speed: "40 arcmin/day"
+      cost: gates
+      min_llr: 0.0
+    second_pass:
+      max_dt: "5 h"
+      max_angular_speed: "300 arcmin/day"
+      cost: gates
+      min_llr: 0.0
+      keep_min_llr: null
+  # Inter-night search: tracklets of the window -> links between nights.
+  inter_night:
+    first_pass:
+      bands:
+        - { rho_min: 1.0, rho_max: 5.0, max_delay: 15 }
+        - { rho_min: 5.0, rho_max: 100.0, max_delay: 15 }
+      tube: false
+    second_pass:
+      bands:
+        - { rho_min: 0.05, rho_max: 1.0, max_delay: 15 }
+      tube: true
+      short_delay: 3
+      rho_max_below: 2.0
+    disk_margin: "0.5 arcmin"
+    disk_noise: "0.3 arcsec"
+    miss_max: "300 arcsec"
+    bound_sigma: 3.0
+    chi_max: 2.0
+    model_sigma: 0.0
+  # Gauss orbit of the chains of three nights, and the lineages they start.
+  iod:
+    error_model: LSST
+    batch_gap: "8 h"
+    max_normalized_rms: 1.0
+    lineage_prior:
+      position: "2 arcsec"
+      rate_fraction: 0.1
+      rate_floor: "60 arcsec/day"
+      rho_fraction: 0.2
+      rho_dot_fraction: 0.2
+      rho_dot_floor: 0.001

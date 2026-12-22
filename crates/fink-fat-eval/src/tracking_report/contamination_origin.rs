@@ -31,7 +31,7 @@ use ahash::{AHashMap, AHashSet};
 
 use fink_fat_engine::topocentric_kf::branching::{BranchCollection, orchestrate::GateRecord};
 
-use crate::seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity};
+use crate::obs_truth::{ObsTrajLookup, SeedPurity};
 
 /// Counts for one bank-width band.
 #[derive(Default, Clone)]

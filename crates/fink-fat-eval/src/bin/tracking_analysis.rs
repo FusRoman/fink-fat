@@ -1,11 +1,8 @@
 //! Dataset-wide evaluation of night-after-night multi-hypothesis tracking.
 //!
-//! Unlike [`fink_fat_eval::seed_bank_report`] (see `bin/seed_to_bank_analysis.rs`),
-//! which re-seeds from an empty [`BranchCollection`] every night to isolate
-//! the seeding step, this binary actually **advances** a `BranchCollection`
-//! night after night (`collection = collection.advance_one_night(...)`),
-//! evaluating the full branching/pruning/LLR/Kalman pipeline over the
-//! duration of a run — see [`fink_fat_eval::tracking_report`] for the
+//! This binary **advances** a [`BranchCollection`] night after night
+//! (`collection = collection.advance_one_night(...)`), evaluating the full
+//! seeding/branching/pruning/LLR/Kalman pipeline over the duration of a run — see [`fink_fat_eval::tracking_report`] for the
 //! statistics themselves.
 
 use std::time::Instant;
@@ -21,7 +18,7 @@ use fink_fat_engine::{
 };
 use fink_fat_eval::{
     cli::{Cli, load_data},
-    seed_bank_report::ground_truth::ObsTrajLookup,
+    obs_truth::ObsTrajLookup,
     snapshot_report::{
         efficacy::{
             ReconstructionEfficacy, all_reconstructions, build_gold_tracker_for_processed_nights,
@@ -173,6 +170,7 @@ fn main() -> Result<()> {
     let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
     let kalman_ctx =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
+    let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
     let spatial_binner = HealpixBinner::new(engine_config.healpix_depth);
 
     let ground_truth = ObsTrajLookup::build(&obs_dataset);
@@ -234,6 +232,7 @@ fn main() -> Result<()> {
             &obs_dataset,
             &engine_config,
             &kalman_ctx,
+            &seeding_context,
             step,
             Some(night_id),
         )?;
@@ -392,9 +391,8 @@ fn main() -> Result<()> {
         &ground_truth,
         &gold_tracker,
         &night_ids,
-        &engine_config.pairs,
+        seeding_context.intra_night(),
         &consumed_then_pruned_ids,
-        &spatial_binner,
     );
     print_gate_diagnosis_summary(&gate_records, never_touched_ids.len());
 
@@ -442,18 +440,17 @@ fn print_object_outcome_summary(
     println!();
 }
 
-/// Print why the `NeverTouched` trackable objects' same-night pairwise gate
-/// rejected every candidate pair — see
-/// `fink_fat_eval::tracking_report::seeding_gate_diagnosis` for what each
-/// cause means and its limitations (only the object's first two same-night
-/// observations are checked, matching the real linker's "no fit yet" path).
+/// Print why the `NeverTouched` trackable objects never seeded a lineage —
+/// see `fink_fat_eval::tracking_report::seeding_gate_diagnosis` for what
+/// each cause means and its limitations (only the object's first two
+/// same-night observations are checked against the gates).
 fn print_gate_diagnosis_summary(
     records: &[fink_fat_eval::tracking_report::seeding_gate_diagnosis::GateDiagnosisRecord],
     n_never_touched: usize,
 ) {
     println!(
         "Never-touched seeding gate diagnosis ({}/{n_never_touched} objects analyzed; \
-         counts are not mutually exclusive):",
+         causes are mutually exclusive):",
         records.len()
     );
     for (label, count) in count_by_failure(records) {

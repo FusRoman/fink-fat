@@ -1,4 +1,4 @@
-//! Ground-truth trajectory lookup for evaluating intra-night seeding.
+//! Ground-truth trajectory lookup of the simulated observations.
 //!
 //! [`ObsDataset`] already indexes observations by their `traj_id` column
 //! when the source Parquet file has one (see

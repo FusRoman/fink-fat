@@ -25,7 +25,7 @@ use fink_fat_eval::{
         report::print_report,
         search::{CalibrationOptions, calibrate},
     },
-    seed_bank_report::ground_truth::ObsTrajLookup,
+    obs_truth::ObsTrajLookup,
 };
 use photom::TrajId;
 

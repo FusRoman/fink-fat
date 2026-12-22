@@ -4,18 +4,18 @@
 //! as horizontal reference lines.
 //!
 //! Reuses the generic `draw_line_chart` primitive from
-//! [`crate::seed_bank_report::plots`] instead of duplicating `plotters`
+//! [`crate::charts`] instead of duplicating `plotters`
 //! boilerplate.
 
 use anyhow::Result;
 use camino::Utf8Path;
 use plotters::prelude::*;
 
+use crate::charts::{Series, draw_line_chart};
 use crate::kalman_traj::{
     KFStudyResult, NEES_CHI2_2DOF_HIGH, NEES_CHI2_2DOF_LOW, NEES_CHI2_6DOF_HIGH,
     NEES_CHI2_6DOF_LOW, NIS_CHI2_2DOF_HIGH, NIS_CHI2_2DOF_LOW,
 };
-use crate::seed_bank_report::plots::{Series, draw_line_chart};
 
 /// Plot NIS per step, with the χ²(2) 95% confidence band.
 pub fn plot_nis_chart(results: &[KFStudyResult], output_path: &Utf8Path) -> Result<()> {

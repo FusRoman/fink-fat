@@ -37,7 +37,7 @@ use fink_fat_engine::{
 };
 
 use crate::{
-    seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity},
+    obs_truth::{ObsTrajLookup, SeedPurity},
     snapshot_report::efficacy::all_reconstructions,
 };
 

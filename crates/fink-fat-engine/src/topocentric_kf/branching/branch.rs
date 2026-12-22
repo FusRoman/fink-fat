@@ -150,8 +150,7 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
     /// lineage root, zero cumulative LLR, anchoring its own N-scan horizon.
     ///
     /// # Arguments
-    /// * `bank` – Bank built by
-    ///   [`build_kf_bank_collection`](crate::topocentric_kf::kalman_bank::from_seeds::build_kf_bank_collection).
+    /// * `bank` – A freshly built bank (one observation pair of evidence).
     /// * `lineage_id`, `branch_id` – Identity assigned by the caller (see the
     ///   per-night orchestrator's monotonic id counters).
     /// * `current_step` – Night index this lineage is born on; seeds
@@ -183,6 +182,31 @@ impl<'state_lf, 'bank_config> Branch<'state_lf, 'bank_config> {
             n_nights: 1,
             reactivated_at: None,
             lineage_designation,
+        }
+    }
+
+    /// Create the initial branch of a lineage started from a seed orbit
+    /// ([`bank_from_orbit`](crate::topocentric_kf::kalman_bank::from_orbit::bank_from_orbit)):
+    /// as [`Self::seed`], with the whole arc as founding evidence.
+    ///
+    /// # Arguments
+    /// * `bank` – The bank, filtered through every detection of the arc.
+    /// * `lineage_id`, `branch_id`, `current_step` – As for [`Self::seed`].
+    /// * `n_nights` – Nights of the arc.
+    pub fn from_seed_orbit(
+        bank: KFBank<'state_lf, 'bank_config>,
+        lineage_id: u64,
+        branch_id: u64,
+        current_step: usize,
+        n_nights: usize,
+    ) -> Self {
+        // Every detection but the first is a real update, the first two
+        // counting as one, as for a pair seed.
+        let n_real_updates = bank.track_ids().len().saturating_sub(1).max(1);
+        Self {
+            n_real_updates,
+            n_nights,
+            ..Self::seed(bank, lineage_id, branch_id, current_step)
         }
     }
 

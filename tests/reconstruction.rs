@@ -14,7 +14,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
-use fink_fat_eval::{cli::load_data, seed_bank_report::ground_truth::ObsTrajLookup};
+use fink_fat_eval::{cli::load_data, obs_truth::ObsTrajLookup};
 use fink_fat_io::snapshot;
 use outfit::OrbitalElements;
 use photom::TrajId;

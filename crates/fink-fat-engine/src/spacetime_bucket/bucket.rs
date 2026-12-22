@@ -28,7 +28,8 @@
 //! --------
 //! - [`SpatialBinner`] – mapping from sky coordinates to spatial cells.
 //! - [`TimeBinner`] – mapping from epochs to discrete time bins.
-//! - `seeding::pairs` – uses `BucketIndex<&Alert>` for pair generation.
+//! - `topocentric_kf::branching::candidate_search` – the visit-level
+//!   candidate search of the live lineages.
 
 use ahash::AHashMap;
 use photom::{

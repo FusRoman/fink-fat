@@ -1,7 +1,7 @@
 //! `plotters` charts summarizing a [`TrackingReport`] across a whole run:
 //! night-after-night line charts plus dataset-wide aggregate histograms.
 //!
-//! Reuses the generic chart primitives from [`crate::seed_bank_report::plots`]
+//! Reuses the generic chart primitives from [`crate::charts`]
 //! (`draw_line_chart`, `histogram_bins`) rather than duplicating the
 //! `plotters` boilerplate.
 
@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use plotters::prelude::*;
 
-use crate::seed_bank_report::plots::{
+use crate::charts::{
     CHART_HEIGHT, CHART_WIDTH, LABEL_AREA, MARGIN, Series, draw_line_chart, histogram_bins,
 };
 use crate::tracking_report::object_outcome::ObjectOutcome;
@@ -274,9 +274,8 @@ pub fn plot_timing_per_night(report: &TrackingReport, output_path: &Utf8Path) ->
     )
 }
 
-/// Generic equispaced histogram over a pre-computed sample vector, sharing
-/// the exact bin/draw logic `seed_bank_report::plots` uses for the
-/// hypotheses-per-bank histogram.
+/// Generic equispaced histogram over a pre-computed sample vector (bins from
+/// [`crate::charts::histogram_bins`]).
 pub(crate) fn plot_histogram(
     samples: &[f64],
     title: &str,

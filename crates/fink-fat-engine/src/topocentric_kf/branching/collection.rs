@@ -9,6 +9,7 @@
 //! caller never special-cases "first night" vs. "later night":
 //!
 //! ```ignore
+//! let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
 //! let mut collection = BranchCollection::empty();
 //! for (night_id, night_obs) in &nights_in_order {
 //!     if collection.is_night_closed(*night_id) {
@@ -16,7 +17,13 @@
 //!     }
 //!     let step = collection.current_step;
 //!     collection = collection.advance_one_night(
-//!         night_obs, &obs_dataset, &engine_config, &kalman_context, step, Some(*night_id),
+//!         night_obs,
+//!         &obs_dataset,
+//!         &engine_config,
+//!         &kalman_context,
+//!         &seeding_context,
+//!         step,
+//!         Some(*night_id),
 //!     )?;
 //! }
 //! fink_fat_io::snapshot::save(&snapshot_path, &collection)?;
@@ -52,7 +59,7 @@ use photom::{
 use crate::{
     engine_config::{kalman_context::KalmanContext, main_config::EngineConfig},
     error::{EngineError, SnapshotError},
-    seeding::{SeedingState, SeedingStateSnapshot},
+    seeding::{SeedingContext, SeedingState, SeedingStateSnapshot},
     spacetime_bucket::healpix_binner::HealpixBinner,
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchSnapshot,
@@ -486,8 +493,10 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
     /// * `night_obs` – This night's observations.
     /// * `obs_dataset`, `kalman_context` – Shared ephemeris/observation
     ///   context, threaded through to both phases.
+    /// * `seeding_context` – The seeding's read-only context, for the
+    ///   discovery of new lineages.
     /// * `engine_config` – Supplies the branching/pruning parameters
-    ///   (`advance_params`), the discovery parameters and the HEALPix depth.
+    ///   (`advance_params`), the bank settings and the HEALPix depth.
     /// * `current_step` – Current night index, for N-scan bookkeeping.
     /// * `night_id` – The night being advanced, when known (see
     ///   [`NightSession::begin`]).
@@ -497,14 +506,15 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
     ///
     /// # Errors
     /// [`EngineError::NightAlreadyClosed`] when `night_id` was already
-    /// advanced, or the discovery phase's bank-building error (see
-    /// [`build_kf_bank_collection_from_observations`](crate::topocentric_kf::kalman_bank::from_seeds::build_kf_bank_collection_from_observations)).
+    /// advanced, or the seeding's error (see [`NightSession::close`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn advance_one_night(
         self,
         night_obs: &[&Observation],
         obs_dataset: &ObsDataset,
         engine_config: &'bank_config EngineConfig,
         kalman_context: &'state_lf KalmanContext,
+        seeding_context: &SeedingContext,
         current_step: usize,
         night_id: Option<NightId>,
     ) -> Result<Self, EngineError> {
@@ -545,13 +555,7 @@ impl<'state_lf, 'bank_config> BranchCollection<'state_lf, 'bank_config> {
         }
 
         CollectionEvent::SeedingNewLineages.emit();
-        let next = session.close(
-            night_obs,
-            obs_dataset,
-            kalman_context,
-            engine_config,
-            &spatial_binner,
-        )?;
+        let next = session.close(night_obs, kalman_context, seeding_context, engine_config)?;
 
         CollectionEvent::End {
             n_branches: next.branches.len(),

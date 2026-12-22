@@ -107,6 +107,11 @@ mod tests {
     use super::*;
 
     const ARCSEC: f64 = std::f64::consts::PI / (180.0 * 3600.0);
+    /// The LSST floors of Rubin (X05), in arcsec, as the model's table
+    /// stores them (`f32`): their rounding is far above the tolerance of the
+    /// tests.
+    const FLOOR_RA: f32 = 0.09;
+    const FLOOR_DEC: f32 = 0.06;
 
     fn rubin_obs(id: u64, mjd_tt: f64, error: f64) -> ObservationInput {
         ObservationInput {
@@ -134,9 +139,10 @@ mod tests {
 
         let prepared = model.prepare(&observations);
 
-        let floor_ra = 0.09 * ARCSEC / 0.2_f64.cos();
+        let floor_ra = f64::from(FLOOR_RA) * ARCSEC / 0.2_f64.cos();
+        let floor_dec = f64::from(FLOOR_DEC) * ARCSEC;
         assert!((prepared[0].equ_coord().ra_error - floor_ra).abs() < 1e-15);
-        assert!((prepared[0].equ_coord().dec_error - 0.06 * ARCSEC).abs() < 1e-15);
+        assert!((prepared[0].equ_coord().dec_error - floor_dec).abs() < 1e-15);
     }
 
     #[test]
@@ -150,7 +156,7 @@ mod tests {
 
         let prepared = model.prepare(&observations);
 
-        let expected = 0.06 * ARCSEC * 2.0_f64.sqrt();
+        let expected = f64::from(FLOOR_DEC) * ARCSEC * 2.0_f64.sqrt();
         for p in &prepared {
             assert!((p.equ_coord().dec_error - expected).abs() < 1e-15);
         }

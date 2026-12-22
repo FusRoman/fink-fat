@@ -68,8 +68,8 @@ use fink_fat_engine::{
 };
 
 use crate::{
+    obs_truth::{ObsTrajLookup, SeedPurity},
     population::Population,
-    seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity},
     snapshot_report::efficacy::all_reconstructions,
 };
 

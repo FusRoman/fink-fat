@@ -10,8 +10,8 @@ use crate::{
     trajectory_processing::{MetricStats, fmt_stats, metric_stats},
 };
 
-/// Percentage helper matching [`crate::seed_bank_report::night_stats::percentage`]'s
-/// NaN-for-empty convention.
+/// `100 * numerator / denominator`, or `NaN` when there is nothing to
+/// measure (`denominator == 0`).
 fn percentage(numerator: usize, denominator: usize) -> f64 {
     if denominator == 0 {
         f64::NAN

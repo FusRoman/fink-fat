@@ -135,6 +135,7 @@ pub fn replay(
     config: &EngineConfig,
 ) -> DriverStats {
     let ctx = kalman_context(config);
+    let seeding = super::seeding_context(config);
     let driver_config = DriverConfig {
         database: Some(database),
         ..DriverConfig::default()
@@ -143,6 +144,7 @@ pub fn replay(
         ReplaySource::from_records(alerts, BATCH_SIZE),
         driver_config,
         &ctx,
+        &seeding,
         config,
     )
     .expect("start driver")
@@ -392,7 +394,8 @@ pub fn fixture_observation_row(observation: &Observation, night_id: NightId) -> 
     }
 }
 
-/// Advance `collection` through `night_id`, as `fink-fat track` does.
+/// Advance `collection` through `night_id`, as `fink-fat track` does (the
+/// seeding context is rebuilt from `config` each night: it is deterministic).
 pub fn advance<'a>(
     collection: BranchCollection<'a, 'a>,
     obs_dataset: &ObsDataset,
@@ -407,6 +410,7 @@ pub fn advance<'a>(
             obs_dataset,
             config,
             ctx,
+            &super::seeding_context(config),
             step,
             Some(night_id),
         )

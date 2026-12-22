@@ -264,7 +264,6 @@ fails. Each tool is a separate binary:
 | Binary | Purpose |
 | --- | --- |
 | `tracking_analysis` | Full night-after-night tracking: recall, purity and fragmentation, broken down by population. |
-| `seed_to_bank_analysis` | Intra-night seeding in isolation (every night treated as night 0). |
 | `kalman_full_traj_eval` / `kalman_single_traj_eval` | Kalman bank behaviour on ground-truth trajectories (coverage, NEES/RMSE). |
 | `kf_calibrate` | Automatic search for search-region / gating / process-noise parameters. |
 | `mot_analysis` | Contamination of the predicted search regions by unrelated detections. |

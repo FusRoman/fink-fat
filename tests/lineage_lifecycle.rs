@@ -17,7 +17,7 @@ mod common;
 use std::collections::{HashMap, HashSet};
 
 use common::{
-    database_url, load_fixture, load_nights, night_observations,
+    database_url, load_fixture, load_nights, night_observations, seeding_context,
     sql::{
         TRAJECTORY_TABLES, advance, assert_tables_match_convert_with, connect, count, database,
         digest, final_collection, kalman_context, lock_database, new_run, open_sink,
@@ -82,6 +82,7 @@ fn advance_with_commands<'a>(
     let night_obs = night_observations(obs_dataset, night_id);
     let params = &config.advance_params;
     let binner = HealpixBinner::new(config.healpix_depth);
+    let seeding = seeding_context(config);
     let step = collection.current_step;
     let mut session =
         NightSession::begin(collection, Some(night_id), step).expect("open the fixture night");
@@ -90,7 +91,7 @@ fn advance_with_commands<'a>(
         session.advance_visit(&visit, obs_dataset, ctx, params, &binner);
     }
     let closed = session
-        .close(&night_obs, obs_dataset, ctx, config, &binner)
+        .close(&night_obs, ctx, &seeding, config)
         .expect("close the fixture night");
     (closed, applied)
 }

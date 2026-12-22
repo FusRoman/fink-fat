@@ -4,8 +4,10 @@ Core library of Fink-FAT. It turns a stream of photometric detections into
 multi-night candidate trajectories of Solar System objects. The approach is
 **angles-only multi-hypothesis tracking**:
 
-- every intra-night tracklet seeds a bank of topocentric Kalman filters that
-  covers the unknown range / range-rate;
+- an object seen on three nights becomes a lineage: its detections are
+  linked into tracklets within each night, the tracklets are linked between
+  nights, and a Gauss orbit of the three-night chain starts a topocentric
+  Kalman filter;
 - every lineage branches on the candidate detections of the following
   exposures;
 - branches compete through a log-likelihood ratio against the local alert
@@ -28,7 +30,7 @@ all sit on top of both. See the
 1. [Notation](#notation)
 2. [Pipeline at a glance](#pipeline-at-a-glance)
 3. [Data model](#data-model)
-4. [Intra-night seeding: the tracklet linker](#intra-night-seeding-the-tracklet-linker)
+4. [Seeding](#seeding)
 5. [Admissible-region seed grid](#admissible-region-seed-grid)
 6. [The topocentric Kalman filter](#the-topocentric-kalman-filter)
 7. [The Kalman filter bank](#the-kalman-filter-bank)
@@ -72,12 +74,12 @@ links back to its table.
 > | $\alpha$ | right ascension | phase angle (Sun–object–observer), in $\Phi_{HG}(\alpha)$; also the EMA factor $\alpha = 0.4$ |
 > | $H$ | measurement matrix $[I_2 \mid 0]$ (Kalman filter) | absolute magnitude (photometry) |
 > | $\Phi$ | state transition matrix (Kalman prediction) | H-G phase function $\Phi_{HG}$ |
-> | $r$ | heliocentric distance $\lvert\mathbf r\rvert$ | search radius (tracklet linker, search region) |
+> | $r$ | heliocentric distance $\lvert\mathbf r\rvert$ | search radius (intra-night linking, search region) |
 > | $\lambda$ | covariance inflation factor | $\lambda_\mathrm{max}$: largest eigenvalue; $\lambda_\mathrm{clutter}$: alert density |
 > | $w$ | a weight: $w_i$, $w_p$ or $w(a)$ | width of the completeness curve (mag) |
 > | $\Delta$ | topocentric distance (= $\rho$) | $\Delta t$, and the LLR increments $\Delta_\mathrm{obs}$, $\Delta_\mathrm{phot}$, $\Delta_\mathrm{null}$ |
 
-### Notation: sky positions and tracklet linker
+### Notation: sky positions and intra-night linking
 
 | Symbol | Meaning | Unit |
 | --- | --- | --- |
@@ -86,13 +88,13 @@ links back to its table.
 | $m_\mathrm{obs}$, $m_\mathrm{last}$ | apparent magnitude of the new observation / of the track's last detection | mag |
 | $\dot\theta_\mathrm{max}$ | maximum angular speed on the sky (`max_angular_speed`) | rad/day |
 | $\Delta t_\mathrm{max}$ | maximum time gap between two detections of a track (`max_dt`) | day |
-| $s_\mathrm{cap}$ | largest angular distance an object can travel in $\Delta t_\mathrm{max}$ (`PairConfig::sep_cap`) | rad |
+| $s_\mathrm{cap}$ | largest angular distance an object can travel in $\Delta t_\mathrm{max}$ (`PassConfig::separation_cap`) | rad |
 | $r_\mathrm{cell}$ | radius of one HEALPix cell of the spatial index | rad |
 | $r$ | search radius around an observation | rad |
 | $\alpha_0, \delta_0$ | position of the track's first observation (tangent-plane origin) | rad |
 | $\mathrm{wrap}(\cdot)$ | brings an angle back into $(-\pi, \pi]$ (handles the RA 0/2π jump) | — |
 | $x, y$ | flat tangent-plane coordinates relative to $(\alpha_0, \delta_0)$ | rad |
-| $N_\sigma$ | acceptance threshold on the normalised residual (`tracklet_residual_sigma`) | — |
+| $N_\sigma$ | acceptance threshold on the normalised residual (`residual_sigma`) | — |
 | $\hat p(t)$ | position predicted at time $t$ by the track's linear fit | — |
 | $p_\mathrm{obs}$ | position of the candidate observation | — |
 | $\mathrm{sep}(\cdot,\cdot)$ | angular separation between two sky positions | rad |
@@ -213,7 +215,7 @@ phase is simply skipped.
                 ▼                            │
   stale-lineage purge → archive / trash      │
                 ▼                            ▼
-       unclaimed observations ──► tracklet linker ──► new KF banks
+       unclaimed observations ──► seeding ──► orbits ──► new KF banks
                 │                                         │
                 └──────────────► BranchCollection ◄───────┘
 ```
@@ -223,12 +225,13 @@ phase is simply skipped.
 | Concept | Type | Description |
 | --- | --- | --- |
 | Observation | `photom::observation_dataset::ObsDataset` | Detections with RA/Dec and their errors (rad), MJD TT, magnitude, band and observer. Provided by the [`photom`](https://crates.io/crates/photom) crate. |
-| Pair | `seeding::pairs::Pair` | Two references to observations of the same night: the first (`a`) and the last (`b`) member of a tracklet. Carries no state of its own. |
+| Tracklet | `seeding::tracklet::Tracklet` | Every detection of one object in one night (at least two, `min_span` apart), with its apparent motion. |
+| Seed orbit | `seeding::SeedOrbit` | A chain of three tracklets on three nights, its detections, their observer states and its Gauss orbit. |
 | Filter state | `topocentric_kf::single_kalman::KFState` | One topocentric Kalman filter: 6-D attributable state, covariance, epoch, observer state, NIS EMA. `KFStateSnapshot` is its rkyv form. |
 | Hypothesis | `topocentric_kf::kalman_bank::hypothesis::Hypothesis` | One `KFState` plus a log-weight and a sliding window of recent log-likelihoods. |
 | Bank | `topocentric_kf::kalman_bank::KFBank` | A population of hypotheses that share **one** association history (`track_ids`), plus a running absolute-magnitude estimate. |
 | Branch | `topocentric_kf::branching::Branch` | A full `KFBank` clone with one specific association history, its cumulative LLR, and its ancestry (`lineage_id`, `branch_id`, `parent_branch_id`, N-scan anchor, last real update). |
-| Lineage | `lineage_id: u64` | Identity of a candidate object, inherited from the tracklet that seeded it. Several branches can share a lineage. |
+| Lineage | `lineage_id: u64` | Identity of a candidate object, started by a seed orbit. Several branches can share a lineage. |
 | Collection | `topocentric_kf::branching::BranchCollection` | All live branches, the night counter, the IDs consumed then pruned last night, and the trajectories archived during the current night. |
 | Archived trajectory | `topocentric_kf::branching::archive::ArchivedTrajectory` | Result of a lineage that stopped being propagated: designation, `track_ids`, cumulative LLR, MAP state, H estimate. |
 
@@ -249,55 +252,51 @@ would rename every existing object. Numeric `branch_id`s come from an atomic
 counter, so they depend on thread scheduling. They are never used for
 ordering.
 
-## Intra-night seeding: the tracklet linker
+## Seeding
 
-*Symbols: see [Notation](#notation-sky-positions-and-tracklet-linker).*
+`seeding::SeedingState::close_night` seeds one night, in three stages. The
+rustdoc of each module gives the algorithms and their derivations.
 
-`seeding::tracklet_linker::link_tracklets` links each object's intra-night
-detections into a track. It works as a **time-ordered sweep**, which avoids
-enumerating all pairs (`O(n²)` on a night with many revisits):
+1. **Intra-night linking** (`seeding::intra_night`): a chronological sweep,
+   one exposure at a time, extends the tracks whose last detection is less
+   than `max_dt` old, within the speed $\dot\theta_\mathrm{max}$ and
+   `max_mag_difference`, then within $N_\sigma$ of the linear fit of a track
+   of two detections or more. The detections of an exposure share the
+   tracks by linear assignment. A second pass, up to 300′/day, takes the
+   detections the first one left alone (fast movers), and ranks its links by
+   a log-likelihood ratio when a link prior is given
+   (`seeding.intra_night.prior_file`). Tracks spanning at least `min_span`
+   become tracklets.
+2. **Inter-night search** (`seeding::inter_night`): every tracklet of the
+   window (15 nights) is searched against the night being closed, band of
+   topocentric distances by band. The candidates come from a disk, or a
+   tube around the image of the band; a third-order Lagrange model gives the
+   band's closest approach; a two-body fit through the four tracklet ends
+   keeps the links of normalized χ at most `chi_max`. A first pass searches
+   1–100 au; a causal second pass searches 0.05–1 au for the seeds the first
+   one has not linked.
+3. **Orbit determination** (`seeding::iod`): each chain of three nights
+   completed tonight gets a Gauss orbit (`fink-fat-orbit`), kept when the
+   RMS of its normalized residuals is at most `max_normalized_rms`. A
+   tracklet shared by several chains goes to the one of lowest RMS. The
+   tracklets of a kept chain are consumed.
 
-1. Sort the night's observations by `mjd_tt`. Index the active tracks by the
-   HEALPix cell of their last detection.
-2. For each observation, look up the active tracks in the neighbouring cells
-   within $r = s_\mathrm{cap} + r_\mathrm{cell}$, where
-   $s_\mathrm{cap} = \dot\theta_\mathrm{max} \cdot \Delta t_\mathrm{max}$.
-   A track is a candidate only if its last detection is less than `max_dt`
-   old.
-3. Common gate: $\Delta t > 0$ and $|m_\mathrm{obs} - m_\mathrm{last}| \le$
-   `max_mag_difference`.
-4. Score each candidate track:
-   - **Fitted** (track with ≥ 2 points): the track carries an incremental
-     least-squares linear fit on the tangent plane, with
-     $x = \mathrm{wrap}(\alpha - \alpha_0)\cos\delta_0$ and
-     $y = \delta - \delta_0$. The candidate is accepted if
+Each orbit then starts one lineage: `kalman_bank::from_orbit::bank_from_orbit`
+puts a single hypothesis at the chain's first detection, with a loose
+diagonal prior (`seeding.iod.lineage_prior`), and updates it with every
+other detection of the chain.
 
-     $$\frac{\mathrm{sep}\big(\hat p(t),\thinspace  p_\mathrm{obs}\big)}{\sqrt{\sigma^2_\mathrm{pred}(t) + \sigma^2_\mathrm{obs}}} \le N_\sigma$$
-
-     The prediction variance follows the usual linear-regression form
-     $\bar\sigma^2_\mathrm{obs}\left(\tfrac1n + \tfrac{(t-\bar t)^2}{S_{xx}}\right)$.
-     The observation variance is $(\sigma_\alpha\cos\delta)^2 + \sigma_\delta^2$.
-   - **Fallback** (single-point track): the angular rate
-     $\mathrm{sep}/\Delta t$ must not exceed `max_angular_speed`.
-
-   A fitted match always beats a fallback match. Among fitted matches the
-   smallest normalised residual wins. Among fallback matches the smallest
-   $\Delta t$ wins. Each observation joins at most one track. If none
-   matches, it opens a new track.
-5. Every track with at least 2 members yields one **maximal-baseline pair**
-   (first, last). Singleton tracks are dropped.
-
-Each pair then seeds one bank through `KFBank::from_grid`
-(`kalman_bank::from_seeds::build_kf_bank_collection_from_observations`). A
-bank that fails to build is logged and skipped.
-
-`seeding::pairs::generate_pairs` (pairwise time / rate / magnitude gate) and
-`seeding::triplets` remain available as standalone tools. The production
-pipeline does not use them.
+The state between nights is the window of tracklets and their links
+(`seeding::store::TrackletStore`), saved in the snapshot; the observer
+states of its detections are recomputed after a restart.
 
 ## Admissible-region seed grid
 
 *Symbols: see [Notation](#notation-orbital-geometry-and-admissible-region).*
+
+> The night loop no longer uses the grid: a lineage starts from an orbit
+> (see [Seeding](#seeding)). `KFBank::from_grid` remains for the evaluation
+> and replay tools of `fink-fat-eval` and `fink-fat-explorer`.
 
 A tracklet constrains $(\alpha, \delta, \dot\alpha, \dot\delta)$ but not the
 topocentric range $\rho$ nor the range-rate $\dot\rho$. Instead of guessing
@@ -573,11 +572,11 @@ lineage is processed in parallel:
 
 ### 4. Discovery
 
-`discovery::seed_new_lineages_from_leftovers`. A night's observations that
-belong to no surviving branch are passed to the tracklet linker. Each new
-bank becomes a new lineage (`Branch::seed`). Observations consumed by a
-branch that was pruned the same night count as unclaimed, so they can seed
-again.
+`discovery::seed_new_lineages`. A night's observations that belong to no
+surviving branch go to the seeding ([Seeding](#seeding)); each orbit it
+returns starts a new lineage (`Branch::from_seed_orbit`). Observations
+consumed by a branch that was pruned the same night count as unclaimed, so
+they can seed again. A night without a night id seeds nothing.
 
 ## Fragment linkage
 
@@ -661,11 +660,10 @@ reads the file and the process environment and calls it:
 | Section | Type | Controls |
 | --- | --- | --- |
 | (root) | `EngineConfig` | `version` (1), `log_level`, `storage_path` (`./storage`), `healpix_depth`, `time_binner_width`, `log_retention_days` (5). |
-| `pairs` | `PairConfig` | Tracklet linker: `max_dt` (86.4 min), `max_angular_speed`, `max_mag_difference`, `tracklet_residual_sigma` (5), `allow_same_timebin`, `acc_prior_var`. |
-| `triplets` | `TripletConfig` | Standalone triplet generator (not used by the pipeline). |
+| `seeding` | `SeedingConfig` | `intra_night` (passes, gates, `min_span`, `prior_file`), `inter_night` (distance bands, disk and tube, `chi_max`), `iod` (error model, `max_normalized_rms`, `lineage_prior`). |
 | `kalman_shared_context` | `KalmanContextConfig` | `ephem_file_name`, `ut1_file_version`, and under `config:` the single-filter tuning: `q0`, `dt_ref`, `solver_type`, `inflation_chi2_threshold`, `max_inflation`, `min_angular_variance_ratio`. |
 | `kfbank_config` | `KFBankConfig` | `gate_chi2`, `weight_floor`, `min_hypotheses`, `cap_schedule`, `likelihood_window`, `search_region_chi2`, `merge_position_au`, `slope_parameter_g`. |
-| `seeding_grid_config` | `GridConfig` | ρ / ρ̇ grid bounds and resolution, populations, covariance floors. |
+| `seeding_grid_config` | `GridConfig` | ρ / ρ̇ grid bounds and resolution, populations, covariance floors (evaluation tools only). |
 | `advance_params` | `NightAdvanceParams` | Visits, prefilter, search region (`top_k`, `radius_strategy`, cones), candidate filters, `branch_cap`, `n_scan`, stale / archive policy, photometric model (`limiting_magnitude`, `completeness_width_mag`, `photometric_sigma_mag`). |
 | `merge_params` | `MergeParams` | Fragment linkage thresholds. |
 | `lifecycle` | `LifecycleConfig` | Protected lineages, trashed instead of dropped when stale: `protected_min_real_updates` (6), `protected_min_nights` (2). |
@@ -692,10 +690,9 @@ Each module defines a typed event enum with an `emit()` method on its own
 `tracing` target. `logging::registry::all_targets()` lists them for the CLI's
 `--list-log-targets`:
 
-`bank`, `bank_build`, `candidate_search`, `collection`,
-`detection_probability`, `discovery`, `ellipse_region`, `init`, `llr_score`,
-`orchestrate`, `propagation`, `pruning`, `seed_grid`, `seeding`,
-`spacetime_bucket`, `update`, `visit`.
+`bank`, `candidate_search`, `collection`, `detection_probability`,
+`discovery`, `ellipse_region`, `init`, `llr_score`, `orchestrate`,
+`propagation`, `pruning`, `seed_grid`, `spacetime_bucket`, `update`, `visit`.
 
 The engine's own code only emits events. `logging::filter` builds the
 `EnvFilter` directive from the configuration and the `--log-target`
@@ -708,6 +705,8 @@ overrides; `fink_fat_io::logging::init_subscriber` installs the subscriber
 The library uses `rayon` for:
 - the per-night prefilter anchors;
 - the per-lineage loop inside each visit;
+- the inter-night search (per seed), the orbit determination (per chain)
+  and the start of the new lineages;
 - fragment-pair search and evaluation.
 
 Results are merged sequentially in a fixed order. Designations and
@@ -721,22 +720,22 @@ always uses `f64::total_cmp`.
 src/
 ├── engine_config/        YAML schema, units, validation
 │   ├── main_config.rs    EngineConfig (root), parse + validate
-│   ├── pair_config.rs, triplet_config.rs
 │   ├── kalman_context.rs, single_kalman_config.rs
 │   ├── kf_bank_config.rs, hypothesis_cap.rs
 │   ├── grid_population.rs, night_advance_params.rs
 │   └── units.rs, validate_helpers.rs, log_level.rs, error.rs
-├── seeding/              intra-night pairing
-│   ├── tracklet_linker/  time-ordered sweep + incremental linear fit
-│   ├── pairs.rs          Pair, standalone pairwise gate
-│   ├── triplets.rs       standalone triplet generator
-│   └── error.rs
+├── seeding/              new objects: SeedingState, SeedingContext, config
+│   ├── intra_night/      detections of a night → tracklets (sweep, link prior)
+│   ├── inter_night/      tracklets of the window → links between nights
+│   ├── iod/              chains of three nights → Gauss orbits
+│   ├── store.rs          window of tracklets, links and chains
+│   └── tracklet.rs, sky.rs, state.rs, context.rs, error.rs
 ├── spacetime_bucket/     (HEALPix cell, time bin) index, clutter density
 ├── topocentric_kf/
 │   ├── conversion.rs, observer_state.rs, pairs_state.rs, constants.rs
 │   ├── ut1.rs            EOP2 parsing, freshness policy of a kept copy
 │   ├── single_kalman/    KFState: init, propagate (Kepler + light time), update
-│   ├── kalman_bank/      KFBank, hypotheses, seed grid, from_seeds, logging,
+│   ├── kalman_bank/      KFBank, hypotheses, from_orbit, seed grid, logging,
 │   │                     ellipse_region_finder/ (search region, radius strategy, top-k)
 │   └── branching/        MHT: visit, night_session, orchestrate, candidate
 │                         search / filters, LLR, detection probability,
@@ -754,8 +753,10 @@ src/
 - Fragment linkage (`merge`) is not yet called by the night loop.
 - Not implemented: inter-bank deduplication ("promotion") and arbitration
   between overlapping lineages by orbital fit.
-- The `pairs.acc_prior_var` and root `time_binner_width` keys are validated
-  but not read by the pipeline. `triplets` is only used by its own tests.
+- The root `time_binner_width` key is validated but not read by the
+  pipeline.
+- A lineage that fails to start from its orbit does not give its tracklets
+  back to the seeding: they were consumed by the orbit determination.
 - The motion model has no annual aberration and no planetary perturbations
   (two-body heliocentric propagation).
 

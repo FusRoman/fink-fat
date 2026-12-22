@@ -3,7 +3,7 @@
 //! Kalman error-box sizing — everything [`super::report::TrackingReport`]
 //! collects one night at a time.
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use photom::{
     NightId, TrajId,
     observation_dataset::{ObsDataset, ObsId, observation::Observation},
@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     spacetime_bucket::healpix_binner::HealpixBinner,
-    topocentric_kf::branching::BranchCollection,
+    topocentric_kf::branching::{Branch, BranchCollection},
 };
 
 use crate::{
-    seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity},
+    obs_truth::{ObsTrajLookup, SeedPurity},
     tracking_report::{
         bank_population::{BankPopulationStats, BankSample},
         contamination_origin::ContaminationOriginStats,
@@ -51,7 +51,7 @@ pub struct NightTrackingStats {
     pub lineage_survival_nights_of_died: Vec<f64>,
 
     /// This night's multi-detection recall/purity (narrow, single-night
-    /// notion — see [`crate::seed_bank_report::night_stats`]).
+    /// notion — see the private `night_recall`).
     pub n_multi_detection_objects_tonight: usize,
     pub n_objects_recalled_tonight: usize,
     pub n_objects_touched_tonight: usize,
@@ -111,9 +111,8 @@ pub struct NightTrackingStats {
 }
 
 /// `100 * numerator / denominator`, or `NaN` when there is nothing to
-/// measure — matches [`crate::seed_bank_report::night_stats::percentage`]'s
-/// convention (kept as a private copy here to avoid making that function
-/// part of `seed_bank_report`'s public surface just for this reuse).
+/// measure (`denominator == 0`): printed as "n/a" rather than a misleading
+/// `0%` or `100%`.
 fn percentage(numerator: usize, denominator: usize) -> f64 {
     if denominator == 0 {
         f64::NAN
@@ -195,13 +194,8 @@ pub fn compute_night_tracking_stats(
         .filter(|o| all_track_ids.contains(o.id()))
         .count();
 
-    // ── This-night recall/purity (reuse the seeding-report primitive) ───
-    let tonight = crate::seed_bank_report::night_stats::compute_night_stats(
-        night_id,
-        night_obs,
-        branches,
-        ground_truth,
-    );
+    // ── This-night recall/purity ────────────────────────────────────────
+    let tonight = night_recall(night_obs, branches, ground_truth);
 
     // ── Cumulative gold-trajectory completeness ─────────────────────────
     //
@@ -360,5 +354,84 @@ pub fn compute_night_tracking_stats(
         n_hypotheses_excessive_radius,
         bank_error_box_radius_arcsec,
         n_observations_in_box_next_night,
+    }
+}
+
+/// Recall and purity of the live branches against the objects observed at
+/// least twice tonight.
+struct NightRecall {
+    /// Ground-truth trajectories with ≥2 observations tonight.
+    n_multi_detection_objects: usize,
+    /// Of those, how many are in ≥1 **pure** branch.
+    n_objects_recalled: usize,
+    /// Of those, how many are in any branch, pure or mixed.
+    n_objects_touched: usize,
+    /// Live branches.
+    n_branches: usize,
+    /// Of `n_branches`, how many hold a single true object.
+    n_pure_branches: usize,
+}
+
+impl NightRecall {
+    fn recall_pct(&self) -> f64 {
+        percentage(self.n_objects_recalled, self.n_multi_detection_objects)
+    }
+
+    fn loose_recall_pct(&self) -> f64 {
+        percentage(self.n_objects_touched, self.n_multi_detection_objects)
+    }
+
+    fn purity_pct(&self) -> f64 {
+        percentage(self.n_pure_branches, self.n_branches)
+    }
+}
+
+/// [`NightRecall`] of `branches` after the night of `night_obs`.
+fn night_recall(
+    night_obs: &[&Observation],
+    branches: &[Branch],
+    ground_truth: &ObsTrajLookup,
+) -> NightRecall {
+    let mut counts: AHashMap<&TrajId, usize> = AHashMap::default();
+    for obs in night_obs {
+        if let Some(traj_id) = ground_truth.traj_of(*obs.id()) {
+            *counts.entry(traj_id).or_insert(0) += 1;
+        }
+    }
+    let multi_detection: AHashSet<&TrajId> = counts
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .map(|(traj_id, _)| traj_id)
+        .collect();
+
+    let mut recalled: AHashSet<&TrajId> = AHashSet::default();
+    let mut touched: AHashSet<&TrajId> = AHashSet::default();
+    let mut n_pure_branches = 0;
+    for branch in branches {
+        let is_pure = matches!(
+            ground_truth.classify(branch.track_ids()),
+            SeedPurity::Pure(_)
+        );
+        n_pure_branches += usize::from(is_pure);
+        for obs_id in branch.track_ids() {
+            let Some(traj_id) = ground_truth.traj_of(*obs_id) else {
+                continue;
+            };
+            if !multi_detection.contains(traj_id) {
+                continue;
+            }
+            touched.insert(traj_id);
+            if is_pure {
+                recalled.insert(traj_id);
+            }
+        }
+    }
+
+    NightRecall {
+        n_multi_detection_objects: multi_detection.len(),
+        n_objects_recalled: recalled.len(),
+        n_objects_touched: touched.len(),
+        n_branches: branches.len(),
+        n_pure_branches,
     }
 }

@@ -1227,10 +1227,8 @@ fn study_kalman_asteroid(
 
     // `KFBank::from_grid` can legitimately return a bank with zero surviving
     // hypotheses (every grid seed's weight gated to ≤ 0) — `Branch::seed`
-    // asserts on a live hypothesis and panics otherwise (see
-    // `discovery::seed_new_lineages_from_leftovers`, which guards the same
-    // way before its own `Branch::seed` calls). Treat it like any other
-    // unusable bootstrap.
+    // asserts on a live hypothesis and panics otherwise. Treat it like any
+    // other unusable bootstrap.
     if !bank.is_alive() {
         return None;
     }

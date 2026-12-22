@@ -1,10 +1,9 @@
-//! `plotters` charts summarizing a [`SeedingReport`] across a whole dataset.
+//! Chart primitives shared by the report modules: one `plotters` line chart
+//! of several series, histogram binning and the common chart dimensions.
 
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use plotters::prelude::*;
-
-use crate::seed_bank_report::report::SeedingReport;
 
 pub(crate) const CHART_WIDTH: u32 = 1200;
 pub(crate) const CHART_HEIGHT: u32 = 700;
@@ -13,9 +12,6 @@ pub(crate) const LABEL_AREA: u32 = 60;
 
 /// One named, colored series of `(x, y)` points for [`draw_line_chart`].
 ///
-/// `pub(crate)` so other report modules (e.g. `tracking_report::plots`) can
-/// reuse this generic chart primitive instead of duplicating the `plotters`
-/// boilerplate.
 pub(crate) struct Series {
     pub(crate) label: &'static str,
     pub(crate) color: RGBColor,
@@ -133,107 +129,6 @@ pub(crate) fn padded_ranges<'a>(
         (lo - 0.05 * span)..(hi + 0.05 * span)
     };
     (pad(x_min, x_max), pad(y_min, y_max))
-}
-
-/// Number of Kalman banks (seed branches) produced per night, across the
-/// dataset — highlights unusually dense nights.
-pub fn plot_branches_per_night(report: &SeedingReport, output_path: &Utf8Path) -> Result<()> {
-    let points = report
-        .per_night
-        .iter()
-        .map(|n| (n.night_id.0 as f64, n.n_branches as f64))
-        .collect();
-
-    draw_line_chart(
-        output_path,
-        "Seed branches (Kalman banks) produced per night",
-        "Night id",
-        "Branches",
-        &[Series {
-            label: "Branches",
-            color: BLUE,
-            points,
-        }],
-        &[],
-    )
-}
-
-/// Recall (pure-seed coverage) and purity, both as percentages, per night.
-pub fn plot_recall_purity_per_night(report: &SeedingReport, output_path: &Utf8Path) -> Result<()> {
-    let recall_points = report
-        .per_night
-        .iter()
-        .map(|n| (n.night_id.0 as f64, n.recall_pct()))
-        .filter(|(_, y)| y.is_finite())
-        .collect();
-    let purity_points = report
-        .per_night
-        .iter()
-        .map(|n| (n.night_id.0 as f64, n.purity_pct()))
-        .filter(|(_, y)| y.is_finite())
-        .collect();
-
-    draw_line_chart(
-        output_path,
-        "Seeding recall and purity per night",
-        "Night id",
-        "Percent",
-        &[
-            Series {
-                label: "Recall (pure seed found)",
-                color: BLUE,
-                points: recall_points,
-            },
-            Series {
-                label: "Purity",
-                color: RED,
-                points: purity_points,
-            },
-        ],
-        &[],
-    )
-}
-
-/// Histogram of the number of live hypotheses per Kalman bank, aggregated
-/// over every bank produced across the whole dataset.
-pub fn plot_hypotheses_histogram(report: &SeedingReport, output_path: &Utf8Path) -> Result<()> {
-    const N_BINS: usize = 40;
-
-    let mut counts = report.all_hypothesis_counts();
-    counts.sort_by(f64::total_cmp);
-    let (edges, bin_counts) = histogram_bins(&counts, N_BINS);
-
-    let root =
-        BitMapBackend::new(output_path.as_str(), (CHART_WIDTH, CHART_HEIGHT)).into_drawing_area();
-    root.fill(&WHITE)?;
-
-    let x_max = edges.last().copied().unwrap_or(1.0).max(1.0);
-    let y_max = bin_counts.iter().copied().max().unwrap_or(1).max(1);
-
-    let mut chart = ChartBuilder::on(&root)
-        .caption(
-            "Hypotheses per Kalman bank (all nights)",
-            ("sans-serif", 28),
-        )
-        .margin(MARGIN)
-        .x_label_area_size(LABEL_AREA)
-        .y_label_area_size(LABEL_AREA)
-        .build_cartesian_2d(0.0..x_max, 0u32..(y_max + y_max / 10 + 1))
-        .with_context(|| format!("failed to build chart area for {output_path}"))?;
-
-    chart
-        .configure_mesh()
-        .x_desc("Hypotheses in bank")
-        .y_desc("Number of banks")
-        .draw()?;
-
-    chart.draw_series(bin_counts.iter().enumerate().map(|(i, &count)| {
-        Rectangle::new([(edges[i], 0), (edges[i + 1], count)], BLUE.filled())
-    }))?;
-
-    root.present()
-        .with_context(|| format!("failed to write chart to {output_path}"))?;
-    Ok(())
 }
 
 /// Compute equispaced histogram bins from a **pre-sorted** slice. Returns

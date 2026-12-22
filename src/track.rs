@@ -56,6 +56,7 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
     )?;
     let kalman_context =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
+    let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
 
     let snapshot_path = engine_config.snapshot_path();
 
@@ -121,6 +122,7 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
             &obs_dataset,
             &engine_config,
             &kalman_context,
+            &seeding_context,
             current_step,
             *night_id,
         )?;

@@ -40,12 +40,12 @@ use crate::{
         night_advance_params::NightAdvanceParams,
     },
     error::EngineError,
-    seeding::SeedingState,
+    seeding::{SeedingContext, SeedingState},
     spacetime_bucket::{bucket::build_alert_bucket_index, healpix_binner::HealpixBinner},
     topocentric_kf::branching::{
         ArchivedTrajectory, Branch, BranchCollection,
         candidate_search::SingleBinTimeBinner,
-        discovery::seed_new_lineages_from_leftovers,
+        discovery::seed_new_lineages,
         lifecycle::{
             AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, TrashedLineage,
             resolve_admin_commands,
@@ -70,7 +70,7 @@ use crate::{
 ///
 /// Two separate counters on purpose: `branch_id`s grow at every branching
 /// event, `lineage_id`s only when discovery seeds a new lineage (see
-/// [`seed_new_lineages_from_leftovers`]).
+/// [`seed_new_lineages`]).
 ///
 /// Persisted with the collection (see
 /// [`BranchCollection::ids`]), so both counters are monotone across nights
@@ -540,14 +540,16 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     /// lineages from the observations no surviving branch claimed.
     ///
     /// # Arguments
-    /// * `night_obs` – Every observation of the night, in the order discovery
-    ///   should see them (the batch path passes the dataset's night order).
-    ///   Observations that reached no [`Self::advance_visit`] call (e.g. a
-    ///   streaming consumer's late alerts) belong here too: they simply land
-    ///   in the leftover pool.
-    /// * `obs_dataset`, `kalman_context`, `engine_config`, `spatial_binner` –
-    ///   Same context as the visits; `engine_config` supplies both the
-    ///   pruning and the discovery parameters.
+    /// * `night_obs` – Every observation of the night, in any order (the
+    ///   seeding sorts them). Observations that reached no
+    ///   [`Self::advance_visit`] call (e.g. a streaming consumer's late
+    ///   alerts) belong here too: they simply land in the leftover pool.
+    /// * `kalman_context`, `engine_config` – Same context as the visits;
+    ///   `engine_config` supplies the pruning parameters and the new
+    ///   lineages' bank settings.
+    /// * `seeding_context` – The seeding's read-only context. New lineages
+    ///   are seeded only for a night with an identifier (see
+    ///   [`seed_new_lineages`]).
     ///
     /// # Returns
     /// The collection for the next night (`current_step + 1`), carrying this
@@ -558,14 +560,13 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
     /// and the night as its last closed one.
     ///
     /// # Errors
-    /// Propagates a discovery failure (see [`seed_new_lineages_from_leftovers`]).
+    /// Propagates a discovery failure (see [`seed_new_lineages`]).
     pub fn close(
         mut self,
         night_obs: &[&Observation],
-        obs_dataset: &ObsDataset,
         kalman_context: &'state_lf KalmanContext,
+        seeding_context: &SeedingContext,
         engine_config: &'bank_config EngineConfig,
-        spatial_binner: &HealpixBinner,
     ) -> Result<BranchCollection<'state_lf, 'bank_config>, EngineError> {
         let params = &engine_config.advance_params;
 
@@ -611,18 +612,19 @@ impl<'state_lf, 'bank_config> NightSession<'state_lf, 'bank_config> {
             .copied()
             .collect();
 
-        // Separate, differently-binned index — built once inside
-        // `build_kf_bank_collection_from_observations` (see `discovery`
-        // module docs).
-        let new_lineages = seed_new_lineages_from_leftovers(
-            night_obs,
-            &truly_claimed_ids,
-            obs_dataset,
+        let leftovers: Vec<&Observation> = night_obs
+            .iter()
+            .copied()
+            .filter(|obs| !truly_claimed_ids.contains(obs.id()))
+            .collect();
+        let new_lineages = seed_new_lineages(
+            &leftovers,
+            self.night_id,
+            &mut self.seeding,
+            seeding_context,
             kalman_context,
             engine_config,
-            spatial_binner,
-            &mut self.ids.next_lineage_id,
-            &mut self.ids.next_branch_id,
+            &mut self.ids,
             self.current_step,
         )?;
         branches.extend(new_lineages);

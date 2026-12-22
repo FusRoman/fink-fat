@@ -23,7 +23,7 @@ use fink_fat_engine::{
     engine_config::EngineConfig, engine_config::kalman_context::KalmanContext,
     topocentric_kf::branching::BranchCollection,
 };
-use fink_fat_eval::{cli::load_data, seed_bank_report::ground_truth::ObsTrajLookup};
+use fink_fat_eval::{cli::load_data, obs_truth::ObsTrajLookup};
 use photom::{
     NightId, TrajId, observation_dataset::ObsDataset, observation_dataset::observation::Observation,
 };
@@ -118,6 +118,7 @@ fn run_and_summarize(
     ground_truth: &ObsTrajLookup,
     night_ids: &[NightId],
 ) -> RunSummary {
+    let seeding = fink_fat_io::seeding::context(&config.seeding).expect("seeding context");
     let mut collection = BranchCollection::empty();
     for (step, night_id) in night_ids.iter().enumerate() {
         let night_obs: Vec<&Observation> = obs_dataset
@@ -126,7 +127,15 @@ fn run_and_summarize(
             .flatten()
             .collect();
         collection = collection
-            .advance_one_night(&night_obs, obs_dataset, config, ctx, step, Some(*night_id))
+            .advance_one_night(
+                &night_obs,
+                obs_dataset,
+                config,
+                ctx,
+                &seeding,
+                step,
+                Some(*night_id),
+            )
             .expect("advance_one_night should not fail on the fixture");
     }
 

@@ -215,6 +215,15 @@ impl TrackletStore {
         self.len() == 0
     }
 
+    /// Every tracklet held: those of the window, night by night in rank
+    /// order, then those kept aside.
+    pub fn all_tracklets(&self) -> impl Iterator<Item = &Tracklet> + '_ {
+        self.nights
+            .values()
+            .flat_map(|n| n.tracklets.iter())
+            .chain(self.kept_aside.values())
+    }
+
     /// Number of tracklets kept aside.
     pub fn n_kept_aside(&self) -> usize {
         self.kept_aside.len()

@@ -8,8 +8,8 @@
 //!    overrides given as pairs) using the `config` crate — see
 //!    [`crate::engine_config::EngineConfig::from_yaml_and_env`]. Reading the
 //!    file and the process environment is `fink_fat_io::config`'s job.
-//! 2) **Deserialization** into strongly-typed Rust structs (e.g. `PairConfig`,
-//!    `TripletConfig`, `KFBankConfig`).
+//! 2) **Deserialization** into strongly-typed Rust structs (e.g. `SeedingConfig`,
+//!    `KFBankConfig`).
 //! 3) **Validation** of numeric ranges and cross-field invariants — see
 //!    [`crate::engine_config::Validate::validate`].
 //!
