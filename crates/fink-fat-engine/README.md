@@ -422,13 +422,25 @@ At LSST cadence a night holds hundreds of visits.
 ### 2. Per-visit branching
 
 `NightSession::advance_visit` (driven by `BranchCollection::advance_one_night`
-in batch). For each visit, every live
-lineage is processed in parallel:
+in batch). The live branches are stored lineage by lineage
+(`branching::lineage_slots`): a visit rewrites only the lineages that
+branched. For each visit, the lineages near its alerts are processed in
+parallel:
 
-1. **Quick prefilter**: once per night, each lineage's filter is propagated
-   to an anchor epoch. A linear extrapolation from that anchor then decides
-   whether the lineage can fall in the visit's HEALPix footprint. If not, the
-   lineage is carried over unchanged.
+1. **Quick prefilter** (`branching::prefilter`): the night is cut into
+   windows of `prefilter_window_days` (default 1 h). When a window opens,
+   each branch's filter is predicted at its end (two-body, covariance
+   included); between that knot and the one at its start, the position is
+   a cubic Hermite curve. A lineage passes when an alert of the visit falls
+   in or next to the HEALPix cell of its position, its search region
+   included. If not, the lineage is carried over unchanged.
+
+   The test is not run on every lineage. An index maps each HEALPix cell to
+   the lineages whose path may reach it during the window; a visit runs the
+   test only on the lineages registered under the cells holding its alerts.
+   The index returns every lineage the test could let through, and never
+   needs the end of the night. A lineage whose search region exceeds
+   `prefilter_wide_radius_rad` (default 1°) is tested at every visit.
 2. **Prediction and candidate search**: the lineage's filter is predicted to
    the visit epoch and its search region is built. The visit's HEALPix index
    is queried with a cone (`branching::candidate_search`). Candidates pass a
@@ -464,11 +476,11 @@ lineage is processed in parallel:
 
 ### 3. Night-level pruning
 
-- **N-scan** (`pruning::apply_n_scan_pruning`): branches are grouped by their
+- **N-scan** (`pruning::n_scan_one_lineage`): branches are grouped by their
   ancestor at the scan horizon. Once that ancestor is `n_scan` nights old
   (default 1), only the best descendant survives and becomes the new anchor.
   This forces a decision on old ambiguities while keeping recent ones open.
-- **Stale-lineage purge** (`pruning::purge_stale_lineages`): a lineage is
+- **Stale-lineage purge** (`pruning::purge_one_lineage`): a lineage is
   stale when its best branch has not had a real update for
   `max_lineage_lifetime_nights` and its LLR is below `stale_llr_floor`, or,
   whatever its LLR, after `hard_stale_nights`. A purged lineage is not lost:
@@ -605,7 +617,7 @@ overrides; `fink_fat_io::logging::init_subscriber` installs the subscriber
 ## Parallelism and determinism
 
 The library uses `rayon` for:
-- the per-night prefilter anchors;
+- the prefilter paths and lineage index of the current window;
 - the per-lineage loop inside each visit;
 - the inter-night search (per seed), the orbit determination (per chain)
   and the start of the new lineages.

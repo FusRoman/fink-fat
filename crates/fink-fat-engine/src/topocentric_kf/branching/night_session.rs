@@ -25,11 +25,13 @@
 //! streaming caller is therefore free to grow its dataset (e.g. with
 //! `ObsDataset::push_observation`) between two visits.
 //!
-//! # Only the lineages a visit touches move
+//! # Only the lineages near a visit are looked at
 //!
-//! The live branches are held per lineage ([`LineageSlots`]): a visit
-//! rewrites the slots of the lineages that branched and leaves every other
-//! branch in place. The first resolved visit of the night is the one
+//! The live branches are held per lineage ([`LineageSlots`]), and a
+//! [`NightLineageIndex`] tells which of them may be near a visit's alerts
+//! (see [`prefilter`](super::prefilter)): a visit runs the pre-filter only
+//! on those, rewrites the slots of the lineages that branched and leaves
+//! every other branch in place. The first resolved visit of the night is the one
 //! exception: it also sorts and caps every lineage once, exactly what a
 //! top-B pass over the whole live set did at every visit before, so the
 //! branches kept, their order and the gate records are unchanged by this
@@ -39,6 +41,8 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
+
+use nalgebra::Vector3;
 
 use photom::{
     NightId,
@@ -61,11 +65,14 @@ use crate::{
             AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, TrashedLineage,
             resolve_admin_commands,
         },
-        lineage_slots::LineageSlots,
+        lineage_slots::{LineageSlot, LineageSlots},
         night_report::{AlertCounts, NightReport, lineage_night_updates},
         orchestrate::{
-            GateRecord, OrchestrateEvent, PrefilterAnchor, lineage_might_be_in_visit,
+            GateRecord, OrchestrateEvent, lineage_might_be_in_visit, prefilter_path,
             resolve_observer_state, spawn_branches_for_lineage,
+        },
+        prefilter::{
+            Coverage, NightLineageIndex, PrefilterPath, Window, index::slot_id, path_coverage,
         },
         pruning::{
             LineageFate, PrunableBranch, PruningEvent, StalePurge, archive_entry, cap_one_lineage,
@@ -138,6 +145,9 @@ pub struct VisitOutcome {
     /// Lineages that ran the full propagation + gate this visit (passed the
     /// coarse pre-filter and propagated successfully).
     pub n_lineages_gated: usize,
+    /// Lineages the pre-filter test was run on: those the
+    /// [`NightLineageIndex`] found near the visit's alerts.
+    pub n_lineages_tested: usize,
     /// Live branches after this visit's top-B cap.
     pub n_branches: usize,
 }
@@ -186,10 +196,24 @@ pub struct NightSession<'state_lf, 'filter_config> {
     /// Live branches, by lineage; a visit rewrites only the slots it
     /// touches.
     slots: LineageSlots<LiveBranch<'state_lf, 'filter_config>>,
-    /// Whether a visit has resolved tonight: the pre-filter anchors are
-    /// set and every lineage has been capped once (see
-    /// [`Self::advance_visit`]).
-    anchored: bool,
+    /// Epoch of tonight's first resolved visit, `None` before it: the
+    /// pre-filter's windows are laid end to end from there, and every
+    /// lineage has been capped once (see [`Self::advance_visit`]).
+    window_origin: Option<f64>,
+    /// Which lineages may be near a visit, over the current window; built at
+    /// the first resolved visit.
+    index: Option<NightLineageIndex>,
+    /// Observer state at both ends of the current window, to predict the
+    /// knots of the branches spawned during it.
+    window_observers: WindowObservers,
+    /// The current visit's candidate slots (reused buffer).
+    candidate_slots: Vec<u32>,
+    /// Index builds tonight.
+    n_index_builds: usize,
+    /// Over tonight's resolved visits: lineages the pre-filter was run on,
+    /// and lineages live.
+    n_lineages_tested: usize,
+    n_lineage_visits: usize,
     /// Every observation that passed some lineage's gate tonight.
     consumed_observation_ids: HashSet<ObsId>,
     /// Gate diagnostics, one per (lineage, visit) that gated a candidate.
@@ -271,10 +295,16 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
             night_id,
             last_closed_night_id: night_id.or(collection.last_closed_night_id),
             slots: LineageSlots::from_members(
-                collection.branches.into_iter().map(LiveBranch::unanchored),
+                collection.branches.into_iter().map(LiveBranch::new),
                 |live| live.branch.lineage_id,
             ),
-            anchored: false,
+            window_origin: None,
+            index: None,
+            window_observers: WindowObservers::default(),
+            candidate_slots: Vec::new(),
+            n_index_builds: 0,
+            n_lineages_tested: 0,
+            n_lineage_visits: 0,
             consumed_observation_ids: HashSet::new(),
             gate_records: Vec::new(),
             ids,
@@ -379,7 +409,7 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
                     CommandOutcome::Reactivated => {
                         branch.reactivated_at = Some(now);
                         self.slots
-                            .push(branch.lineage_id, vec![LiveBranch::unanchored(branch)]);
+                            .push(branch.lineage_id, vec![LiveBranch::new(branch)]);
                         self.n_reactivated += 1;
                     }
                     CommandOutcome::NotInTrash => {}
@@ -436,63 +466,66 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
             self.n_unresolved_visits += 1;
             return VisitOutcome {
                 observer_resolved: false,
-                n_lineages_gated: 0,
                 n_branches: self.slots.n_members(),
+                ..VisitOutcome::default()
             };
         };
 
-        // Fresh origin for tonight's coarse pre-filter — one Kepler solve per
-        // stale incoming branch, against one `predict_to` per branch per
-        // passing visit. See `PrefilterAnchor` for why
-        // extrapolating from a weeks-old epoch was silently starving the
-        // association.
-        //
-        // Anchored at the first visit whose observer state resolves, so `dt`
-        // inside `lineage_might_be_in_visit` stays within one night (~8h).
-        // Until that visit, every earlier one was skipped without touching
-        // the slots, so they still hold exactly the incoming lineages here.
-        // Branches spawned later tonight need no anchor: their filter is
-        // already at the visit epoch they were born at.
-        let first_resolved_visit = !self.anchored;
-        if first_resolved_visit {
-            self.slots.par_rewrite_all(|members| {
-                for member in members {
-                    member.anchor =
-                        PrefilterAnchor::for_branch(&member.branch, visit.epoch, r_obs, v_obs);
-                }
-            });
-            self.anchored = true;
-        }
+        // The pre-filter's windows are laid end to end from the first visit
+        // whose observer state resolves. Until that visit, every earlier one
+        // was skipped without touching the slots.
+        let first_resolved_visit = self.window_origin.is_none();
+        let window_origin = *self.window_origin.get_or_insert(visit.epoch);
 
         // Built once per VISIT, reused by every lineage's cheap pre-filter,
         // candidate search and clutter-density lookup this visit.
         let visit_bucket_index =
             build_alert_bucket_index(visit.observations.iter().copied(), spatial_binner);
 
+        // Only the lineages registered under a cell holding one of the
+        // visit's alerts can pass the pre-filter (see `prefilter`).
+        let observer = PrefilterObserver {
+            obs_dataset,
+            kalman_context,
+            representative_obs: visit.representative_obs,
+        };
+        self.refresh_index(
+            visit.epoch,
+            window_origin,
+            &observer,
+            params,
+            spatial_binner,
+        );
+        let index = self.index.as_ref().expect("refresh_index builds the index");
+        index.candidates(
+            visit_bucket_index.buckets.keys().copied(),
+            &mut self.candidate_slots,
+        );
+        self.n_lineages_tested += self.candidate_slots.len();
+        self.n_lineage_visits += self.slots.len();
+
         // Per-branch work is independent within a visit (each branch only
         // ever reads its own filter) and dominated by the two-body Kepler
         // propagation in `spawn_branches_for_lineage` — parallelize across
-        // lineages via rayon. The slots are only read here: a lineage none of
-        // whose branches passed the pre-filter returns nothing and is never
-        // touched again this visit. `next_branch_id` is a shared atomic
-        // counter (branch ids are opaque unique keys, never relied on for
-        // ordering — see `branch_id.rs`).
+        // lineages via rayon. The slots are only read here, and only the
+        // candidates': a lineage none of whose branches passed the pre-filter
+        // returns nothing and is never touched again this visit.
+        // `next_branch_id` is a shared atomic counter (branch ids are opaque
+        // unique keys, never relied on for ordering — see `branch_id.rs`).
         let next_branch_id = AtomicU64::new(self.ids.next_branch_id);
         let current_step = self.current_step;
         let advance_member = |member: &LiveBranch<'state_lf, 'filter_config>| {
             let lineage = &member.branch;
-            if !lineage_might_be_in_visit(
-                lineage,
-                member.anchor.as_ref(),
-                visit,
-                &visit_bucket_index,
-                params,
-                spatial_binner,
-            ) {
-                // No alert anywhere near this lineage's extrapolated
-                // position — skip the Kepler solve entirely. The branch
-                // carries over unchanged, picked up again whenever a later
-                // visit's alerts land nearby.
+            let path = member
+                .path
+                .as_ref()
+                .expect("every indexed branch has a path");
+            if !lineage_might_be_in_visit(path, visit, &visit_bucket_index, params, spatial_binner)
+            {
+                // No alert anywhere near this lineage's path or its search
+                // region — skip the Kepler solve entirely. The branch carries
+                // over unchanged, picked up again whenever a later visit's
+                // alerts land nearby.
                 return None;
             }
             // `None` when the filter failed to propagate this visit (rare,
@@ -520,13 +553,13 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
                 },
             })
         };
+        let slots = self.slots.slots();
         let advanced: Vec<(usize, Vec<Option<BranchAdvance<'state_lf, 'filter_config>>>)> = self
-            .slots
-            .slots()
+            .candidate_slots
             .par_iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                map_if_any(slot.members(), advance_member).map(|steps| (index, steps))
+            .filter_map(|&slot| {
+                let index = slot as usize;
+                map_if_any(slots[index].members(), advance_member).map(|steps| (index, steps))
             })
             .collect();
         self.ids.next_branch_id = next_branch_id.into_inner();
@@ -538,6 +571,7 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
         // explode long before the night ends.
         let mut n_lineages_gated = 0;
         let mut n_before_cap = self.slots.n_members();
+        let rewritten: Vec<usize> = advanced.iter().map(|(index, _)| *index).collect();
         for (index, steps) in advanced {
             self.slots.rewrite(index, |members| {
                 let mut next = Vec::with_capacity(members.len() + 1);
@@ -551,15 +585,21 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
                     self.consumed_observation_ids
                         .extend(record.gated_obs_ids.iter().copied());
                     self.gate_records.push(record);
-                    next.extend(spawned.into_iter().map(LiveBranch::unanchored));
+                    next.extend(spawned.into_iter().map(LiveBranch::new));
                 }
                 n_before_cap += next.len();
                 cap_one_lineage(&mut next, params.branch_cap);
                 next
             });
         }
+        // The lineages that branched have new branches, whose filter sits at
+        // this visit: give them a path and register the lineages again, for
+        // the rest of the window.
+        self.index_lineages(&rewritten, params, spatial_binner);
         if first_resolved_visit {
             // The incoming lineages have not been capped by any visit yet.
+            // Dropping branches can only shrink a lineage's coverage, so the
+            // index stays a superset without registering them again.
             self.slots
                 .par_rewrite_all(|members| cap_one_lineage(members, params.branch_cap));
         }
@@ -573,7 +613,116 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
         VisitOutcome {
             observer_resolved: true,
             n_lineages_gated,
+            n_lineages_tested: self.candidate_slots.len(),
             n_branches: self.slots.n_members(),
+        }
+    }
+
+    /// Make sure the lineage index covers `epoch` and every live lineage.
+    ///
+    /// When there is no index yet or `epoch` falls outside its window, open
+    /// the window of the grid laid from `window_origin` that holds `epoch`:
+    /// predict every branch's path over it (one prediction per branch, the
+    /// start knot being carried over from the previous window when they
+    /// touch) and build the index. Otherwise, index the lineages added since
+    /// (reactivated by an admin command).
+    fn refresh_index(
+        &mut self,
+        epoch: f64,
+        window_origin: f64,
+        observer: &PrefilterObserver<'_, '_>,
+        params: &NightAdvanceParams,
+        binner: &HealpixBinner,
+    ) {
+        if let Some(index) = &self.index
+            && index.window().contains(epoch)
+        {
+            let added: Vec<usize> = (index.n_slots()..self.slots.len()).collect();
+            self.index_lineages(&added, params, binner);
+            return;
+        }
+
+        let window = Window::on_grid(window_origin, params.prefilter_window_days, epoch);
+        let observers = WindowObservers {
+            at_start: observer.at(window.start),
+            at_end: observer.at(window.end),
+        };
+        self.slots.par_rewrite_all(|members| {
+            for member in members {
+                let carried = member.path.as_ref().and_then(PrefilterPath::end_knot);
+                member.path = Some(prefilter_path(
+                    &member.branch,
+                    window,
+                    carried,
+                    observers.at_start,
+                    observers.at_end,
+                    params,
+                ));
+            }
+        });
+        let every_slot: Vec<usize> = (0..self.slots.len()).collect();
+        let coverages = slot_coverages(&self.slots, &every_slot, window, params, binner);
+        let index = NightLineageIndex::build(window, coverages);
+        OrchestrateEvent::PrefilterIndexBuilt {
+            window_start: window.start,
+            n_lineages: index.n_slots(),
+            n_wide: index.n_wide(),
+        }
+        .emit();
+        self.n_index_builds += 1;
+        self.index = Some(index);
+        self.window_observers = observers;
+    }
+
+    /// Give a path over the current window to every branch of the slots
+    /// `which` that has none yet, then register those slots in the index
+    /// again (or for the first time).
+    fn index_lineages(
+        &mut self,
+        which: &[usize],
+        params: &NightAdvanceParams,
+        binner: &HealpixBinner,
+    ) {
+        let Some(index) = &mut self.index else {
+            return;
+        };
+        let window = index.window();
+        let observers = self.window_observers;
+        let slots = self.slots.slots();
+        let new_paths: Vec<Vec<Option<PrefilterPath>>> = which
+            .par_iter()
+            .map(|&slot| {
+                slots[slot]
+                    .members()
+                    .iter()
+                    .map(|member| {
+                        member.path.is_none().then(|| {
+                            prefilter_path(
+                                &member.branch,
+                                window,
+                                None,
+                                observers.at_start,
+                                observers.at_end,
+                                params,
+                            )
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        for (&slot, paths) in which.iter().zip(new_paths) {
+            self.slots.rewrite(slot, |mut members| {
+                for (member, path) in members.iter_mut().zip(paths) {
+                    if path.is_some() {
+                        member.path = path;
+                    }
+                }
+                members
+            });
+        }
+        let coverages = slot_coverages(&self.slots, which, window, params, binner);
+        for (slot, coverage) in which.iter().zip(&coverages) {
+            index.register(slot_id(*slot), coverage);
         }
     }
 
@@ -610,6 +759,13 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
         engine_config: &'filter_config EngineConfig,
     ) -> Result<BranchCollection<'state_lf, 'filter_config>, EngineError> {
         let params = &engine_config.advance_params;
+        OrchestrateEvent::PrefilterNightSummary {
+            n_visits: self.n_visits,
+            n_index_builds: self.n_index_builds,
+            n_lineages_tested: self.n_lineages_tested,
+            n_lineage_visits: self.n_lineage_visits,
+        }
+        .emit();
 
         // N-scan and the stale purge stay at night granularity: once, after
         // every visit this night has been folded in. Both only compare
@@ -747,25 +903,51 @@ fn take_from_trash<'s, 'b>(
     taken
 }
 
-/// A live branch, with the origin of its coarse pre-filter tonight.
+/// A live branch, with the path its coarse pre-filter follows it along over
+/// the current window.
 struct LiveBranch<'state_lf, 'filter_config> {
     branch: Branch<'state_lf, 'filter_config>,
-    /// Set at the night's first resolved visit for a branch that entered
-    /// the night with a filter more than a day old (see
-    /// [`PrefilterAnchor::for_branch`]); `None` for a fresh one, one spawned
-    /// tonight, or one whose filter failed to propagate — the pre-filter then
-    /// starts from the branch's own state.
-    anchor: Option<PrefilterAnchor>,
+    /// Set for every branch when a window opens, and for a branch spawned
+    /// during a window right after its visit (see
+    /// [`prefilter_path`]); `None` only in between.
+    path: Option<PrefilterPath>,
 }
 
 impl<'state_lf, 'filter_config> LiveBranch<'state_lf, 'filter_config> {
-    /// `branch`, with no anchor yet.
-    fn unanchored(branch: Branch<'state_lf, 'filter_config>) -> Self {
-        Self {
-            branch,
-            anchor: None,
-        }
+    /// `branch`, with no path yet.
+    fn new(branch: Branch<'state_lf, 'filter_config>) -> Self {
+        Self { branch, path: None }
     }
+}
+
+/// Where the session resolves the observer state at the ends of a window:
+/// the observer of the visit being processed.
+struct PrefilterObserver<'a, 'o> {
+    obs_dataset: &'a ObsDataset,
+    kalman_context: &'a KalmanContext,
+    representative_obs: &'o Observation,
+}
+
+impl PrefilterObserver<'_, '_> {
+    /// Observer heliocentric position and velocity at `epoch`, `None` when
+    /// unresolved (the branches then fall back to a straight line, see
+    /// [`prefilter_path`]).
+    fn at(&self, epoch: f64) -> Option<(Vector3<f64>, Vector3<f64>)> {
+        resolve_observer_state(
+            self.obs_dataset,
+            self.kalman_context,
+            self.representative_obs,
+            epoch,
+        )
+        .ok()
+    }
+}
+
+/// Observer state at both ends of the current pre-filter window.
+#[derive(Debug, Clone, Copy, Default)]
+struct WindowObservers {
+    at_start: Option<(Vector3<f64>, Vector3<f64>)>,
+    at_end: Option<(Vector3<f64>, Vector3<f64>)>,
 }
 
 impl PrunableBranch for LiveBranch<'_, '_> {
@@ -788,6 +970,47 @@ impl PrunableBranch for LiveBranch<'_, '_> {
     fn open_scan_window(&mut self, current_step: usize) {
         self.branch.open_scan_window(current_step);
     }
+}
+
+/// What the pre-filter of each slot of `which` may consult over `window`, in
+/// the order of `which`: the union over the slot's branches of their
+/// [`path_coverage`]. Computed in parallel.
+fn slot_coverages(
+    slots: &LineageSlots<LiveBranch<'_, '_>>,
+    which: &[usize],
+    window: Window,
+    params: &NightAdvanceParams,
+    binner: &HealpixBinner,
+) -> Vec<Coverage> {
+    let slots = slots.slots();
+    which
+        .par_iter()
+        .map(|&index| slot_coverage(&slots[index], window, params, binner))
+        .collect()
+}
+
+/// What the pre-filter of one lineage may consult over `window`: the union
+/// of its branches' coverages.
+fn slot_coverage(
+    slot: &LineageSlot<LiveBranch<'_, '_>>,
+    window: Window,
+    params: &NightAdvanceParams,
+    binner: &HealpixBinner,
+) -> Coverage {
+    slot.members()
+        .iter()
+        .map(|live| {
+            let path = live.path.as_ref().expect("every indexed branch has a path");
+            path_coverage(
+                path,
+                window,
+                params.quick_reject_radius_rad,
+                params.prefilter_wide_radius_rad,
+                binner,
+            )
+        })
+        .reduce(Coverage::union)
+        .expect("a slot is never empty")
 }
 
 /// What one live branch did at one visit when it passed the pre-filter and

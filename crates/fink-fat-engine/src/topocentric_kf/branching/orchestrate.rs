@@ -33,14 +33,15 @@
 //! Naively calling `predict_to` (a two-body Kepler solve) for *every*
 //! lineage at *every* visit is
 //! O(lineages × visits) — infeasible at LSST scale (potentially 10⁵–10⁶
-//! lineages × ~10³ visits/night). This module gates that cost with a cheap,
-//! no-Kepler-solve pre-filter (linear extrapolation from the filter's own
-//! stored angular position/rate, checked against the visit's alert index)
-//! before paying for the real propagation.
+//! lineages × ~10³ visits/night). This module gates that cost with a cheap
+//! pre-filter: each branch is followed along a [`PrefilterPath`] predicted
+//! twice per window ([`prefilter_path`]), checked against the visit's alert
+//! index ([`lineage_might_be_in_visit`]) before paying for the real
+//! propagation. See [`prefilter`](super::prefilter).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nalgebra::Vector3;
+use nalgebra::{Matrix2, Vector2, Vector3};
 use outfit::OutfitError;
 use photom::{
     coordinates::equatorial::EquCoord,
@@ -51,7 +52,6 @@ use crate::{
     engine_config::{kalman_context::KalmanContext, night_advance_params::NightAdvanceParams},
     sky_index::{
         bucket::BucketIndex, clutter_density::local_clutter_density, healpix_binner::HealpixBinner,
-        spatial_binner::SpatialBinner,
     },
     topocentric_kf::{
         branching::{
@@ -60,10 +60,12 @@ use crate::{
             candidate_search::find_candidates,
             detection_probability::detection_probability,
             llr_score::{null_branch_llr_delta, observation_llr_delta, photometric_llr_delta},
+            prefilter::{PrefilterPath, SkyKnot, Window, might_be_in_visit},
             visit::Visit,
         },
+        lineage_filter::LineageFilter,
         observer_state::get_observer,
-        single_kalman::update::wrap_angle,
+        single_kalman::KFState,
     },
 };
 
@@ -92,6 +94,24 @@ pub enum OrchestrateEvent {
     NightPruningSummary {
         n_branches_before_n_scan: usize,
         n_branches_after: usize,
+    },
+    /// The pre-filter's lineage index was built over a new window (see
+    /// [`prefilter`](super::prefilter)).
+    PrefilterIndexBuilt {
+        window_start: f64,
+        n_lineages: usize,
+        /// Lineages a candidate at every visit (too fast or not finite to
+        /// index).
+        n_wide: usize,
+    },
+    /// What the pre-filter's lineage index saved over one night: the
+    /// pre-filter ran `n_lineages_tested` times, instead of once per live
+    /// lineage per visit (`n_lineage_visits`).
+    PrefilterNightSummary {
+        n_visits: usize,
+        n_index_builds: usize,
+        n_lineages_tested: usize,
+        n_lineage_visits: usize,
     },
 }
 
@@ -128,6 +148,22 @@ impl OrchestrateEvent {
             } => tracing::debug!(
                 target: OrchestrateEvent::TARGET, n_branches_before_n_scan, n_branches_after, "N-scan pruning summary"
             ),
+            PrefilterIndexBuilt {
+                window_start,
+                n_lineages,
+                n_wide,
+            } => tracing::debug!(
+                target: OrchestrateEvent::TARGET, window_start, n_lineages, n_wide, "Pre-filter lineage index built"
+            ),
+            PrefilterNightSummary {
+                n_visits,
+                n_index_builds,
+                n_lineages_tested,
+                n_lineage_visits,
+            } => tracing::info!(
+                target: OrchestrateEvent::TARGET, n_visits, n_index_builds, n_lineages_tested, n_lineage_visits,
+                "Pre-filter summary"
+            ),
         }
     }
 
@@ -150,104 +186,12 @@ pub struct GateRecord {
     pub gated_obs_ids: Vec<ObsId>,
 }
 
-/// A branch's angular position/rate, freshly propagated to this night's
-/// reference epoch, used as the origin of the coarse pre-filter's linear
-/// extrapolation.
-///
-/// # Why this exists
-///
-/// [`lineage_might_be_in_visit`] extrapolates in a straight line, while the
-/// real dynamics is a two-body solve: its error grows as `½·α̈·dt²` against
-/// an acceptance radius that does **not** grow with `dt`. A branch that
-/// fails the pre-filter is carried over without propagation, so its filter
-/// epoch does not advance and `dt` keeps growing on every consecutive miss —
-/// a positive feedback loop.
-///
-/// Measured on a full ZTF-cadence run, the observations lost to the
-/// pre-filter sat a median of **45 arcsec** from where a correct two-body
-/// propagation put them (0.034 of the search-region radius) — comfortably
-/// inside any sane radius — after a median of **22.8 days** without a real
-/// update. The prediction was not the problem; extrapolating it linearly
-/// over three weeks was. Widening the radius is the wrong lever: it cannot
-/// catch a `dt²` error without becoming so large that every lineage passes,
-/// which is what makes the pre-filter's cost explode.
-///
-/// So instead of widening the radius, keep the origin fresh: propagate the
-/// filter **once per night per branch** and extrapolate from there.
-/// Within a night `dt < ~0.35 day`, where the linear model is excellent.
-///
-/// Cost: one Kepler solve per stale branch per night, against one
-/// [`predict_to`](crate::topocentric_kf::lineage_filter::LineageFilter::predict_to) per branch per *passing
-/// visit*.
-#[derive(Debug, Clone, Copy)]
-pub struct PrefilterAnchor {
-    /// Epoch this anchor was propagated to (MJD TT).
-    pub epoch: f64,
-    /// Right ascension at `epoch` (rad).
-    pub ra: f64,
-    /// Declination at `epoch` (rad).
-    pub dec: f64,
-    /// dRA/dt (rad/day, **not** `cos(dec)`-reduced — see `KFState`'s
-    /// state-vector doc).
-    pub ra_dot: f64,
-    /// dDec/dt (rad/day).
-    pub dec_dot: f64,
-}
-
-impl PrefilterAnchor {
-    /// Age (days) below which a branch's stored angular state is considered
-    /// a good enough origin, so no anchor is built.
-    ///
-    /// A night spans ~8h, so anything updated during the previous night is
-    /// already inside this window. The linear model's error over a day is
-    /// orders of magnitude below the ~13.7 arcmin HEALPix cell the pre-filter
-    /// resolves at; it only becomes a problem over the multi-week gaps
-    /// documented on this type.
-    pub const FRESH_ENOUGH_DAYS: f64 = 1.0;
-
-    /// Propagate `branch`'s filter to `epoch` — one Kepler solve.
-    ///
-    /// `None` if the filter fails to propagate; callers then fall back to the
-    /// branch's stored state.
-    ///
-    /// Also `None` — **without** paying the Kepler solve — when the branch's
-    /// filter is already within [`Self::FRESH_ENOUGH_DAYS`] of `epoch`: over
-    /// such a short span the stored angular rates extrapolate the position to
-    /// far better than one HEALPix cell, so re-anchoring would buy nothing.
-    /// In production most branches were updated the previous night and take
-    /// this path, which is what keeps the anchor essentially free; the ones
-    /// that pay for it are exactly the stale branches it exists to rescue.
-    ///
-    /// Shared by the engine and by `fink-fat-eval`'s `mot_analysis`, which
-    /// must reproduce the production pre-filter exactly for its
-    /// `no_prefilt%` column to keep measuring the engine.
-    pub fn for_branch(
-        branch: &Branch<'_, '_>,
-        epoch: f64,
-        r_obs: Vector3<f64>,
-        v_obs: Vector3<f64>,
-    ) -> Option<Self> {
-        let kf = branch.filter.kf();
-        if (epoch - kf.epoch).abs() <= Self::FRESH_ENOUGH_DAYS {
-            return None;
-        }
-        let kf = kf.predict(epoch, r_obs, v_obs).ok()?;
-        Some(Self {
-            epoch: kf.epoch,
-            ra: kf.state[0],
-            dec: kf.state[1],
-            ra_dot: kf.state[2],
-            dec_dot: kf.state[3],
-        })
-    }
-}
-
 /// Resolve the observer's heliocentric state at `epoch`.
 ///
 /// `representative_obs` is only used to identify *which* observer
 /// (site/instrument) took this visit — any observation in the visit works,
 /// they share one exposure.
-pub(super) fn resolve_observer_state(
+pub fn resolve_observer_state(
     obs_dataset: &ObsDataset,
     kalman_context: &KalmanContext,
     representative_obs: &Observation,
@@ -260,84 +204,125 @@ pub(super) fn resolve_observer_state(
     Ok((helio_state.helio_cart_pos, helio_state.helio_cart_vel))
 }
 
-/// Cheap rejection test: does a linear extrapolation of `lineage`'s last
-/// known sky position land near any alert in `visit`?
+/// A filter's knot at its own epoch, from its stored state: no propagation.
 ///
-/// No two-body solve — just arithmetic on an angular position/rate, plus a
-/// HEALPix neighbor lookup against `visit_bucket_index` (already built for
-/// this visit, reused here, not rebuilt).
+/// Exact for a branch spawned at the visit being processed, whose filter
+/// sits at that visit's epoch.
+pub fn stored_knot(filter: &LineageFilter, params: &NightAdvanceParams) -> SkyKnot {
+    knot_of(filter.kf(), filter, params)
+}
+
+/// A filter's knot at `epoch`: the filter predicted there — two-body motion,
+/// covariance included, the same prediction the gate makes — and the radius
+/// of the search region it would search.
 ///
-/// `false` means "definitely nothing nearby, skip the real propagation
-/// this visit"; `true` still requires `spawn_branches_for_lineage`'s real
-/// (Mahalanobis-gated) check — this is a coarse filter, not a replacement
-/// for it.
+/// # Returns
+/// `None` when the prediction fails.
+pub fn predicted_knot(
+    filter: &LineageFilter,
+    epoch: f64,
+    r_obs: Vector3<f64>,
+    v_obs: Vector3<f64>,
+    params: &NightAdvanceParams,
+) -> Option<SkyKnot> {
+    let predicted = filter.kf().predict(epoch, r_obs, v_obs).ok()?;
+    Some(knot_of(&predicted, filter, params))
+}
+
+/// The knot of state `kf` of `filter`: its angular position and rates, and
+/// the radius of its search region
+/// ([`LineageFilter::search_region`](crate::topocentric_kf::lineage_filter::LineageFilter::search_region),
+/// same covariance, χ² size and radius strategy).
+fn knot_of(kf: &KFState, filter: &LineageFilter, params: &NightAdvanceParams) -> SkyKnot {
+    let innovation = kf.sky_covariance() + Matrix2::from_diagonal(&Vector2::from(params.obs_noise));
+    SkyKnot {
+        epoch: kf.epoch,
+        ra: kf.state[0],
+        dec: kf.state[1],
+        ra_dot: kf.state[2],
+        dec_dot: kf.state[3],
+        gate_radius: params
+            .radius_strategy
+            .radius(&innovation, filter.config().search_region_chi2),
+    }
+}
+
+/// The path the pre-filter follows `branch` along over `window` (see
+/// [`prefilter`](super::prefilter)): the Hermite curve between its knot at
+/// the start of the window and its knot at the end.
 ///
-/// # Where the extrapolation starts from
+/// The start knot is
+/// * the branch's stored state when its filter is already inside the
+///   window (spawned at one of its visits): no propagation;
+/// * otherwise `start_knot` when it is at the window's start (the end knot
+///   of the previous window, carried over), or a fresh prediction.
 ///
-/// `anchor` is this branch's filter propagated to the night's
-/// reference epoch (see [`PrefilterAnchor`] for why that matters — in short,
-/// the linear model's error grows as `dt²` and used to be extrapolated over
-/// weeks). When it is `None` — a branch spawned during this night, whose own
-/// filter is already at a visit epoch of this night, or one whose filter
-/// failed to propagate — the branch's own stored state is used
-/// instead, which is the historical behavior.
+/// Falls back to a straight line through whichever knot exists, and to the
+/// stored state when no prediction succeeds.
 ///
-/// # The radius is quantized to whole cells — and must stay that way
+/// # Arguments
+/// * `branch` – The branch to follow.
+/// * `window` – The pre-filter's current window.
+/// * `start_knot` – A knot already computed for this branch, reused when
+///   it is at `window.start`.
+/// * `observer_at_start`, `observer_at_end` – Observer heliocentric
+///   position and velocity at the window's ends, `None` when unresolved.
+/// * `params` – Search-region parameters (`obs_noise`, `radius_strategy`).
+pub fn prefilter_path(
+    branch: &Branch,
+    window: Window,
+    start_knot: Option<SkyKnot>,
+    observer_at_start: Option<(Vector3<f64>, Vector3<f64>)>,
+    observer_at_end: Option<(Vector3<f64>, Vector3<f64>)>,
+    params: &NightAdvanceParams,
+) -> PrefilterPath {
+    let filter = &branch.filter;
+    let from = if filter.kf().epoch >= window.start {
+        Some(stored_knot(filter, params))
+    } else {
+        start_knot
+            .filter(|knot| knot.epoch == window.start)
+            .or_else(|| {
+                let (r_obs, v_obs) = observer_at_start?;
+                predicted_knot(filter, window.start, r_obs, v_obs, params)
+            })
+    };
+    let to = observer_at_end
+        .and_then(|(r_obs, v_obs)| predicted_knot(filter, window.end, r_obs, v_obs, params));
+    match (from, to) {
+        (Some(from), Some(to)) => PrefilterPath::between(from, to),
+        (Some(knot), None) | (None, Some(knot)) => PrefilterPath::linear(knot),
+        (None, None) => PrefilterPath::linear(stored_knot(filter, params)),
+    }
+}
+
+/// Cheap rejection test: does `lineage`, followed along `path`, land near
+/// any alert in `visit`?
 ///
-/// [`HealpixBinner::neighbors`](crate::sky_index::healpix_binner::HealpixBinner)
-/// returns whole cells and **ignores the radius entirely** when it is smaller
-/// than one cell (at `healpix_depth: 8` that is ~13.7 arcmin): it hands back a
-/// fixed 3×3 block, an effective radius of ~20 arcmin, whatever
-/// `quick_reject_radius_rad` says. Configuring anything below the cell radius
-/// therefore has no effect here.
+/// The test of [`might_be_in_visit`] with the visit's alert index: see there
+/// for what it does and why its radius is quantized to whole cells. `false`
+/// means "definitely nothing nearby, skip the real propagation this visit".
 ///
-/// **Do not "fix" this by measuring the real angular separation to the alerts
-/// in those cells.** That was tried and reverted: it turns an `O(1)`
-/// short-circuiting hash lookup into a scan of every alert in nine cells, each
-/// costing a Vincenty
-/// [`angular_separation`](photom::coordinates::equatorial::EquCoord::angular_separation)
-/// (three `sin_cos`, a `hypot`, an `atan2`). Worse, with a radius tighter than
-/// the cell block the test almost always fails, so `any` never short-circuits
-/// and the full scan runs every time — in the hottest loop of the engine (once
-/// per branch per visit; once per *trajectory* per night per visit in
-/// `mot_analysis`). Measured: `mot_analysis` went from ~6 minutes to over 36.
-///
-/// The radius was never the binding constraint anyway — the observations this
-/// filter used to lose sat a median of 45 arcsec from a correct propagation.
-/// Staleness of the extrapolation origin was the real defect, and that is what
-/// [`PrefilterAnchor`] fixes. If sub-cell selectivity is ever genuinely
-/// wanted, a flat-sky squared distance (`dx = Δra·cos δ`, `dy = Δδ`) is ~4
-/// flops instead of eight transcendentals — but it is still `O(alerts)` where
-/// this is `O(1)`, so it needs a measurement first.
+/// # Arguments
+/// * `path` – The lineage's path over the current window (see
+///   [`prefilter_path`]).
+/// * `visit`, `visit_bucket_index` – The visit and its alert index.
+/// * `params` – Reads `quick_reject_radius_rad`.
+/// * `spatial_binner` – Binner of the alert index.
 pub fn lineage_might_be_in_visit(
-    lineage: &Branch,
-    anchor: Option<&PrefilterAnchor>,
+    path: &PrefilterPath,
     visit: &Visit,
     visit_bucket_index: &BucketIndex<&Observation>,
     params: &NightAdvanceParams,
     spatial_binner: &HealpixBinner,
 ) -> bool {
-    // Prefer the freshly propagated anchor; fall back to the filter's own
-    // stored angular state (`state[0..=3]`).
-    let (epoch, ra, dec, ra_dot, dec_dot) = match anchor {
-        Some(a) => (a.epoch, a.ra, a.dec, a.ra_dot, a.dec_dot),
-        None => {
-            let kf = lineage.filter.kf();
-            (kf.epoch, kf.state[0], kf.state[1], kf.state[2], kf.state[3])
-        }
-    };
-
-    let dt = visit.epoch - epoch;
-    let predicted_ra = wrap_angle(ra + ra_dot * dt);
-    let predicted_dec = dec + dec_dot * dt;
-    let predicted_coord = EquCoord::new(predicted_ra, 0.0, predicted_dec, 0.0);
-
-    let predicted_key = spatial_binner.key_for(&predicted_coord);
-
-    spatial_binner
-        .neighbors(predicted_key, params.quick_reject_radius_rad)
-        .into_iter()
-        .any(|space_key| visit_bucket_index.buckets.contains_key(&space_key))
+    might_be_in_visit(
+        path,
+        visit.epoch,
+        params.quick_reject_radius_rad,
+        spatial_binner,
+        |cell| visit_bucket_index.buckets.contains_key(&cell),
+    )
 }
 
 /// Propagate one lineage's filter once (to this visit's epoch), search its

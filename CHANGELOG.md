@@ -109,15 +109,42 @@ and uses [Semantic Versioning](https://semver.org/).
   are held lineage by lineage (`branching::lineage_slots`). A visit rewrites
   only the lineages that branched instead of moving and regrouping the whole
   live set, and the end-of-night N-scan and stale purge run lineage by
-  lineage, in parallel. The pre-filter anchor is stored with its branch
-  instead of in a map by `branch_id`. Results are unchanged.
+  lineage, in parallel. Each branch's pre-filter path is stored with it.
+- **Pre-filter predicted, not extrapolated** (`branching::prefilter`, new):
+  the night is cut into windows of `advance_params.prefilter_window_days`
+  (default 1 h). When a window opens, each branch's filter is predicted
+  (two-body, covariance included) at its end, and its sky position between
+  that knot and the previous one follows a cubic Hermite curve. The test
+  reaches the branch's whole search region instead of a fixed block of
+  cells. It replaces a straight-line extrapolation from the filter's last
+  update, which lost observations a median of 45 arcsec away after a median
+  of 22.8 days without an update. More observations are linked: the results
+  change.
+- **Pre-filter index**: a visit no longer runs the pre-filter on every live
+  lineage. A `NightLineageIndex` maps each HEALPix cell to the lineages
+  whose path may reach it during the window; it returns every lineage the
+  test could let through, so the index alone changes no result, and the
+  night's time no longer grows with the dormant lineages. A lineage whose
+  search region exceeds `advance_params.prefilter_wide_radius_rad` (default
+  1°) is tested at every visit. `VisitOutcome::n_lineages_tested` and a
+  per-night `Pre-filter summary` log line report it.
 - **Pruning rules for one lineage** (`branching::pruning`):
   `cap_one_lineage`, `n_scan_one_lineage` and `purge_one_lineage`, shared by
   the whole-collection passes. The cap and N-scan rules are generic over the
   new `PrunableBranch` trait, so they are tested on plain values.
 - **API**: `NightSession::branches()` is replaced by
-  `NightSession::n_branches()` and `NightSession::n_lineages()`;
-  `orchestrate::compute_prefilter_anchors` is removed.
+  `NightSession::n_branches()` and `NightSession::n_lineages()`.
+  `orchestrate::PrefilterAnchor` and `orchestrate::compute_prefilter_anchors`
+  are removed; `orchestrate::lineage_might_be_in_visit` takes a
+  `prefilter::PrefilterPath`, built by `orchestrate::prefilter_path` from
+  knots given by `orchestrate::stored_knot` and `orchestrate::predicted_knot`.
+  `orchestrate::resolve_observer_state` is public. New
+  `HealpixBinner::cone_cells_into` and `HealpixBinner::local_cell_radius`.
+- **HEALPix cone searches** (`HealpixBinner`): a cone whose edge crosses
+  the latitude where HEALPix cells are square (~22.9°) is recentered on it
+  and widened by the shift before reaching cdshealpix, whose 0.7.3 release
+  rejects such a cone in debug builds. The cells returned still cover the
+  requested cone.
 - **Discovery of new lineages**: the leftovers of a night go through the new
   seeding; a lineage starts only from a three-night chain with a good orbit,
   no longer from every intra-night pair with a grid of `(ρ, ρ̇)` hypotheses.

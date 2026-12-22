@@ -100,6 +100,40 @@ impl HealpixBinner {
     pub fn nside(&self) -> u64 {
         chpx::nside(self.depth) as u64
     }
+
+    /// Radius of cell `key`: the largest distance from its center to one of
+    /// its vertices (rad). Varies a little with latitude around
+    /// [`SpatialBinner::cell_radius`]; it is the threshold
+    /// [`SpatialBinner::neighbors_into`] compares a radius with.
+    pub fn local_cell_radius(&self, key: SpatialKey) -> Radians {
+        let (lon, lat) = self.layer.center(key.0);
+        chpx::largest_center_to_vertex_distance(self.depth, lon, lat)
+    }
+
+    /// Append to `out` every cell overlapping the cone of radius `radius`
+    /// centered on `(ra, dec)`, possibly with a few cells near it that do not
+    /// overlap it (`cone_coverage_approx`): the result is a **superset** of
+    /// the overlapped cells, never a subset.
+    ///
+    /// `dec` is clamped to `[-π/2, π/2]` and `ra` taken modulo `2π`, as
+    /// [`SpatialBinner::key_for`] does.
+    ///
+    /// # Arguments
+    /// * `ra`, `dec` – Cone center (rad).
+    /// * `radius` – Cone radius (rad), strictly positive.
+    /// * `out` – Receives the cells; not cleared.
+    pub fn cone_cells_into(
+        &self,
+        ra: Radians,
+        dec: Radians,
+        radius: Radians,
+        out: &mut Vec<SpatialKey>,
+    ) {
+        let lon = ra.rem_euclid(std::f64::consts::TAU);
+        let lat = dec.clamp(-FRAC_PI_2, FRAC_PI_2);
+        let hashes = cone_coverage(self.depth, lon, lat, radius);
+        out.extend(hashes.iter().copied().map(SpatialKey));
+    }
 }
 
 impl SpatialBinner for HealpixBinner {
@@ -150,8 +184,7 @@ impl SpatialBinner for HealpixBinner {
             });
         } else {
             // Cone mode: may return many pixels.
-            let hashes =
-                nested::cone_coverage_approx_flat(self.depth, lon_center, lat_center, ang_radius);
+            let hashes = cone_coverage(self.depth, lon_center, lat_center, ang_radius);
 
             // If `hashes` supports iter/len, this is allocation-free here.
             out.reserve(hashes.len());
@@ -191,7 +224,7 @@ impl SpatialBinner for HealpixBinner {
             out.extend(buf.into_iter().map(SpatialKey));
             out
         } else {
-            let hashes = nested::cone_coverage_approx_flat(self.depth, lon_c, lat_c, ang_radius);
+            let hashes = cone_coverage(self.depth, lon_c, lat_c, ang_radius);
             hashes.into_vec().into_iter().map(SpatialKey).collect()
         }
     }
@@ -211,6 +244,39 @@ impl SpatialBinner for HealpixBinner {
     #[inline]
     fn cell_radius(&self) -> Radians {
         self.cell_radius
+    }
+}
+
+/// `nested::cone_coverage_approx_flat`, on a cone that cdshealpix accepts.
+///
+/// The cells returned overlap a cone **containing** the requested one, so
+/// they still hold every cell the requested cone overlaps.
+fn cone_coverage(depth: u8, lon: f64, lat: f64, radius: Radians) -> Box<[u64]> {
+    let (lat, radius) = clear_of_square_cell_latitude(lat, radius);
+    nested::cone_coverage_approx_flat(depth, lon, lat, radius)
+}
+
+/// Move a cone whose edge crosses `cdshealpix::LAT_OF_SQUARE_CELL` (~22.9°)
+/// so that its center lies on it, and widen it by the shift.
+///
+/// cdshealpix 0.7.3 bounds the cell size over such a cone by asserting,
+/// in debug builds only, that its center lies both poleward and
+/// equatorward of that latitude: only a center exactly on it passes. The
+/// cone centered there, widened by its distance `d` to the requested
+/// center, contains the requested cone (a point within `radius` of the
+/// requested center is within `radius + d` of the new one), so the
+/// coverage stays a superset. The shift is below `radius`: the cone at most
+/// doubles, and only within `radius` of that latitude.
+///
+/// Returns the latitude and radius to hand to cdshealpix, unchanged for a
+/// cone that does not cross that latitude.
+fn clear_of_square_cell_latitude(lat: f64, radius: Radians) -> (f64, Radians) {
+    let boundary = chpx::LAT_OF_SQUARE_CELL;
+    let lat_abs = lat.abs();
+    if lat_abs - radius < boundary && boundary < lat_abs + radius {
+        (boundary.copysign(lat), radius + (lat_abs - boundary).abs())
+    } else {
+        (lat, radius)
     }
 }
 
@@ -648,6 +714,47 @@ mod healpix_binner_tests {
             let r_cone = 4.0 * r_local;
             b.neighbors_into(key, r_cone, &mut out);
             assert_eq!(out.capacity(), cap_before);
+        }
+    }
+
+    #[test]
+    fn a_cone_crossing_the_square_cell_latitude_is_recentered_on_it() {
+        let boundary = chpx::LAT_OF_SQUARE_CELL;
+        let (lat, radius) = clear_of_square_cell_latitude(boundary + 4e-4, 2e-3);
+        assert_eq!(lat, boundary);
+        assert!((radius - 2.4e-3).abs() < 1e-15);
+        let (lat, radius) = clear_of_square_cell_latitude(-boundary + 1e-3, 2e-3);
+        assert_eq!(lat, -boundary);
+        assert!((radius - 3e-3).abs() < 1e-15);
+        assert_eq!(clear_of_square_cell_latitude(0.2, 2e-3), (0.2, 2e-3));
+        assert_eq!(clear_of_square_cell_latitude(-0.6, 2e-3), (-0.6, 2e-3));
+    }
+
+    /// The failing case proptest found in the pre-filter: a cone just
+    /// poleward of the square-cell latitude made cdshealpix panic.
+    #[test]
+    fn a_cone_just_poleward_of_the_square_cell_latitude_does_not_panic() {
+        let binner = HealpixBinner::new(8);
+        let mut out = Vec::new();
+        binner.cone_cells_into(
+            0.0,
+            0.399_761_609_850_157_7,
+            binner.cell_radius() * 0.5,
+            &mut out,
+        );
+        assert!(!out.is_empty());
+    }
+
+    proptest::proptest! {
+        /// The recentered cone contains the requested one.
+        #[test]
+        fn the_recentered_cone_contains_the_requested_one(
+            lat in -FRAC_PI_2..FRAC_PI_2,
+            radius in 1e-6f64..0.05,
+        ) {
+            let (new_lat, new_radius) = clear_of_square_cell_latitude(lat, radius);
+            proptest::prop_assert!((new_lat - lat).abs() + radius <= new_radius + 1e-15);
+            proptest::prop_assert!(new_radius < 2.0 * radius + 1e-15);
         }
     }
 }

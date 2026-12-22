@@ -31,7 +31,7 @@
 //!
 //! The container is generic over its members so it can be tested on plain
 //! values; the [`NightSession`](super::NightSession) stores branches with
-//! their pre-filter anchor.
+//! their pre-filter path.
 
 use rayon::prelude::*;
 

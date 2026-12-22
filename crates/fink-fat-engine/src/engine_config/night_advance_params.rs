@@ -10,7 +10,8 @@
 //! 1. Group raw alerts into [`crate::topocentric_kf::branching::visit::Visit`]s
 //!    (`visit_epoch_tolerance_days`).
 //! 2. Cheaply pre-filter which lineages are even worth propagating this
-//!    visit (`quick_reject_radius_rad`).
+//!    visit (`quick_reject_radius_rad`), through an index of the lineages
+//!    rebuilt every `prefilter_window_days`.
 //! 3. Build a search region for surviving lineages and look up candidate
 //!    observations in it (`obs_noise`, `radius_strategy`,
 //!    `likelihood_threshold`), then refine the surviving candidates with an
@@ -132,17 +133,82 @@ pub struct NightAdvanceParams {
     /// Historically the extrapolation started from the branch's own filter
     /// epoch, which could be weeks stale, so its `dt²` error dwarfed any
     /// sane radius and widening this value was the only (bad) remedy. The
-    /// origin is now re-anchored once per night
-    /// ([`PrefilterAnchor`](crate::topocentric_kf::branching::orchestrate::PrefilterAnchor)),
-    /// keeping `dt` under one night. Set this to cover the residual
-    /// intra-night extrapolation error plus astrometric scatter, not
-    /// multi-week drift.
+    /// pre-filter now follows each branch along a path predicted at both ends
+    /// of a short window, and widens its test to the branch's own search
+    /// region (see [`prefilter`](crate::topocentric_kf::branching::prefilter)).
+    /// This radius is only the floor of that test, and the whole test when a
+    /// branch's search region is unknown.
     ///
     /// Serialization
     /// -------------
     /// Parsed with [`de_angle_rad`].
     #[serde(deserialize_with = "de_angle_rad")]
     pub quick_reject_radius_rad: f64,
+
+    /// Length of the time window the pre-filter's lineage index covers (see
+    /// [`prefilter`](crate::topocentric_kf::branching::prefilter)).
+    ///
+    /// Units
+    /// -----
+    /// - Canonical: **days**.
+    ///
+    /// YAML forms
+    /// ---------
+    /// - numeric (already in days): `0.041667`
+    /// - string with units: `"1 h"`, `"45 min"`
+    ///
+    /// Context
+    /// -------
+    /// Each live branch is predicted (two-body, covariance included) at both
+    /// ends of the window and followed between them along a cubic Hermite
+    /// curve; the index maps each sky cell to the lineages whose pre-filter
+    /// may consult it during the window, so a visit only tests the lineages
+    /// near its alerts. Both are rebuilt at the first visit falling outside
+    /// the current window — one prediction per branch, the start knot being
+    /// the previous window's end knot.
+    ///
+    /// - shorter: more rebuilds (predictions) per night;
+    /// - longer: fast lineages cover more cells, so more lineages are tested
+    ///   at each visit for nothing, and the Hermite curve drifts further
+    ///   from the two-body motion between its knots.
+    ///
+    /// One hour keeps a night (~8 h) to about eight rebuilds, with an
+    /// interpolation error far below an arcsecond.
+    ///
+    /// Serialization
+    /// -------------
+    /// Parsed with [`de_time_days`].
+    #[serde(deserialize_with = "de_time_days")]
+    pub prefilter_window_days: f64,
+
+    /// Search-region radius beyond which a lineage is tested by the
+    /// pre-filter at **every** visit instead of being indexed by sky cell
+    /// (see [`prefilter`](crate::topocentric_kf::branching::prefilter)).
+    ///
+    /// Units
+    /// -----
+    /// - Canonical: **radians**.
+    ///
+    /// YAML forms
+    /// ---------
+    /// - numeric (already in rad): `0.01745`
+    /// - string with units: `"1 deg"`, `"60 arcmin"`
+    ///
+    /// Context
+    /// -------
+    /// The pre-filter lets a lineage through whenever an alert falls in its
+    /// search region, so a very uncertain lineage (young, or long
+    /// unobserved) would be registered under a large disk of cells. Above
+    /// this radius it is simply a candidate at every visit, which is
+    /// cheaper. It changes only the speed, never which lineages pass: with
+    /// the default `radius_strategy` (clamped at 30 arcmin) no lineage
+    /// reaches the default 1 degree.
+    ///
+    /// Serialization
+    /// -------------
+    /// Parsed with [`de_angle_rad`].
+    #[serde(deserialize_with = "de_angle_rad")]
+    pub prefilter_wide_radius_rad: f64,
 
     /// **A priori** diagonal astrometric noise `[σ_RA², σ_Dec²]`, added to
     /// the lineage filter's predicted sky covariance solely to size the
@@ -469,6 +535,8 @@ impl Default for NightAdvanceParams {
         Self {
             visit_epoch_tolerance_days: 1.0 / 86_400.0,
             quick_reject_radius_rad: 1e-3,
+            prefilter_window_days: 1.0 / 24.0,
+            prefilter_wide_radius_rad: 1.0_f64.to_radians(),
             obs_noise: [2.35e-13, 2.35e-13],
             radius_strategy: RadiusStrategy::Clamped {
                 max_arcsec: 30. * 60., // 30 arcminutes
@@ -511,6 +579,20 @@ impl Validate for NightAdvanceParams {
             "quick_reject_radius_rad",
             self.quick_reject_radius_rad,
             "set quick_reject_radius_rad to a strictly positive angle, e.g. \"3.4 arcmin\" or 1e-3 (rad)",
+        ) {
+            errors.push(e);
+        }
+        if let Some(e) = check_finite_positive(
+            "prefilter_window_days",
+            self.prefilter_window_days,
+            "set prefilter_window_days to a strictly positive duration, e.g. \"1 h\"",
+        ) {
+            errors.push(e);
+        }
+        if let Some(e) = check_finite_positive(
+            "prefilter_wide_radius_rad",
+            self.prefilter_wide_radius_rad,
+            "set prefilter_wide_radius_rad to a strictly positive angle, e.g. \"1 deg\"",
         ) {
             errors.push(e);
         }

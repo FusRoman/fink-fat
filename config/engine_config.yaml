@@ -66,6 +66,12 @@ advance_params:
     - 2.35e-13
     - 2.35e-13
   photometric_sigma_mag: 0.35
+  # Time span of the pre-filter's lineage index and of the predicted path
+  # each lineage is followed along, rebuilt when a visit falls outside it.
+  prefilter_window_days: "1 h"
+  # A lineage whose search region is wider than this is tested at every visit
+  # instead of being indexed by sky cell. Changes only the speed.
+  prefilter_wide_radius_rad: "1 deg"
   quick_reject_radius_rad: "5 arcmin"
   radius_strategy:
     Clamped:

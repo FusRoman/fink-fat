@@ -227,8 +227,8 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
         else {
             return Ok(VisitOutcome {
                 observer_resolved: true,
-                n_lineages_gated: 0,
                 n_branches: self.session.n_branches(),
+                ..VisitOutcome::default()
             });
         };
         let visit = Visit {

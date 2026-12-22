@@ -36,7 +36,8 @@ use fink_fat_engine::{
         branching::{
             Branch,
             candidate_search::find_candidates,
-            orchestrate::{PrefilterAnchor, lineage_might_be_in_visit},
+            orchestrate::{lineage_might_be_in_visit, prefilter_path, resolve_observer_state},
+            prefilter::{PrefilterPath, Window},
             visit::{Visit, group_observations_into_visits},
         },
         lineage_filter::{
@@ -1258,30 +1259,21 @@ fn study_kalman_asteroid(
         let mut tmp_branch_visit = branch.clone();
         let mut visit_prefilter_passed = vec![false; night_data.visits.len()];
 
-        // Mirrors production's per-night anchor (see `PrefilterAnchor`): the
-        // coarse prefilter extrapolates from the filter propagated to this
-        // night's first resolvable visit, not from a possibly weeks-stale
-        // filter epoch. Computed once per night, exactly like
-        // `NightSession::advance_visit` does.
-        //
-        // The `find_map` short-circuits on the *geometry*, never on the
-        // anchor result: `for_branch` legitimately returns `None` for a
-        // branch that is already fresh, and letting that drive the search
-        // would re-scan every visit of the night — a per-visit geometry
-        // lookup for every fresh (trajectory, night) pair, which is exactly
-        // the cost this whole mechanism is supposed to avoid.
-        let anchored_branch_id = tmp_branch_visit.branch_id;
-        let prefilter_anchor = night_data
-            .visits
-            .iter()
-            .find_map(|pv| {
-                geometry_cache
-                    .get(obs_dataset, context, pv.visit.representative_obs)
-                    .map(|(r_obs, v_obs)| (pv.visit.epoch, r_obs, v_obs))
-            })
-            .and_then(|(epoch, r_obs, v_obs)| {
-                PrefilterAnchor::for_branch(&tmp_branch_visit, epoch, r_obs, v_obs)
-            });
+        // Mirrors production's pre-filter (see `prefilter`): the night is cut
+        // into windows of `prefilter_window_days` laid end to end from its
+        // first resolvable visit, and the branch is followed along the path
+        // predicted at both ends of the window holding the visit
+        // (`prefilter_path`). The path is predicted again when a visit opens
+        // a new window — carrying the previous end knot over, as production
+        // does — and when the branch is replaced by a freshly updated one.
+        let advance_params = &engine_config.advance_params;
+        let window_origin = night_data.visits.iter().find_map(|pv| {
+            geometry_cache
+                .get(obs_dataset, context, pv.visit.representative_obs)
+                .map(|_| pv.visit.epoch)
+        });
+        let mut prefilter: Option<(Window, PrefilterPath)> = None;
+        let mut path_is_stale = false;
 
         // Each visit gets its own fresh `predict_to`, at *its own* epoch
         // (`pv.visit.epoch`) and observer geometry — never shared across
@@ -1295,20 +1287,41 @@ fn study_kalman_asteroid(
         // production's `NightSession::advance_visit`,
         // which predicts fresh per visit for the same reason.
         for (visit_index, pv) in night_data.visits.iter().enumerate() {
-            // The anchor belongs to the branch it was computed for; once
-            // `tmp_branch_visit` has been replaced by a freshly-updated
-            // branch its own filter epoch is already at a visit of this night,
-            // so it needs none — same rule as production, where only the
-            // incoming lineages are anchored.
-            let anchor = (tmp_branch_visit.branch_id == anchored_branch_id)
-                .then_some(prefilter_anchor.as_ref())
-                .flatten();
+            let Some(window_origin) = window_origin else {
+                continue;
+            };
+            let window = Window::on_grid(
+                window_origin,
+                advance_params.prefilter_window_days,
+                pv.visit.epoch,
+            );
+            let observer_at = |epoch| {
+                resolve_observer_state(obs_dataset, context, pv.visit.representative_obs, epoch)
+                    .ok()
+            };
+            let carried = match &prefilter {
+                Some((current, _)) if *current == window && !path_is_stale => None,
+                Some((_, path)) if !path_is_stale => Some(path.end_knot()),
+                _ => Some(None),
+            };
+            if let Some(carried) = carried {
+                let path = prefilter_path(
+                    &tmp_branch_visit,
+                    window,
+                    carried,
+                    observer_at(window.start),
+                    observer_at(window.end),
+                    advance_params,
+                );
+                prefilter = Some((window, path));
+                path_is_stale = false;
+            }
+            let (_, path) = prefilter.as_ref().expect("set just above");
             let lineage_in_visit = lineage_might_be_in_visit(
-                &tmp_branch_visit,
-                anchor,
+                path,
                 &pv.visit,
                 &pv.bucket_index,
-                &engine_config.advance_params,
+                advance_params,
                 spatial_binner,
             );
 
@@ -1437,6 +1450,7 @@ fn study_kalman_asteroid(
                             step,
                         ) {
                             tmp_branch_visit = new_branch;
+                            path_is_stale = true;
                         }
                     }
                 }

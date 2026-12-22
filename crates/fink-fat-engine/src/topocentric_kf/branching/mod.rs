@@ -24,7 +24,9 @@
 //! bookkeeping type, cross-branch pruning (§ [`pruning`]), grouping a night's
 //! observations into distinct exposure epochs (§ [`visit`] — LSST cadence
 //! means a night is hundreds of epochs, not one), the per-visit branch/
-//! score/prune step for *existing* lineages (§ [`orchestrate`]), seeding
+//! score/prune step for *existing* lineages (§ [`orchestrate`]), the coarse
+//! pre-filter that spares a visit the lineages nowhere near it (§
+//! [`prefilter`]), seeding
 //! *brand-new* lineages from unclaimed observations (§ [`discovery`]), the
 //! lineage classes and the trash of stale protected lineages (§
 //! [`lifecycle`]), the per-lineage storage of a night's live branches (§
@@ -61,6 +63,7 @@ pub mod llr_score;
 pub mod night_report;
 pub mod night_session;
 pub mod orchestrate;
+pub mod prefilter;
 pub mod pruning;
 pub mod run_id;
 pub mod visit;
