@@ -24,8 +24,20 @@
 //! [`Observation`] across calls: every method takes them as arguments. A
 //! streaming caller is therefore free to grow its dataset (e.g. with
 //! `ObsDataset::push_observation`) between two visits.
+//!
+//! # Only the lineages a visit touches move
+//!
+//! The live branches are held per lineage ([`LineageSlots`]): a visit
+//! rewrites the slots of the lineages that branched and leaves every other
+//! branch in place. The first resolved visit of the night is the one
+//! exception: it also sorts and caps every lineage once, exactly what a
+//! top-B pass over the whole live set did at every visit before, so the
+//! branches kept, their order and the gate records are unchanged by this
+//! layout. (Only a hand-assembled collection whose lineages are not stored
+//! contiguously would see its first visit's gate records in a different
+//! order.)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::AtomicU64;
 
 use photom::{
@@ -49,14 +61,15 @@ use crate::{
             AdminCommand, AppliedCommand, CommandOutcome, LifecycleMark, TrashedLineage,
             resolve_admin_commands,
         },
+        lineage_slots::LineageSlots,
         night_report::{AlertCounts, NightReport, lineage_night_updates},
         orchestrate::{
-            GateRecord, OrchestrateEvent, PrefilterAnchor, compute_prefilter_anchors,
-            lineage_might_be_in_visit, resolve_observer_state, spawn_branches_for_lineage,
+            GateRecord, OrchestrateEvent, PrefilterAnchor, lineage_might_be_in_visit,
+            resolve_observer_state, spawn_branches_for_lineage,
         },
         pruning::{
-            StalePurge, apply_n_scan_pruning, archive_entry, cap_top_b_per_lineage,
-            purge_stale_lineages,
+            LineageFate, PrunableBranch, PruningEvent, StalePurge, archive_entry, cap_one_lineage,
+            n_scan_one_lineage, purge_one_lineage, stale_purge_enabled,
         },
         run_id::RunId,
         visit::Visit,
@@ -170,12 +183,13 @@ pub struct NightSession<'state_lf, 'filter_config> {
     /// [`Self::close`]: the night being advanced, or the previous value when
     /// the caller did not name the night.
     last_closed_night_id: Option<NightId>,
-    /// Live branches, replaced after every resolved visit.
-    branches: Vec<Branch<'state_lf, 'filter_config>>,
-    /// Pre-filter origins of the lineages that entered the night, built at
-    /// the first visit whose observer state resolves (see
-    /// [`PrefilterAnchor`]); `None` until then.
-    prefilter_anchors: Option<HashMap<u64, PrefilterAnchor>>,
+    /// Live branches, by lineage; a visit rewrites only the slots it
+    /// touches.
+    slots: LineageSlots<LiveBranch<'state_lf, 'filter_config>>,
+    /// Whether a visit has resolved tonight: the pre-filter anchors are
+    /// set and every lineage has been capped once (see
+    /// [`Self::advance_visit`]).
+    anchored: bool,
     /// Every observation that passed some lineage's gate tonight.
     consumed_observation_ids: HashSet<ObsId>,
     /// Gate diagnostics, one per (lineage, visit) that gated a candidate.
@@ -256,8 +270,11 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
             current_step,
             night_id,
             last_closed_night_id: night_id.or(collection.last_closed_night_id),
-            branches: collection.branches,
-            prefilter_anchors: None,
+            slots: LineageSlots::from_members(
+                collection.branches.into_iter().map(LiveBranch::unanchored),
+                |live| live.branch.lineage_id,
+            ),
+            anchored: false,
             consumed_observation_ids: HashSet::new(),
             gate_records: Vec::new(),
             ids,
@@ -279,9 +296,14 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
         self.current_step
     }
 
-    /// Live branches right now (after the last visit's cap).
-    pub fn branches(&self) -> &[Branch<'state_lf, 'filter_config>] {
-        &self.branches
+    /// Number of live branches right now (after the last visit's cap).
+    pub fn n_branches(&self) -> usize {
+        self.slots.n_members()
+    }
+
+    /// Number of live lineages right now.
+    pub fn n_lineages(&self) -> usize {
+        self.slots.len()
     }
 
     /// Visits fed to [`Self::advance_visit`] so far.
@@ -356,7 +378,8 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
                     }
                     CommandOutcome::Reactivated => {
                         branch.reactivated_at = Some(now);
-                        self.branches.push(branch);
+                        self.slots
+                            .push(branch.lineage_id, vec![LiveBranch::unanchored(branch)]);
                         self.n_reactivated += 1;
                     }
                     CommandOutcome::NotInTrash => {}
@@ -396,7 +419,7 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
         spatial_binner: &HealpixBinner,
     ) -> VisitOutcome {
         self.n_visits += 1;
-        if self.branches.is_empty() {
+        if self.slots.is_empty() {
             return VisitOutcome {
                 observer_resolved: true,
                 ..VisitOutcome::default()
@@ -414,7 +437,7 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
             return VisitOutcome {
                 observer_resolved: false,
                 n_lineages_gated: 0,
-                n_branches: self.branches.len(),
+                n_branches: self.slots.n_members(),
             };
         };
 
@@ -427,106 +450,130 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
         // Anchored at the first visit whose observer state resolves, so `dt`
         // inside `lineage_might_be_in_visit` stays within one night (~8h).
         // Until that visit, every earlier one was skipped without touching
-        // `branches`, so `branches` is still exactly the incoming lineages
-        // here. Branches spawned later tonight need no anchor: their filter is
+        // the slots, so they still hold exactly the incoming lineages here.
+        // Branches spawned later tonight need no anchor: their filter is
         // already at the visit epoch they were born at.
-        let branches = &self.branches;
-        let prefilter_anchors = self
-            .prefilter_anchors
-            .get_or_insert_with(|| compute_prefilter_anchors(branches, visit.epoch, r_obs, v_obs));
+        let first_resolved_visit = !self.anchored;
+        if first_resolved_visit {
+            self.slots.par_rewrite_all(|members| {
+                for member in members {
+                    member.anchor =
+                        PrefilterAnchor::for_branch(&member.branch, visit.epoch, r_obs, v_obs);
+                }
+            });
+            self.anchored = true;
+        }
 
         // Built once per VISIT, reused by every lineage's cheap pre-filter,
         // candidate search and clutter-density lookup this visit.
         let visit_bucket_index =
             build_alert_bucket_index(visit.observations.iter().copied(), spatial_binner);
 
-        // Per-lineage work is independent within a visit (each lineage only
+        // Per-branch work is independent within a visit (each branch only
         // ever reads its own filter) and dominated by the two-body Kepler
         // propagation in `spawn_branches_for_lineage` — parallelize across
-        // lineages via rayon. The live branches are moved through, not
-        // cloned: a lineage with nothing to do this visit is handed on as is,
-        // so the visit never holds two copies of the branch set. `next_branch_id` is a shared atomic counter
-        // (branch ids are opaque unique keys, never relied on for ordering
-        // — see `branch_id.rs`); `consumed_observation_ids` can't be
-        // mutated from parallel closures, so each lineage returns its own
-        // consumed ids and they're merged sequentially below (cheap: a
-        // `HashSet::extend`, not a bottleneck).
+        // lineages via rayon. The slots are only read here: a lineage none of
+        // whose branches passed the pre-filter returns nothing and is never
+        // touched again this visit. `next_branch_id` is a shared atomic
+        // counter (branch ids are opaque unique keys, never relied on for
+        // ordering — see `branch_id.rs`).
         let next_branch_id = AtomicU64::new(self.ids.next_branch_id);
         let current_step = self.current_step;
-        let outcomes: Vec<LineageOutcome<'state_lf, 'filter_config>> =
-            std::mem::take(&mut self.branches)
-                .into_par_iter()
-                .map(|lineage| {
-                    if !lineage_might_be_in_visit(
-                        &lineage,
-                        prefilter_anchors.get(&lineage.branch_id),
-                        visit,
-                        &visit_bucket_index,
-                        params,
-                        spatial_binner,
-                    ) {
-                        // No alert anywhere near this lineage's extrapolated
-                        // position — skip the Kepler solve entirely. The
-                        // lineage carries over unchanged, picked up again
-                        // whenever a later visit's alerts land nearby.
-                        return LineageOutcome::Unchanged(Box::new(lineage));
-                    }
-
-                    match spawn_branches_for_lineage(
-                        &lineage,
-                        &visit_bucket_index,
-                        visit.epoch,
-                        r_obs,
-                        v_obs,
-                        params,
-                        spatial_binner,
-                        &next_branch_id,
-                        current_step,
-                    ) {
-                        Some((spawned, consumed)) => LineageOutcome::Spawned(
-                            spawned,
-                            GateRecord {
-                                lineage_id: lineage.lineage_id,
-                                nights_since_seed: current_step
-                                    .saturating_sub(lineage.last_real_update_step),
-                                gated_obs_ids: consumed,
-                            },
-                        ),
-                        // The lineage's filter failed to propagate this
-                        // visit (rare, but not impossible — see
-                        // `outfit_propagate_universal_failures.md`). Treat it
-                        // like "no candidate nearby": carry the lineage over
-                        // unchanged rather than losing its whole track history.
-                        None => LineageOutcome::Unchanged(Box::new(lineage)),
-                    }
-                })
-                .collect();
+        let advance_member = |member: &LiveBranch<'state_lf, 'filter_config>| {
+            let lineage = &member.branch;
+            if !lineage_might_be_in_visit(
+                lineage,
+                member.anchor.as_ref(),
+                visit,
+                &visit_bucket_index,
+                params,
+                spatial_binner,
+            ) {
+                // No alert anywhere near this lineage's extrapolated
+                // position — skip the Kepler solve entirely. The branch
+                // carries over unchanged, picked up again whenever a later
+                // visit's alerts land nearby.
+                return None;
+            }
+            // `None` when the filter failed to propagate this visit (rare,
+            // but not impossible — see
+            // `outfit_propagate_universal_failures.md`): treated like "no
+            // candidate nearby", the branch carries over unchanged rather
+            // than losing its whole track history.
+            let (spawned, consumed) = spawn_branches_for_lineage(
+                lineage,
+                &visit_bucket_index,
+                visit.epoch,
+                r_obs,
+                v_obs,
+                params,
+                spatial_binner,
+                &next_branch_id,
+                current_step,
+            )?;
+            Some(BranchAdvance {
+                spawned,
+                record: GateRecord {
+                    lineage_id: lineage.lineage_id,
+                    nights_since_seed: current_step.saturating_sub(lineage.last_real_update_step),
+                    gated_obs_ids: consumed,
+                },
+            })
+        };
+        let advanced: Vec<(usize, Vec<Option<BranchAdvance<'state_lf, 'filter_config>>>)> = self
+            .slots
+            .slots()
+            .par_iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                map_if_any(slot.members(), advance_member).map(|steps| (index, steps))
+            })
+            .collect();
         self.ids.next_branch_id = next_branch_id.into_inner();
 
+        // Sequential write-back, slot order then branch order: the gate
+        // records come out in the order of the live branches. Top-B pruning
+        // after every visit — branch counts multiply at every branching
+        // event; left unbounded across a night's worth of visits this would
+        // explode long before the night ends.
         let mut n_lineages_gated = 0;
-        let mut visit_branches = Vec::new();
-        for outcome in outcomes {
-            match outcome {
-                LineageOutcome::Unchanged(branch) => visit_branches.push(*branch),
-                LineageOutcome::Spawned(spawned, record) => {
+        let mut n_before_cap = self.slots.n_members();
+        for (index, steps) in advanced {
+            self.slots.rewrite(index, |members| {
+                let mut next = Vec::with_capacity(members.len() + 1);
+                n_before_cap -= members.len();
+                for (member, step) in members.into_iter().zip(steps) {
+                    let Some(BranchAdvance { spawned, record }) = step else {
+                        next.push(member);
+                        continue;
+                    };
                     n_lineages_gated += 1;
-                    visit_branches.extend(spawned);
                     self.consumed_observation_ids
                         .extend(record.gated_obs_ids.iter().copied());
                     self.gate_records.push(record);
+                    next.extend(spawned.into_iter().map(LiveBranch::unanchored));
                 }
-            }
+                n_before_cap += next.len();
+                cap_one_lineage(&mut next, params.branch_cap);
+                next
+            });
         }
-
-        // Top-B pruning after every visit — branch counts multiply at every
-        // branching event; left unbounded across a night's worth of visits
-        // this would explode long before the night ends.
-        self.branches = cap_top_b_per_lineage(visit_branches, params.branch_cap);
+        if first_resolved_visit {
+            // The incoming lineages have not been capped by any visit yet.
+            self.slots
+                .par_rewrite_all(|members| cap_one_lineage(members, params.branch_cap));
+        }
+        PruningEvent::TopBSummary {
+            n_before: n_before_cap,
+            n_after: self.slots.n_members(),
+            n_lineages: self.slots.len(),
+        }
+        .emit();
 
         VisitOutcome {
             observer_resolved: true,
             n_lineages_gated,
-            n_branches: self.branches.len(),
+            n_branches: self.slots.n_members(),
         }
     }
 
@@ -564,20 +611,51 @@ impl<'state_lf, 'filter_config> NightSession<'state_lf, 'filter_config> {
     ) -> Result<BranchCollection<'state_lf, 'filter_config>, EngineError> {
         let params = &engine_config.advance_params;
 
-        // N-scan stays at night granularity: one call, after every visit this
-        // night has been folded in.
-        let n_branches_before_n_scan = self.branches.len();
-        let branches = apply_n_scan_pruning(self.branches, params.n_scan, self.current_step);
+        // N-scan and the stale purge stay at night granularity: once, after
+        // every visit this night has been folded in. Both only compare
+        // branches of one lineage, so each lineage is pruned on its own, in
+        // parallel; collecting in slot order keeps the survivors in the
+        // order of the live set.
+        let now = LifecycleMark::new(self.current_step, self.night_id);
+        let current_step = self.current_step;
+        let purge_enabled = stale_purge_enabled(params);
+        let n_branches_before_n_scan = self.slots.n_members();
+        let pruned: Vec<(usize, LineageFate<'state_lf, 'filter_config>)> = self
+            .slots
+            .into_slots()
+            .into_par_iter()
+            .map(|slot| {
+                let branches = slot
+                    .into_members()
+                    .into_iter()
+                    .map(|live| live.branch)
+                    .collect();
+                let survivors = n_scan_one_lineage(branches, params.n_scan, current_step);
+                let n_after_n_scan = survivors.len();
+                let fate = if purge_enabled {
+                    purge_one_lineage(survivors, params, &engine_config.lifecycle, now)
+                } else {
+                    LineageFate::Kept(survivors)
+                };
+                (n_after_n_scan, fate)
+            })
+            .collect();
+        let n_branches_after_n_scan = pruned.iter().map(|(n, _)| n).sum();
+        PruningEvent::NScanSummary {
+            n_before: n_branches_before_n_scan,
+            n_after: n_branches_after_n_scan,
+        }
+        .emit();
+        let purge = StalePurge::from_fates(pruned.into_iter().map(|(_, fate)| fate));
+        if purge_enabled {
+            purge.emit_summary(n_branches_after_n_scan);
+        }
         let StalePurge {
             survivors: mut branches,
             archived,
             trashed,
-        } = purge_stale_lineages(
-            branches,
-            params,
-            &engine_config.lifecycle,
-            LifecycleMark::new(self.current_step, self.night_id),
-        );
+            ..
+        } = purge;
         self.archived.extend(archived);
         let n_trashed = trashed.len();
         self.trashed.extend(trashed);
@@ -669,15 +747,83 @@ fn take_from_trash<'s, 'b>(
     taken
 }
 
-/// Outcome of checking one lineage against one visit — either it carries
-/// over unchanged (no candidate nearby), or it spawned branches plus the
-/// gate record of the observations they consumed. Kept separate from
-/// mutating shared state directly so the per-lineage work in
+/// A live branch, with the origin of its coarse pre-filter tonight.
+struct LiveBranch<'state_lf, 'filter_config> {
+    branch: Branch<'state_lf, 'filter_config>,
+    /// Set at the night's first resolved visit for a branch that entered
+    /// the night with a filter more than a day old (see
+    /// [`PrefilterAnchor::for_branch`]); `None` for a fresh one, one spawned
+    /// tonight, or one whose filter failed to propagate — the pre-filter then
+    /// starts from the branch's own state.
+    anchor: Option<PrefilterAnchor>,
+}
+
+impl<'state_lf, 'filter_config> LiveBranch<'state_lf, 'filter_config> {
+    /// `branch`, with no anchor yet.
+    fn unanchored(branch: Branch<'state_lf, 'filter_config>) -> Self {
+        Self {
+            branch,
+            anchor: None,
+        }
+    }
+}
+
+impl PrunableBranch for LiveBranch<'_, '_> {
+    fn lineage_id(&self) -> u64 {
+        self.branch.lineage_id()
+    }
+
+    fn cumulative_llr(&self) -> f64 {
+        PrunableBranch::cumulative_llr(&self.branch)
+    }
+
+    fn scan_node(&self) -> u64 {
+        self.branch.scan_node()
+    }
+
+    fn scan_node_step(&self) -> usize {
+        self.branch.scan_node_step()
+    }
+
+    fn open_scan_window(&mut self, current_step: usize) {
+        self.branch.open_scan_window(current_step);
+    }
+}
+
+/// What one live branch did at one visit when it passed the pre-filter and
+/// propagated: the branches it spawned (one per candidate plus the null
+/// branch) and the gate record of the observations they consumed. Kept
+/// separate from mutating the session so the per-branch work in
 /// [`NightSession::advance_visit`] can run in parallel via rayon.
-enum LineageOutcome<'state_lf, 'filter_config> {
-    /// Boxed: a branch carries its Kalman state inline.
-    Unchanged(Box<Branch<'state_lf, 'filter_config>>),
-    Spawned(Vec<Branch<'state_lf, 'filter_config>>, GateRecord),
+struct BranchAdvance<'state_lf, 'filter_config> {
+    spawned: Vec<Branch<'state_lf, 'filter_config>>,
+    record: GateRecord,
+}
+
+/// Apply `step` to every item; keep the results only when at least one is
+/// `Some`.
+///
+/// Lets a visit skip, without allocating anything, the lineages none of
+/// whose branches has anything to do — the vast majority.
+///
+/// # Returns
+/// `None` when `step` gave `None` for every item; otherwise the result of
+/// every item, in order.
+fn map_if_any<T, R>(items: &[T], step: impl Fn(&T) -> Option<R>) -> Option<Vec<Option<R>>> {
+    let mut results: Option<Vec<Option<R>>> = None;
+    for (index, item) in items.iter().enumerate() {
+        match (&mut results, step(item)) {
+            (Some(results), result) => results.push(result),
+            (None, Some(result)) => {
+                let mut all = Vec::with_capacity(items.len());
+                all.resize_with(index, || None);
+                all.push(Some(result));
+                results = Some(all);
+            }
+            (None, None) => {}
+        }
+    }
+    results
 }
 
 /// Observations some lineage gated tonight (`consumed`) that ended up in no
@@ -727,6 +873,34 @@ mod tests {
     fn consumed_then_pruned_with_nothing_consumed_is_empty() {
         let tracks: [&[ObsId]; 1] = [&[1, 2]];
         assert!(consumed_then_pruned(&HashSet::new(), tracks.into_iter()).is_empty());
+    }
+
+    #[test]
+    fn map_if_any_skips_when_nothing_happens() {
+        assert_eq!(map_if_any(&[1, 2, 3], |_| None::<i32>), None);
+        assert_eq!(map_if_any(&[] as &[i32], |x| Some(*x)), None);
+    }
+
+    #[test]
+    fn map_if_any_keeps_every_result_once_one_is_some() {
+        let even_doubled = |x: &i32| (x % 2 == 0).then_some(x * 2);
+        assert_eq!(
+            map_if_any(&[1, 2, 3, 4], even_doubled),
+            Some(vec![None, Some(4), None, Some(8)])
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn map_if_any_is_a_map_unless_everything_is_none(
+            items in proptest::collection::vec(0u8..10, 0..20),
+            threshold in 0u8..11,
+        ) {
+            let step = |x: &u8| (*x >= threshold).then_some(u32::from(*x) + 1);
+            let mapped: Vec<Option<u32>> = items.iter().map(step).collect();
+            let expected = mapped.iter().any(Option::is_some).then_some(mapped);
+            proptest::prop_assert_eq!(map_if_any(&items, step), expected);
+        }
     }
 
     #[test]
@@ -851,7 +1025,7 @@ mod tests {
             }]
         );
         assert_eq!(session.pending_command_outcomes, applied);
-        assert!(session.branches.is_empty() && session.archived.is_empty());
+        assert!(session.slots.is_empty() && session.archived.is_empty());
     }
 
     #[test]

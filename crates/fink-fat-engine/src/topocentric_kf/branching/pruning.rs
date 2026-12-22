@@ -5,6 +5,22 @@
 //! `kalman_update_instruction.md`). This is a **separate** pass over
 //! `Vec<Branch>`: the ambiguity between associations lives across the
 //! branches of a lineage, each carrying a single Kalman filter.
+//!
+//! # One lineage at a time
+//!
+//! Every rule here only ever compares branches of the **same** lineage, so
+//! each is written once, for one lineage: [`cap_one_lineage`],
+//! [`n_scan_one_lineage`] and [`purge_one_lineage`]. The
+//! [`NightSession`](super::NightSession) applies them directly to its
+//! per-lineage storage (see [`lineage_slots`](super::lineage_slots)); the
+//! whole-collection passes ([`cap_top_b_per_lineage`],
+//! [`apply_n_scan_pruning`], [`purge_stale_lineages`]) group a flat
+//! `Vec` by lineage and apply the same functions.
+//!
+//! The cap and N-scan rules are generic over [`PrunableBranch`], the few
+//! fields they read, so they can be tested on plain values: a real
+//! [`Branch`] needs a live `KalmanContext` (see the
+//! [module doc](super#test-coverage-note)).
 
 use std::hash::Hash;
 
@@ -82,28 +98,84 @@ impl PruningEvent {
     }
 }
 
+/// The fields of a branch that the cap and N-scan rules read and write.
+///
+/// Implemented by [`Branch`] (and by the session's anchored wrapper around
+/// it); the rules are generic over it so that they can be unit- and
+/// property-tested on plain values.
+pub trait PrunableBranch {
+    /// Lineage the branch belongs to: the rules never compare branches of
+    /// two different lineages.
+    fn lineage_id(&self) -> u64;
+    /// Score the rules rank branches by.
+    fn cumulative_llr(&self) -> f64;
+    /// The N-scan node this branch descends from
+    /// ([`Branch::ancestor_at_scan_horizon`]).
+    fn scan_node(&self) -> u64;
+    /// Night index at which [`Self::scan_node`] was set
+    /// ([`Branch::ancestor_creation_step`]).
+    fn scan_node_step(&self) -> usize;
+    /// Make this branch the node of a new N-scan window opened at
+    /// `current_step`.
+    fn open_scan_window(&mut self, current_step: usize);
+}
+
+impl PrunableBranch for Branch<'_, '_> {
+    fn lineage_id(&self) -> u64 {
+        self.lineage_id
+    }
+
+    fn cumulative_llr(&self) -> f64 {
+        self.cumulative_llr
+    }
+
+    fn scan_node(&self) -> u64 {
+        self.ancestor_at_scan_horizon
+    }
+
+    fn scan_node_step(&self) -> usize {
+        self.ancestor_creation_step
+    }
+
+    fn open_scan_window(&mut self, current_step: usize) {
+        self.ancestor_at_scan_horizon = self.branch_id;
+        self.ancestor_creation_step = current_step;
+    }
+}
+
+/// Keep the `cap` best branches of **one** lineage, sorted by descending
+/// `cumulative_llr` (stable: equal scores keep their input order).
+///
+/// At least one branch is always kept, whatever `cap` says. Applying it
+/// twice changes nothing.
+///
+/// # Arguments
+/// * `branches` – Every branch of one lineage, modified in place.
+/// * `cap` – `B`, typically 3–5 (see design doc).
+pub fn cap_one_lineage<B: PrunableBranch>(branches: &mut Vec<B>, cap: usize) {
+    branches.sort_by(|a, b| b.cumulative_llr().total_cmp(&a.cumulative_llr()));
+    branches.truncate(cap.max(1));
+}
+
 /// Keep at most `cap` branches per lineage, sorted by descending
-/// `cumulative_llr`.
+/// `cumulative_llr` (see [`cap_one_lineage`]).
 ///
 /// # Arguments
 /// * `branches` – All branches spawned this night, across every lineage.
 /// * `cap` – `B`, typically 3–5 (see design doc).
 ///
 /// # Returns
-/// The surviving branches.
-pub fn cap_top_b_per_lineage<'state_lf, 'filter_config>(
-    branches: Vec<Branch<'state_lf, 'filter_config>>,
-    cap: usize,
-) -> Vec<Branch<'state_lf, 'filter_config>> {
+/// The surviving branches, lineages in the order they first appear in
+/// `branches`.
+pub fn cap_top_b_per_lineage<B: PrunableBranch>(branches: Vec<B>, cap: usize) -> Vec<B> {
     let n_before = branches.len();
-    let by_lineage = group_in_first_seen_order(branches, |branch| branch.lineage_id);
+    let by_lineage = group_in_first_seen_order(branches, PrunableBranch::lineage_id);
     let n_lineages = by_lineage.len();
 
     let survivors: Vec<_> = by_lineage
         .into_iter()
         .flat_map(|mut lineage_branches| {
-            lineage_branches.sort_by(|a, b| b.cumulative_llr.total_cmp(&a.cumulative_llr));
-            lineage_branches.truncate(cap.max(1));
+            cap_one_lineage(&mut lineage_branches, cap);
             lineage_branches
         })
         .collect();
@@ -141,36 +213,18 @@ pub fn cap_top_b_per_lineage<'state_lf, 'filter_config>(
 /// Surviving branches: one per `(lineage_id, ancestor_at_scan_horizon)`
 /// group, with the horizon rolled forward for groups that reached the
 /// window.
-pub fn apply_n_scan_pruning<'state_lf, 'filter_config>(
-    branches: Vec<Branch<'state_lf, 'filter_config>>,
+pub fn apply_n_scan_pruning<B: PrunableBranch>(
+    branches: Vec<B>,
     n_scan: usize,
     current_step: usize,
-) -> Vec<Branch<'state_lf, 'filter_config>> {
+) -> Vec<B> {
     let n_before = branches.len();
-    let by_horizon_node = group_in_first_seen_order(branches, |branch| {
-        (branch.lineage_id, branch.ancestor_at_scan_horizon)
-    });
+    let by_horizon_node =
+        group_in_first_seen_order(branches, |branch| (branch.lineage_id(), branch.scan_node()));
 
     let survivors: Vec<_> = by_horizon_node
         .into_iter()
-        .flat_map(|node_branches| {
-            // All members of a group share the same `ancestor_creation_step`
-            // by construction (`Branch::from_observation`/`from_null` copy
-            // the parent's fields unchanged) — read it off any member.
-            let anchor_age = node_branches
-                .first()
-                .map(|b| current_step.saturating_sub(b.ancestor_creation_step))
-                .unwrap_or(0);
-
-            if anchor_age >= n_scan {
-                let mut survivor = best_by_cumulative_llr(node_branches);
-                survivor.ancestor_at_scan_horizon = survivor.branch_id;
-                survivor.ancestor_creation_step = current_step;
-                vec![survivor]
-            } else {
-                node_branches
-            }
-        })
+        .flat_map(|node_branches| resolve_scan_node(node_branches, n_scan, current_step))
         .collect();
 
     PruningEvent::NScanSummary {
@@ -180,6 +234,61 @@ pub fn apply_n_scan_pruning<'state_lf, 'filter_config>(
     .emit();
 
     survivors
+}
+
+/// [`apply_n_scan_pruning`] for the branches of **one** lineage.
+///
+/// On the branches of a lineage stored contiguously — the layout every
+/// pruning pass produces — concatenating this function's output lineage by
+/// lineage gives exactly [`apply_n_scan_pruning`]'s output, order included.
+///
+/// # Arguments
+/// * `branches` – Every live branch of one lineage.
+/// * `n_scan`, `current_step` – As for [`apply_n_scan_pruning`].
+///
+/// # Returns
+/// The surviving branches, scan nodes in the order they first appear in
+/// `branches`.
+pub fn n_scan_one_lineage<B: PrunableBranch>(
+    branches: Vec<B>,
+    n_scan: usize,
+    current_step: usize,
+) -> Vec<B> {
+    debug_assert!(
+        branches
+            .windows(2)
+            .all(|pair| pair[0].lineage_id() == pair[1].lineage_id()),
+        "n_scan_one_lineage is given the branches of a single lineage"
+    );
+    group_in_first_seen_order(branches, PrunableBranch::scan_node)
+        .into_iter()
+        .flat_map(|node_branches| resolve_scan_node(node_branches, n_scan, current_step))
+        .collect()
+}
+
+/// The N-scan rule for the branches of one scan node: once the node is
+/// `n_scan` nights old, only its best branch survives and becomes the node
+/// of the next window; before that, every branch survives.
+fn resolve_scan_node<B: PrunableBranch>(
+    node_branches: Vec<B>,
+    n_scan: usize,
+    current_step: usize,
+) -> Vec<B> {
+    // All members of a group share the same `ancestor_creation_step` by
+    // construction (`Branch::from_observation`/`from_null` copy the parent's
+    // fields unchanged) — read it off any member.
+    let anchor_age = node_branches
+        .first()
+        .map(|b| current_step.saturating_sub(b.scan_node_step()))
+        .unwrap_or(0);
+
+    if anchor_age >= n_scan {
+        let mut survivor = best_by_cumulative_llr(node_branches);
+        survivor.open_scan_window(current_step);
+        vec![survivor]
+    } else {
+        node_branches
+    }
 }
 
 /// Which staleness test removed a lineage from the live set (see
@@ -248,6 +357,8 @@ pub struct StalePurge<'state_lf, 'filter_config> {
     pub archived: Vec<ArchivedTrajectory>,
     /// The stale protected lineages, moved to the trash.
     pub trashed: Vec<TrashedLineage<'state_lf, 'filter_config>>,
+    /// Lineages that left the live set: archived, discarded or trashed.
+    pub n_lineages_purged: usize,
 }
 
 /// Stop propagating every lineage whose freshest branch hasn't consumed a
@@ -316,82 +427,143 @@ pub fn purge_stale_lineages<'state_lf, 'filter_config>(
     lifecycle: &LifecycleConfig,
     now: LifecycleMark,
 ) -> StalePurge<'state_lf, 'filter_config> {
-    let max_lifetime_nights = params.max_lineage_lifetime_nights;
-    let hard_stale_nights = params.hard_stale_nights;
-    let current_step = now.step;
-    let mut purge = StalePurge {
-        survivors: Vec::new(),
-        archived: Vec::new(),
-        trashed: Vec::new(),
-    };
-
     // Both arms disabled: nothing can ever be stale.
-    if max_lifetime_nights == 0 && hard_stale_nights.is_none_or(|n| n == 0) {
-        purge.survivors = branches;
-        return purge;
+    if !stale_purge_enabled(params) {
+        return StalePurge {
+            survivors: branches,
+            archived: Vec::new(),
+            trashed: Vec::new(),
+            n_lineages_purged: 0,
+        };
     }
 
     let n_before = branches.len();
-    let by_lineage = group_in_first_seen_order(branches, |branch| branch.lineage_id);
-    let mut n_lineages_purged = 0;
-
-    for lineage_branches in by_lineage {
-        let freshest_origin = lineage_branches
-            .iter()
-            .map(Branch::staleness_origin)
-            .max()
-            .unwrap_or(0);
-        let age = current_step.saturating_sub(freshest_origin);
-
-        let best_llr = lineage_branches
-            .iter()
-            .map(|b| b.cumulative_llr)
-            .fold(f64::NEG_INFINITY, f64::max);
-
-        let Some(reason) = stale_reason(
-            age,
-            best_llr,
-            max_lifetime_nights,
-            params.stale_llr_floor,
-            hard_stale_nights,
-        ) else {
-            purge.survivors.extend(lineage_branches);
-            continue;
-        };
-
-        n_lineages_purged += 1;
-        if classify_lineage(&lineage_branches, lifecycle) == Some(LineageClass::Protected) {
-            let protected: Vec<_> = lineage_branches
-                .into_iter()
-                .filter(|branch| classify_branch(branch, lifecycle) == LineageClass::Protected)
-                .collect();
-            purge.trashed.push(TrashedLineage {
-                branch: take_best_branch(protected)
-                    .expect("a protected lineage has a protected branch"),
-                trashed_at: now,
-                reason,
-            });
-            continue;
-        }
-
-        // Archive the lineage's best branch (see `best_branch`), so what gets
-        // reported is the arc the engine itself judged most plausible.
-        let best = take_best_branch(lineage_branches).expect("lineage groups are never empty");
-        if let Some(entry) = archive_entry(&best, params.archive_min_real_updates, current_step) {
-            purge.archived.push(entry);
-        }
-    }
-
-    PruningEvent::StaleLineagePurgeSummary {
-        n_before,
-        n_after: purge.survivors.len(),
-        n_lineages_purged,
-        n_lineages_archived: purge.archived.len(),
-        n_lineages_trashed: purge.trashed.len(),
-    }
-    .emit();
-
+    let fates = group_in_first_seen_order(branches, |branch| branch.lineage_id)
+        .into_iter()
+        .map(|lineage_branches| purge_one_lineage(lineage_branches, params, lifecycle, now));
+    let purge = StalePurge::from_fates(fates);
+    purge.emit_summary(n_before);
     purge
+}
+
+/// Whether [`purge_stale_lineages`] can remove anything: `false` when both
+/// staleness tests are disabled (see [`stale_reason`]).
+pub fn stale_purge_enabled(params: &NightAdvanceParams) -> bool {
+    params.max_lineage_lifetime_nights != 0 || params.hard_stale_nights.is_some_and(|n| n != 0)
+}
+
+/// What the stale purge does with one lineage (see [`purge_one_lineage`]).
+pub enum LineageFate<'state_lf, 'filter_config> {
+    /// Not stale: every branch stays live, unchanged and in order.
+    Kept(Vec<Branch<'state_lf, 'filter_config>>),
+    /// Stale and protected: its best protected branch goes to the trash.
+    Trashed(TrashedLineage<'state_lf, 'filter_config>),
+    /// Stale and not protected: leaves the live set, its best branch
+    /// archived when credible enough (`None` when discarded).
+    Archived(Option<ArchivedTrajectory>),
+}
+
+/// The stale-purge decision for **one** lineage — see
+/// [`purge_stale_lineages`], which applies it to every lineage.
+///
+/// # Arguments
+/// * `lineage_branches` – Every live branch of one lineage, non-empty.
+/// * `params`, `lifecycle`, `now` – As for [`purge_stale_lineages`].
+///
+/// # Panics
+/// On an empty `lineage_branches`.
+pub fn purge_one_lineage<'state_lf, 'filter_config>(
+    lineage_branches: Vec<Branch<'state_lf, 'filter_config>>,
+    params: &NightAdvanceParams,
+    lifecycle: &LifecycleConfig,
+    now: LifecycleMark,
+) -> LineageFate<'state_lf, 'filter_config> {
+    let current_step = now.step;
+    let freshest_origin = lineage_branches
+        .iter()
+        .map(Branch::staleness_origin)
+        .max()
+        .unwrap_or(0);
+    let age = current_step.saturating_sub(freshest_origin);
+
+    let best_llr = lineage_branches
+        .iter()
+        .map(|b| b.cumulative_llr)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let Some(reason) = stale_reason(
+        age,
+        best_llr,
+        params.max_lineage_lifetime_nights,
+        params.stale_llr_floor,
+        params.hard_stale_nights,
+    ) else {
+        return LineageFate::Kept(lineage_branches);
+    };
+
+    if classify_lineage(&lineage_branches, lifecycle) == Some(LineageClass::Protected) {
+        let protected: Vec<_> = lineage_branches
+            .into_iter()
+            .filter(|branch| classify_branch(branch, lifecycle) == LineageClass::Protected)
+            .collect();
+        return LineageFate::Trashed(TrashedLineage {
+            branch: take_best_branch(protected)
+                .expect("a protected lineage has a protected branch"),
+            trashed_at: now,
+            reason,
+        });
+    }
+
+    // Archive the lineage's best branch (see `best_branch`), so what gets
+    // reported is the arc the engine itself judged most plausible.
+    let best = take_best_branch(lineage_branches).expect("lineage groups are never empty");
+    LineageFate::Archived(archive_entry(
+        &best,
+        params.archive_min_real_updates,
+        current_step,
+    ))
+}
+
+impl<'state_lf, 'filter_config> StalePurge<'state_lf, 'filter_config> {
+    /// Gather the fates of every lineage, in lineage order: the kept
+    /// branches are concatenated in that order.
+    pub fn from_fates(
+        fates: impl IntoIterator<Item = LineageFate<'state_lf, 'filter_config>>,
+    ) -> Self {
+        let mut purge = Self {
+            survivors: Vec::new(),
+            archived: Vec::new(),
+            trashed: Vec::new(),
+            n_lineages_purged: 0,
+        };
+        for fate in fates {
+            match fate {
+                LineageFate::Kept(branches) => purge.survivors.extend(branches),
+                LineageFate::Trashed(trashed) => {
+                    purge.n_lineages_purged += 1;
+                    purge.trashed.push(trashed);
+                }
+                LineageFate::Archived(entry) => {
+                    purge.n_lineages_purged += 1;
+                    purge.archived.extend(entry);
+                }
+            }
+        }
+        purge
+    }
+
+    /// Log the purge's summary, `n_before` being the live branches it was
+    /// given.
+    pub fn emit_summary(&self, n_before: usize) {
+        PruningEvent::StaleLineagePurgeSummary {
+            n_before,
+            n_after: self.survivors.len(),
+            n_lineages_purged: self.n_lineages_purged,
+            n_lineages_archived: self.archived.len(),
+            n_lineages_trashed: self.trashed.len(),
+        }
+        .emit();
+    }
 }
 
 /// Turn a branch about to leave the live set into an [`ArchivedTrajectory`],
@@ -443,13 +615,20 @@ pub(crate) fn archive_entry(
 /// below is only ever used for lookup, never iterated, so the result is a
 /// pure function of the input order.
 ///
+/// Also the grouping of the session's per-lineage storage (see
+/// [`lineage_slots`](super::lineage_slots)), so that both see the lineages
+/// in the same order.
+///
 /// # Arguments
 /// * `items` – Items to group, in their canonical order.
 /// * `key_of` – Grouping key of an item.
 ///
 /// # Return
 /// The non-empty groups, ordered by first appearance of their key.
-fn group_in_first_seen_order<T, K, F>(items: Vec<T>, key_of: F) -> Vec<Vec<T>>
+pub(crate) fn group_in_first_seen_order<T, K, F>(
+    items: impl IntoIterator<Item = T>,
+    key_of: F,
+) -> Vec<Vec<T>>
 where
     K: Hash + Eq,
     F: Fn(&T) -> K,
@@ -470,13 +649,11 @@ where
 /// Pick the branch with the highest `cumulative_llr` from a non-empty
 /// group, the first on a tie: N-scan's own choice of a scan node's survivor
 /// (a lineage's representative follows [`take_best_branch`] instead).
-fn best_by_cumulative_llr<'state_lf, 'filter_config>(
-    branches: Vec<Branch<'state_lf, 'filter_config>>,
-) -> Branch<'state_lf, 'filter_config> {
+fn best_by_cumulative_llr<B: PrunableBranch>(branches: Vec<B>) -> B {
     branches
         .into_iter()
         .reduce(|best, candidate| {
-            if candidate.cumulative_llr > best.cumulative_llr {
+            if candidate.cumulative_llr() > best.cumulative_llr() {
                 candidate
             } else {
                 best
@@ -697,5 +874,183 @@ mod grouping_tests {
     fn empty_input_yields_no_groups() {
         let groups = group_in_first_seen_order(Vec::<(u64, u64)>::new(), |&(key, _)| key);
         assert!(groups.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod per_lineage_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The fields the cap and N-scan rules read, without a Kalman filter.
+    #[derive(Debug, Clone, PartialEq)]
+    struct FakeBranch {
+        lineage_id: u64,
+        branch_id: u64,
+        llr: f64,
+        scan_node: u64,
+        scan_node_step: usize,
+    }
+
+    impl PrunableBranch for FakeBranch {
+        fn lineage_id(&self) -> u64 {
+            self.lineage_id
+        }
+        fn cumulative_llr(&self) -> f64 {
+            self.llr
+        }
+        fn scan_node(&self) -> u64 {
+            self.scan_node
+        }
+        fn scan_node_step(&self) -> usize {
+            self.scan_node_step
+        }
+        fn open_scan_window(&mut self, current_step: usize) {
+            self.scan_node = self.branch_id;
+            self.scan_node_step = current_step;
+        }
+    }
+
+    fn branch(lineage_id: u64, branch_id: u64, llr: f64, scan_node: u64) -> FakeBranch {
+        FakeBranch {
+            lineage_id,
+            branch_id,
+            llr,
+            scan_node,
+            scan_node_step: 0,
+        }
+    }
+
+    fn ids(branches: &[FakeBranch]) -> Vec<u64> {
+        branches.iter().map(|b| b.branch_id).collect()
+    }
+
+    #[test]
+    fn the_cap_keeps_the_best_branches_in_descending_order() {
+        let mut lineage = vec![
+            branch(1, 10, 0.5, 0),
+            branch(1, 11, 3.0, 0),
+            branch(1, 12, 1.0, 0),
+            branch(1, 13, 2.0, 0),
+        ];
+        cap_one_lineage(&mut lineage, 2);
+        assert_eq!(ids(&lineage), [11, 13]);
+    }
+
+    #[test]
+    fn a_zero_cap_still_keeps_one_branch_and_ties_keep_input_order() {
+        let mut lineage = vec![branch(1, 10, 1.0, 0), branch(1, 11, 1.0, 0)];
+        cap_one_lineage(&mut lineage, 0);
+        assert_eq!(ids(&lineage), [10]);
+    }
+
+    #[test]
+    fn an_old_scan_node_keeps_only_its_best_branch_which_opens_the_next_window() {
+        let lineage = vec![
+            branch(1, 10, 1.0, 5),
+            branch(1, 11, 4.0, 5),
+            branch(1, 12, 9.0, 6),
+        ];
+        let survivors = n_scan_one_lineage(lineage, 1, 3);
+        assert_eq!(ids(&survivors), [11, 12]);
+        assert_eq!(
+            (survivors[0].scan_node, survivors[0].scan_node_step),
+            (11, 3)
+        );
+        assert_eq!(
+            (survivors[1].scan_node, survivors[1].scan_node_step),
+            (12, 3)
+        );
+    }
+
+    #[test]
+    fn a_young_scan_node_keeps_every_branch() {
+        let lineage = vec![branch(1, 10, 1.0, 5), branch(1, 11, 4.0, 5)];
+        let survivors = n_scan_one_lineage(lineage.clone(), 2, 1);
+        assert_eq!(survivors, lineage);
+    }
+
+    /// Branches of up to 6 lineages, in any order, with few distinct scores
+    /// and scan nodes so that ties and shared nodes are frequent.
+    fn any_branches() -> impl Strategy<Value = Vec<FakeBranch>> {
+        prop::collection::vec((0u64..6, 0u8..4, 0u64..3, 0usize..4), 0..40).prop_map(|rows| {
+            rows.into_iter()
+                .enumerate()
+                .map(|(i, (lineage_id, llr, node, node_step))| FakeBranch {
+                    lineage_id,
+                    branch_id: i as u64,
+                    llr: f64::from(llr),
+                    scan_node: lineage_id * 10 + node,
+                    scan_node_step: node_step,
+                })
+                .collect()
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn the_cap_bounds_and_orders_each_lineage(
+            branches in any_branches(),
+            cap in 0usize..5,
+        ) {
+            for mut lineage in group_in_first_seen_order(branches, |b| b.lineage_id) {
+                let best = lineage.iter().map(|b| b.llr).fold(f64::NEG_INFINITY, f64::max);
+                let n = lineage.len();
+                cap_one_lineage(&mut lineage, cap);
+                prop_assert_eq!(lineage.len(), n.min(cap.max(1)));
+                prop_assert_eq!(lineage[0].llr, best);
+                prop_assert!(lineage.windows(2).all(|pair| pair[0].llr >= pair[1].llr));
+                let again = {
+                    let mut again = lineage.clone();
+                    cap_one_lineage(&mut again, cap);
+                    again
+                };
+                prop_assert_eq!(again, lineage, "the cap is idempotent");
+            }
+        }
+
+        #[test]
+        fn capping_lineage_by_lineage_matches_the_whole_collection_pass(
+            branches in any_branches(),
+            cap in 0usize..5,
+        ) {
+            let per_lineage: Vec<FakeBranch> = group_in_first_seen_order(branches.clone(), |b| b.lineage_id)
+                .into_iter()
+                .flat_map(|mut lineage| {
+                    cap_one_lineage(&mut lineage, cap);
+                    lineage
+                })
+                .collect();
+            prop_assert_eq!(per_lineage, cap_top_b_per_lineage(branches, cap));
+        }
+
+        #[test]
+        fn n_scan_lineage_by_lineage_matches_the_whole_collection_pass(
+            branches in any_branches(),
+            cap in 1usize..5,
+            n_scan in 0usize..3,
+            current_step in 0usize..5,
+        ) {
+            // N-scan runs on capped branches: each lineage stored contiguously.
+            let capped = cap_top_b_per_lineage(branches, cap);
+            let per_lineage: Vec<FakeBranch> = group_in_first_seen_order(capped.clone(), |b| b.lineage_id)
+                .into_iter()
+                .flat_map(|lineage| n_scan_one_lineage(lineage, n_scan, current_step))
+                .collect();
+            prop_assert_eq!(per_lineage, apply_n_scan_pruning(capped, n_scan, current_step));
+        }
+
+        #[test]
+        fn n_scan_never_empties_a_lineage_nor_grows_it(
+            branches in any_branches(),
+            n_scan in 0usize..3,
+            current_step in 0usize..5,
+        ) {
+            for lineage in group_in_first_seen_order(branches, |b| b.lineage_id) {
+                let n = lineage.len();
+                let survivors = n_scan_one_lineage(lineage, n_scan, current_step);
+                prop_assert!(!survivors.is_empty() && survivors.len() <= n);
+            }
+        }
     }
 }

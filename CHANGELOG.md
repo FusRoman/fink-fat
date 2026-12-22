@@ -105,6 +105,19 @@ and uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Per-lineage storage during a night** (`NightSession`): the live branches
+  are held lineage by lineage (`branching::lineage_slots`). A visit rewrites
+  only the lineages that branched instead of moving and regrouping the whole
+  live set, and the end-of-night N-scan and stale purge run lineage by
+  lineage, in parallel. The pre-filter anchor is stored with its branch
+  instead of in a map by `branch_id`. Results are unchanged.
+- **Pruning rules for one lineage** (`branching::pruning`):
+  `cap_one_lineage`, `n_scan_one_lineage` and `purge_one_lineage`, shared by
+  the whole-collection passes. The cap and N-scan rules are generic over the
+  new `PrunableBranch` trait, so they are tested on plain values.
+- **API**: `NightSession::branches()` is replaced by
+  `NightSession::n_branches()` and `NightSession::n_lineages()`;
+  `orchestrate::compute_prefilter_anchors` is removed.
 - **Discovery of new lineages**: the leftovers of a night go through the new
   seeding; a lineage starts only from a three-night chain with a good orbit,
   no longer from every intra-night pair with a grid of `(ρ, ρ̇)` hypotheses.

@@ -38,7 +38,6 @@
 //! stored angular position/rate, checked against the visit's alert index)
 //! before paying for the real propagation.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nalgebra::Vector3;
@@ -47,7 +46,6 @@ use photom::{
     coordinates::equatorial::EquCoord,
     observation_dataset::{ObsDataset, ObsId, observation::Observation},
 };
-use rayon::prelude::*;
 
 use crate::{
     engine_config::{kalman_context::KalmanContext, night_advance_params::NightAdvanceParams},
@@ -242,41 +240,6 @@ impl PrefilterAnchor {
             dec_dot: kf.state[3],
         })
     }
-}
-
-/// Propagate every stale branch's filter to `epoch`, keyed by `branch_id`,
-/// for [`lineage_might_be_in_visit`] to extrapolate from — see
-/// [`PrefilterAnchor`].
-///
-/// Only the incoming (previous-night) branches need this: anything spawned
-/// during the night already carries a filter propagated to the visit epoch it
-/// was born at, so its own state is fresh by construction.
-///
-/// A branch whose filter fails to propagate is simply absent from
-/// the map; the pre-filter then falls back to that branch's stored state,
-/// i.e. exactly the previous behavior.
-pub(super) fn compute_prefilter_anchors(
-    lineages: &[Branch<'_, '_>],
-    epoch: f64,
-    r_obs: Vector3<f64>,
-    v_obs: Vector3<f64>,
-) -> HashMap<u64, PrefilterAnchor> {
-    // Collected into a `Vec` first so the map can be built at exactly the
-    // right capacity: rayon's `collect()` into a `HashMap` cannot be given
-    // one, and rehashing a map this hot is pure waste. Only the stale
-    // branches land here (see [`PrefilterAnchor::for_branch`]), so this is
-    // typically far smaller than `lineages`.
-    let anchors: Vec<(u64, PrefilterAnchor)> = lineages
-        .par_iter()
-        .filter_map(|branch| {
-            PrefilterAnchor::for_branch(branch, epoch, r_obs, v_obs)
-                .map(|anchor| (branch.branch_id, anchor))
-        })
-        .collect();
-
-    let mut by_branch = HashMap::with_capacity(anchors.len());
-    by_branch.extend(anchors);
-    by_branch
 }
 
 /// Resolve the observer's heliocentric state at `epoch`.

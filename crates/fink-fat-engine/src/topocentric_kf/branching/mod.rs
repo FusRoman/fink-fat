@@ -27,7 +27,8 @@
 //! score/prune step for *existing* lineages (§ [`orchestrate`]), seeding
 //! *brand-new* lineages from unclaimed observations (§ [`discovery`]), the
 //! lineage classes and the trash of stale protected lineages (§
-//! [`lifecycle`]), the best branch of a lineage (§ [`best_branch`]), the
+//! [`lifecycle`]), the per-lineage storage of a night's live branches (§
+//! [`lineage_slots`]), the best branch of a lineage (§ [`best_branch`]), the
 //! report of each night (§ [`night_report`]), and
 //! [`BranchCollection`] (§ [`collection`]), the single entry point that ties
 //! both into fink-fat's night-after-night loop.
@@ -55,6 +56,7 @@ pub mod collection;
 pub mod detection_probability;
 pub mod discovery;
 pub mod lifecycle;
+pub mod lineage_slots;
 pub mod llr_score;
 pub mod night_report;
 pub mod night_session;
