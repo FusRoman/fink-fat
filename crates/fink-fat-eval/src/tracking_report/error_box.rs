@@ -1,33 +1,27 @@
 //! Kalman "error box" sizing of a lineage filter: its predictive search
 //! region at the next night (the exact computation the engine gates
-//! candidates with, [`LineageFilter::search_region`]) and its current 1σ
+//! candidates with, [`PredictedFilter::search_region`](fink_fat_engine::tracking::PredictedFilter::search_region)) and its current 1σ
 //! sky-plane uncertainty.
 
-use nalgebra::Vector3;
 use photom::observation_dataset::{ObsDataset, observation::Observation};
 
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
+    kalman::{Observer, sky::largest_eigenvalue_2x2},
     sky_index::{
         bucket::{BucketIndex, build_alert_bucket_index},
         healpix_binner::HealpixBinner,
     },
-    topocentric_kf::{
-        branching::candidate_search::find_candidates, lineage_filter::LineageFilter,
-        observer_state::get_observer, search_region::largest_eigenvalue_2x2,
-    },
+    tracking::{LineageFilter, SiteEphemeris, association::candidates::find_candidates},
 };
 
 /// Resolved observer state and spatial index for the *next* night, built
 /// once per night and shared across every filter's predictive error-box
-/// computation (mirrors `orchestrate::resolve_observer_state` — reproduced
-/// here since that helper is private to the engine crate, but built purely
-/// from already-public engine APIs).
+/// computation.
 pub struct NextNightContext<'obs> {
     bucket_index: BucketIndex<&'obs Observation>,
     epoch: f64,
-    r_obs: Vector3<f64>,
-    v_obs: Vector3<f64>,
+    observer: Observer,
 }
 
 /// Build the next-night context, or `None` if there is no next night, it has
@@ -43,10 +37,8 @@ pub fn build_next_night_context<'obs>(
     let representative_obs = *next_night_obs.first()?;
     let epoch = representative_obs.mjd_tt();
 
-    let observer = get_observer(obs_dataset, representative_obs).ok()?;
-    let helio_state = kalman_context
-        .get_ephem()
-        .helio_observer_state(observer, epoch)
+    let observer = SiteEphemeris::new(obs_dataset, kalman_context)
+        .try_observer(representative_obs, epoch)
         .ok()?;
 
     let bucket_index = build_alert_bucket_index(next_night_obs.iter().copied(), spatial_binner);
@@ -54,8 +46,7 @@ pub fn build_next_night_context<'obs>(
     Some(NextNightContext {
         bucket_index,
         epoch,
-        r_obs: helio_state.helio_cart_pos,
-        v_obs: helio_state.helio_cart_vel,
+        observer,
     })
 }
 
@@ -79,14 +70,20 @@ pub fn predictive_error_box(
     filter: &LineageFilter,
     next_night: &NextNightContext,
     spatial_binner: &HealpixBinner,
+    kalman_context: &KalmanContext,
     engine_config: &EngineConfig,
 ) -> Option<PredictedErrorBox> {
     let advance_params = &engine_config.advance_params;
 
     let region = filter
-        .predict_to(next_night.epoch, next_night.r_obs, next_night.v_obs)
+        .predict_to(
+            &kalman_context.config,
+            next_night.epoch,
+            &next_night.observer,
+        )
         .ok()?
         .search_region(
+            &engine_config.lineage_filter,
             advance_params.obs_noise.into(),
             advance_params.radius_strategy,
         )?;
@@ -98,7 +95,6 @@ pub fn predictive_error_box(
 
     let candidates = find_candidates(
         &region,
-        filter.track_ids().to_vec(),
         &next_night.bucket_index,
         spatial_binner,
         engine_config.lineage_filter.gate_chi2,
@@ -107,7 +103,7 @@ pub fn predictive_error_box(
 
     Some(PredictedErrorBox {
         radius_arcsec,
-        n_observations_in_box: candidates.matches.len(),
+        n_observations_in_box: candidates.len(),
     })
 }
 
@@ -116,7 +112,7 @@ pub fn predictive_error_box(
 /// a real physical uncertainty, it's the numerically ill-conditioned
 /// covariance a long-surviving lineage's drifting range estimate can produce
 /// (see `propagate_covariance`'s doc in
-/// `fink_fat_engine::topocentric_kf::single_kalman::propagate`). Filtered
+/// `fink_fat_engine::kalman::predict`). Filtered
 /// out entirely rather than clamped to this value: a 1e14 arcsec reading is
 /// not "30 arcmin degraded", it's an invalid measurement that would still
 /// corrupt mean/median if merely clamped.

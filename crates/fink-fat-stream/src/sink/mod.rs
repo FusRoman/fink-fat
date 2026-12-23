@@ -65,7 +65,7 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use fink_fat_engine::{
     engine_config::lifecycle_config::LifecycleConfig,
-    topocentric_kf::branching::{AdminCommand, ArchivedTrajectory, Branch, BranchCollection},
+    tracking::{AdminCommand, ArchivedTrajectory, Branch, BranchCollection},
 };
 use fink_fat_io::archive;
 use fink_fat_sql::{
@@ -355,7 +355,7 @@ impl SqlSink {
     /// an error.
     pub fn sync_night(
         &mut self,
-        collection: &BranchCollection<'_, '_>,
+        collection: &BranchCollection,
         lifecycle_config: &LifecycleConfig,
     ) -> SyncOutcome {
         let Some(night_id) = collection.last_closed_night_id else {
@@ -462,7 +462,7 @@ fn insert_pending(
 /// already up to date.
 fn sync_collection(
     client: &mut Client,
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     lifecycle_config: &LifecycleConfig,
     night_id: i64,
     archive_path: &Utf8Path,
@@ -518,7 +518,7 @@ fn sync_collection(
 /// not in `observations`; [`SinkFailure::Sql`] on query failure.
 fn build_rows(
     client: &mut Client,
-    branches: &[&Branch<'_, '_>],
+    branches: &[&Branch],
 ) -> std::result::Result<TrajectoryRows, SinkFailure> {
     let ids = referenced_obs_ids(branches);
     let obs_index = night_sync::fetch_obs_index(client, &ids)?;

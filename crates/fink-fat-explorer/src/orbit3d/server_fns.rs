@@ -391,7 +391,7 @@ async fn observation_points(
 
             let [ex, ey, ez] = geometry::equatorial_unit_vector(obs.ra, obs.dec);
             let direction = ROT_EQUMJ2000_TO_ECLMJ2000 * Vector3::new(ex, ey, ez);
-            let observer_pos = state.helio_cart_pos;
+            let observer_pos = state.position;
 
             let observer_pos = [observer_pos.x, observer_pos.y, observer_pos.z];
             let position = geometry::point_on_line_of_sight_nearest(

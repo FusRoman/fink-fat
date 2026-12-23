@@ -1,13 +1,13 @@
 //! Lineage lifecycle thresholds: which lineages the engine may drop on its
 //! own, and which it only moves to the trash (see
-//! [`crate::topocentric_kf::branching::lifecycle`]).
+//! [`crate::tracking::lifecycle`]).
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine_config::{Validate, error::FieldError, validate_helpers::check_min_usize};
 
 /// Thresholds of the lineage classes (see
-/// [`LineageClass`](crate::topocentric_kf::branching::lifecycle::LineageClass)).
+/// [`LineageClass`](crate::tracking::lifecycle::LineageClass)).
 ///
 /// A lineage is **protected** once it has enough evidence to be worth a
 /// human look: at least `protected_min_real_updates` real observations
@@ -16,19 +16,19 @@ use crate::engine_config::{Validate, error::FieldError, validate_helpers::check_
 /// trash instead of being archived or discarded, and only an admin command
 /// takes it out (delete or reactivate). Seeds and young lineages keep the
 /// automatic behavior of
-/// [`purge_stale_lineages`](crate::topocentric_kf::branching::pruning::purge_stale_lineages).
+/// [`purge_one_lineage`](crate::tracking::pruning::purge_one_lineage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LifecycleConfig {
     /// Minimum number of real (non-null) observation updates of a protected
     /// lineage, its founding pair counting as one
-    /// ([`Branch::n_real_updates`](crate::topocentric_kf::branching::Branch::n_real_updates)).
+    /// ([`Branch::n_real_updates`](crate::tracking::Branch::n_real_updates)).
     /// Must be `>= 2`: a lineage at `1` was never extended, it is a seed.
     pub protected_min_real_updates: usize,
 
     /// Minimum number of distinct nights with a real update of a protected
     /// lineage, its founding night included
-    /// ([`Branch::n_nights`](crate::topocentric_kf::branching::Branch::n_nights)).
+    /// ([`Branch::n_nights`](crate::tracking::Branch::n_nights)).
     /// Must be `>= 1`.
     pub protected_min_nights: usize,
 }

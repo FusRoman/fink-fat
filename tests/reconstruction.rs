@@ -14,7 +14,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
-use fink_fat_engine::topocentric_kf::branching::{ArchivedTrajectory, Branch};
+use fink_fat_engine::tracking::{ArchivedTrajectory, Branch};
 use fink_fat_eval::{cli::load_data, obs_truth::ObsTrajLookup};
 use fink_fat_io::snapshot;
 use outfit::OrbitalElements;
@@ -178,7 +178,7 @@ fn classify_missing(live_lineages: &[u64], in_archive: bool, best_lineage: u64) 
 fn print_missing_obs_diagnostic(
     traj_ids: &[TrajId],
     best_overlap: &HashMap<TrajId, (usize, usize)>,
-    branches: &[Branch<'_, '_>],
+    branches: &[Branch],
     archived: &[ArchivedTrajectory],
     traj_obs: &HashMap<TrajId, Vec<ObsId>>,
     night_of: &HashMap<ObsId, u32>,
@@ -321,12 +321,8 @@ fn alternating_single_and_batch_modes_reconstruct_known_trajectories() {
         storage_dir.path().to_str().expect("utf8 tempdir path"),
         "FINK_FAT__STORAGE_PATH override should have taken effect"
     );
-    let kalman_context =
-        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)
-            .expect("load the ephemeris");
     let snapshot_path = engine_config.snapshot_path();
-    let collection = snapshot::load(&snapshot_path, &kalman_context, &engine_config)
-        .expect("load final snapshot");
+    let collection = snapshot::load(&snapshot_path).expect("load final snapshot");
 
     assert_eq!(
         collection.current_step,

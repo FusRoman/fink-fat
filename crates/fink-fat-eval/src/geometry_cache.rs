@@ -3,8 +3,7 @@
 //! trajectories.
 
 use ahash::AHashMap;
-use fink_fat_engine::engine_config::kalman_context::KalmanContext;
-use nalgebra::Vector3;
+use fink_fat_engine::{engine_config::kalman_context::KalmanContext, kalman::Observer};
 use photom::{
     TrajId,
     observation_dataset::{ObsDataset, ObsId, observation::Observation},
@@ -14,7 +13,7 @@ use rayon::prelude::*;
 use crate::obs_truth::materialize_contiguous_traj;
 
 /// Observer heliocentric `(position, velocity)` at some epoch, in AU / AU per day.
-type HelioGeometry = (Vector3<f64>, Vector3<f64>);
+type HelioGeometry = Observer;
 
 /// Precomputed `ObsId -> (r_obs, v_obs)` observer heliocentric geometry,
 /// resolved once for every observation of a trajectory population.
@@ -23,7 +22,7 @@ type HelioGeometry = (Vector3<f64>, Vector3<f64>);
 /// ephemerides — never on a tunable parameter — so one cache serves a whole
 /// run. Building it up front turns a repeated ephemeris lookup (observer
 /// cache, JPL interpolation, light-time correction, see
-/// [`fink_fat_engine::topocentric_kf::observer_state::EphemState::helio_observer_state`])
+/// [`fink_fat_engine::ephemeris::EphemState::helio_observer_state`])
 /// into one O(1) map lookup per step.
 pub struct ObserverGeometryCache(AHashMap<ObsId, HelioGeometry>);
 
@@ -71,9 +70,8 @@ fn resolve_geometry(
     obs: &Observation,
 ) -> Option<HelioGeometry> {
     let observer = obs_dataset.get_observer(*obs.id())?;
-    let helio_state = context
+    context
         .get_ephem()
         .helio_observer_state(observer, obs.mjd_tt())
-        .ok()?;
-    Some((helio_state.helio_cart_pos, helio_state.helio_cart_vel))
+        .ok()
 }

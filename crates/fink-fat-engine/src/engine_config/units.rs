@@ -261,7 +261,7 @@ where
 /// - String with explicit angle unit, converted to arcseconds:
 ///   - `"30 arcmin"`, `"0.5 deg"`, `"1800 arcsec"`.
 ///
-/// Unlike every other angle field in this module, [`RadiusStrategy::Clamped`](crate::topocentric_kf::search_region::RadiusStrategy::Clamped)'s
+/// Unlike every other angle field in this module, [`RadiusStrategy::Clamped`](crate::tracking::association::region::RadiusStrategy::Clamped)'s
 /// `max_arcsec` field is deliberately expressed in **arcseconds**, not
 /// radians (see that type's own doc) — this deserializer exists solely for
 /// that one field, so YAML can still use friendly unit strings without

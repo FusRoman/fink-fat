@@ -2,7 +2,7 @@
 //! a night ([`SeedingState::close_night`]).
 //!
 //! The state travels with the
-//! [`BranchCollection`](crate::topocentric_kf::branching::BranchCollection)
+//! [`BranchCollection`](crate::tracking::BranchCollection)
 //! from night to night and into the engine snapshot. Everything else the
 //! seeding uses is either read-only ([`SeedingContext`], ephemerides) or
 //! derived from this state and rebuilt after a restart (sky indexes,
@@ -14,6 +14,7 @@ use fink_fat_orbit::ObserverGeometry;
 use photom::{NightId, observation_dataset::observation::Observation};
 
 use crate::{
+    ephemeris::EphemState,
     seeding::{
         context::SeedingContext,
         error::SeedingError,
@@ -22,7 +23,6 @@ use crate::{
         iod::{ChainFitter, IodStats, SeedOrbit, fit_chains},
         store::{EvictionStats, TrackletStore, TrackletStoreSnapshot},
     },
-    topocentric_kf::observer_state::EphemState,
 };
 
 /// The seeding's state: the window of recent tracklets and their links,

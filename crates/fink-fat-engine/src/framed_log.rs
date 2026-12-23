@@ -26,7 +26,7 @@
 //! # Users
 //!
 //! * the archive of closed trajectories
-//!   ([`ArchivedTrajectory`](crate::topocentric_kf::branching::ArchivedTrajectory)),
+//!   ([`ArchivedTrajectory`](crate::tracking::ArchivedTrajectory)),
 //!   one frame per night;
 //! * `fink-fat-stream`'s night journal (one frame per batch of alerts) and
 //!   SQL outbox (one frame per batch of rows).

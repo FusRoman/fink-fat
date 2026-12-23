@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use fink_fat_engine::{
     engine_config::EngineConfig,
     seeding::SeedingContext,
-    topocentric_kf::branching::{ArchivedTrajectory, BranchCollection, BranchSnapshot},
+    tracking::{ArchivedTrajectory, BranchCollection, BranchSnapshot},
 };
 use fink_fat_eval::cli::load_data;
 use photom::{

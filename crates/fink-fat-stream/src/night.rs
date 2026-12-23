@@ -53,9 +53,9 @@ use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     seeding::SeedingContext,
     sky_index::healpix_binner::HealpixBinner,
-    topocentric_kf::branching::{
-        AdminCommand, AppliedCommand, BranchCollection, NightRefused, NightSession, VisitOutcome,
-        visit::Visit,
+    tracking::{
+        AdminCommand, AppliedCommand, BranchCollection, NightRefused, NightSession, SiteEphemeris,
+        VisitOutcome, VisitSettings, visit::Visit,
     },
 };
 use photom::{
@@ -79,7 +79,7 @@ pub struct LiveNight<'ctx, 'cfg> {
     /// The night being advanced (MJD of its `dayObs`).
     night_id: NightId,
     /// The engine's in-flight state of the night (owns the branches).
-    session: NightSession<'ctx, 'cfg>,
+    session: NightSession,
     /// Every observation of the night so far: visits and leftovers.
     dataset: ObsDataset,
     /// Engine context: observer ephemerides, Kalman parameters.
@@ -120,13 +120,13 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// closed night (it would be advanced twice); it carries the untouched
     /// collection back so the caller keeps its state.
     pub fn begin(
-        collection: BranchCollection<'ctx, 'cfg>,
+        collection: BranchCollection,
         night_id: NightId,
         error_model: ObsErrorModel,
         kalman_context: &'ctx KalmanContext,
         seeding_context: &'ctx SeedingContext,
         engine_config: &'cfg EngineConfig,
-    ) -> std::result::Result<Self, NightRefused<'ctx, 'cfg>> {
+    ) -> std::result::Result<Self, NightRefused> {
         let current_step = collection.current_step;
         let session = NightSession::begin(collection, Some(night_id), current_step)?;
         Ok(Self {
@@ -187,7 +187,7 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// 2. Build the engine's [`Visit`] over the freshly inserted
     ///    observations: its epoch and representative observation are the
     ///    *earliest* observation's, which is what the batch grouping
-    ///    ([`group_observations_into_visits`](fink_fat_engine::topocentric_kf::branching::visit::group_observations_into_visits))
+    ///    ([`group_observations_into_visits`](fink_fat_engine::tracking::visit::group_observations_into_visits))
     ///    picks after sorting by epoch. All alerts of a Rubin visit share one
     ///    mid-point, so in practice any of them gives the same epoch.
     /// 3. [`NightSession::advance_visit`]: every lineage near the visit is
@@ -241,9 +241,8 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
         // session can be borrowed mutably while the visit borrows the dataset.
         Ok(self.session.advance_visit(
             &visit,
-            &self.dataset,
-            self.kalman_context,
-            &self.engine_config.advance_params,
+            &SiteEphemeris::new(&self.dataset, self.kalman_context),
+            VisitSettings::new(self.kalman_context, self.engine_config),
             &self.spatial_binner,
         ))
     }
@@ -292,7 +291,7 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     ///
     /// # Errors
     /// The engine's discovery error.
-    pub fn close(self) -> Result<BranchCollection<'ctx, 'cfg>> {
+    pub fn close(self) -> Result<BranchCollection> {
         let night_obs: Vec<&Observation> = self.dataset.iter_observations().collect();
         Ok(self.session.close(
             &night_obs,

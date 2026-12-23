@@ -14,7 +14,7 @@ depends on it.
 | Binary | Purpose | Main outputs |
 | --- | --- | --- |
 | `tracking_analysis` | Full night-after-night tracking: advances a `BranchCollection` over the run and reports recall, purity, completeness and fragmentation, broken down by population. | `tracking_report.json`, plots (PNG) |
-| `mot_analysis` | Contamination study of the predicted search regions: each true trajectory is seeded from the orbit of its first three nights (`fink_fat_engine::topocentric_kf::lineage_filter::from_arc`, as the night loop starts a lineage), then, per visit, how many detections fall inside its lineage filter's region besides the true one. | report on stdout |
+| `mot_analysis` | Contamination study of the predicted search regions: each true trajectory is seeded from the orbit of its first three nights (`fink_fat_engine::tracking::seed::filter_from_first_nights`, as the night loop starts a lineage), then, per visit, how many detections fall inside its lineage filter's region besides the true one. | report on stdout |
 | `link_prior_calibrate` | Calibration of the intra-night link prior on a simulation (Rubin `DiaSource` alerts and their truth): speed and magnitude-difference densities of true and chance pairs. | the link-prior file read by `seeding.intra_night.prior_file` |
 
 Every binary is selected with `--bin`:

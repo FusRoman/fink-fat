@@ -38,7 +38,7 @@ pub enum EngineError {
 
     /// A night was opened on a collection that already closed it, or a later
     /// night (see
-    /// [`BranchCollection::last_closed_night_id`](crate::topocentric_kf::branching::BranchCollection::last_closed_night_id)).
+    /// [`BranchCollection::last_closed_night_id`](crate::tracking::BranchCollection::last_closed_night_id)).
     /// Advancing it again would re-seed its observations and double-count
     /// the night.
     #[error("night {night_id} is not after the last closed night {last_closed}")]
@@ -59,8 +59,8 @@ pub enum EngineError {
 }
 
 /// Failure to encode or decode a branch-collection snapshot (see
-/// [`encode_snapshot_into`](crate::topocentric_kf::branching::encode_snapshot_into)
-/// and [`decode_snapshot`](crate::topocentric_kf::branching::decode_snapshot)).
+/// [`encode_snapshot_into`](crate::tracking::encode_snapshot_into)
+/// and [`decode_snapshot`](crate::tracking::decode_snapshot)).
 #[derive(Debug, Error)]
 pub enum SnapshotError {
     /// The file does not start with the snapshot magic.
@@ -76,7 +76,7 @@ pub enum SnapshotError {
     #[error(
         "unsupported snapshot format version {0} (this build reads version {current}): it was written \
          by another fink-fat version; start the run again from an empty storage",
-        current = crate::topocentric_kf::branching::SNAPSHOT_VERSION
+        current = crate::tracking::SNAPSHOT_VERSION
     )]
     UnsupportedVersion(u32),
 
@@ -114,12 +114,4 @@ pub enum FrameError {
         /// rkyv's description of the failure.
         message: String,
     },
-}
-
-/// Errors that can occur during a [`crate::topocentric_kf::single_kalman::KFState::update`] step.
-#[derive(Debug, thiserror::Error)]
-pub enum KFUpdateError {
-    /// The innovation covariance matrix $S$ is singular and cannot be inverted.
-    #[error("innovation covariance matrix S is singular")]
-    SingularInnovationCovariance,
 }

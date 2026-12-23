@@ -33,17 +33,19 @@ impl TargetInfo {
 /// uniqueness.
 pub fn all_targets() -> Vec<TargetInfo> {
     use crate::{
+        kalman::{predict::PropagationEvent, update::UpdateEvent},
         sky_index::bucket::SkyIndexEvent,
-        topocentric_kf::{
-            branching::{
-                candidate_search::CandidateSearchEvent, collection::CollectionEvent,
-                detection_probability::DetectionProbabilityEvent, discovery::DiscoveryEvent,
-                llr_score::LlrScoreEvent, orchestrate::OrchestrateEvent, pruning::PruningEvent,
-                visit::VisitEvent,
+        tracking::{
+            association::{
+                candidates::CandidateSearchEvent, region::SearchRegionEvent, score::LlrScoreEvent,
             },
+            collection::CollectionEvent,
+            discovery::DiscoveryEvent,
             lineage_filter::LineageFilterEvent,
-            search_region::SearchRegionEvent,
-            single_kalman::{propagate::PropagationEvent, update::UpdateEvent},
+            photometry::DetectionProbabilityEvent,
+            pruning::PruningEvent,
+            session::OrchestrateEvent,
+            visit::VisitEvent,
         },
     };
 
@@ -143,8 +145,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tracing_subscriber::layer::SubscriberExt;
 
-        use crate::topocentric_kf::{
-            lineage_filter::LineageFilterEvent, single_kalman::propagate::PropagationEvent,
+        use crate::{
+            kalman::predict::PropagationEvent, tracking::lineage_filter::LineageFilterEvent,
         };
 
         struct CapturingLayer {

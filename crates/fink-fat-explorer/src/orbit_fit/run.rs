@@ -173,7 +173,7 @@ async fn run_fit_job(
 /// `fink_fat_ranked_llr(cumulative_llr)` (`NaN`/`Infinity` treated as
 /// neutral, 0, rather than as the largest possible value), lowest
 /// `branch_id` on a tie: the engine's best-branch rule
-/// (`fink_fat_engine::topocentric_kf::branching::best_branch`). The single point of resolution for "which branch does this
+/// (`fink_fat_engine::tracking::best_branch`). The single point of resolution for "which branch does this
 /// lineage currently point at": shared by `fetch_kalman_orbit`'s "current
 /// Kalman orbit" comparison in `latest::get_latest_orbit_fit_result` and by
 /// `lineage_page::observations_table::get_lineage_observations`, which the
@@ -207,7 +207,7 @@ pub(crate) async fn resolve_best_branch_id(
 /// [`resolve_best_branch_id`] for callers that don't already have one.
 #[cfg(feature = "server")]
 pub(crate) async fn fetch_kalman_orbit(branch_id: i64) -> Result<outfit::OrbitalElements, String> {
-    use fink_fat_engine::topocentric_kf::conversion::attributable_to_cartesian;
+    use fink_fat_engine::kalman::attributable::attributable_to_cartesian;
     use nalgebra::{Vector3, Vector6};
 
     #[derive(sqlx::FromRow)]

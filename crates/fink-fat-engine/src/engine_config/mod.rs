@@ -29,8 +29,8 @@
 //!
 //! Submodules
 //! ----------
-//! - [`kalman_context`] / [`single_kalman_config`]: shared ephemeris state
-//!   and Kalman propagation/update tuning.
+//! - [`kalman_context`]: shared ephemeris state and the Kalman tuning
+//!   ([`KalmanConfig`](crate::kalman::KalmanConfig)).
 //! - [`lineage_filter_config`]: gate, search-region and photometric settings
 //!   of the lineage filters.
 //! - [`night_advance_params`]: tuning for advancing every lineage by one
@@ -50,7 +50,6 @@ pub mod lineage_filter_config;
 pub mod log_level;
 pub mod main_config;
 pub mod night_advance_params;
-pub mod single_kalman_config;
 pub mod units;
 pub(crate) mod validate_helpers;
 

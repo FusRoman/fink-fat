@@ -1,5 +1,5 @@
 //! Integration test for LLR-gated stale-lineage pruning
-//! ([`purge_stale_lineages`]). Drives the real engine library
+//! ([`purge_one_lineage`]). Drives the real engine library
 //! ([`BranchCollection::advance_one_night`]) over a slice of the `tests/data`
 //! fixture three ways — pruning disabled, mild (safe) pruning, and aggressive
 //! pruning — and asserts the two behaviours that matter:
@@ -13,7 +13,7 @@
 //!
 //! The fine-grained NaN/-inf/boundary decision logic is covered exhaustively
 //! by the unit + property tests on `stale_reason` in
-//! `crates/fink-fat-engine/src/topocentric_kf/branching/pruning.rs`.
+//! `crates/fink-fat-engine/src/tracking/pruning.rs`.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use fink_fat_engine::{
     engine_config::EngineConfig, engine_config::kalman_context::KalmanContext,
-    topocentric_kf::branching::BranchCollection,
+    tracking::BranchCollection,
 };
 use fink_fat_eval::{cli::load_data, obs_truth::ObsTrajLookup};
 use photom::{

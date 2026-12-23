@@ -4,7 +4,7 @@
 //! They are read once, when the [`EphemState`] is built, so a process that
 //! could only download them would not start while the JPL is unreachable.
 //! [`load`] therefore keeps the last good file, following the policy of
-//! [`fink_fat_engine::topocentric_kf::ut1`]:
+//! [`fink_fat_engine::ephemeris::ut1`]:
 //!
 //! 1. a [`Freshness::Fresh`] copy is used as it is, without any network;
 //! 2. otherwise the file is downloaded ([`DOWNLOAD_ATTEMPTS`] times at most),
@@ -18,7 +18,7 @@
 //! `outfit` caches there. A copy is replaced by a rename, so that processes
 //! starting together never read half a file, and only by a complete one.
 //!
-//! [`EphemState`]: fink_fat_engine::topocentric_kf::observer_state::EphemState
+//! [`EphemState`]: fink_fat_engine::ephemeris::EphemState
 
 use std::{
     fs, io,
@@ -29,7 +29,7 @@ use std::{
 
 use camino::{Utf8Path, Utf8PathBuf};
 use directories::BaseDirs;
-use fink_fat_engine::topocentric_kf::ut1::{self, Freshness, Ut1Error};
+use fink_fat_engine::ephemeris::ut1::{self, Freshness, Ut1Error};
 use hifitime::ut1::Ut1Provider;
 use thiserror::Error;
 

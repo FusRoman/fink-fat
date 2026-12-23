@@ -47,9 +47,9 @@ fn driver<'a>(
 }
 
 /// Everything the two runs must agree on, read back from storage.
-fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
+fn final_state(config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
@@ -145,10 +145,7 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     );
     assert!(resumed.n_late > 0, "alerts of closed nights are skipped");
 
-    assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config)
-    );
+    assert_eq!(final_state(&config), final_state(&reference_config));
 }
 
 /// A snapshot that exists but cannot be decoded is an error naming it,

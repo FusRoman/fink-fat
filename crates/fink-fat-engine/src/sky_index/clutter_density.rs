@@ -1,8 +1,8 @@
 //! Local alert density estimation, used as the clutter background `λ_clutter`
 //! in branch log-likelihood-ratio scoring
-//! (see [`llr_score`](crate::topocentric_kf::branching::llr_score)).
+//! (see [`llr_score`](crate::tracking::association::score)).
 //!
-//! Lives here rather than in `topocentric_kf` because it is a property of
+//! Lives here rather than in `tracking` because it is a property of
 //! the alert index itself ([`BucketIndex`]/[`HealpixBinner`]), not of the
 //! Kalman machinery — the same estimator is reusable wherever a "how busy is
 //! this patch of sky tonight?" question comes up.
@@ -21,14 +21,14 @@ use crate::sky_index::{
 /// * `bucket_index` – Spatial index of the current visit's detections.
 /// * `spatial_binner` – The same binner used to build `bucket_index`.
 /// * `center` – Sky position to estimate the density around (typically a
-///   [`SearchRegion`](crate::topocentric_kf::search_region::SearchRegion)'s
+///   [`SearchRegion`](crate::tracking::association::region::SearchRegion)'s
 ///   center).
 ///
 /// # Returns
 /// `alerts_in_cell / cell_area_steradian`, or `0.0` if the cell is empty.
 /// Callers taking a logarithm of this value (branch LLR scoring) must floor
 /// it first — see
-/// [`observation_llr_delta`](crate::topocentric_kf::branching::llr_score::observation_llr_delta).
+/// [`observation_llr_delta`](crate::tracking::association::score::observation_llr_delta).
 pub fn local_clutter_density<Object>(
     bucket_index: &BucketIndex<Object>,
     spatial_binner: &HealpixBinner,

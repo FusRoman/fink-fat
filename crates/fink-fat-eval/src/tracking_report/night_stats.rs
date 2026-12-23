@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     sky_index::healpix_binner::HealpixBinner,
-    topocentric_kf::branching::{Branch, BranchCollection},
+    tracking::{Branch, BranchCollection},
 };
 
 use crate::{
@@ -260,7 +260,13 @@ pub fn compute_night_tracking_stats(
             let boxes: Vec<PredictedErrorBox> = branches
                 .par_iter()
                 .filter_map(|b| {
-                    predictive_error_box(&b.filter, &next_night, spatial_binner, engine_config)
+                    predictive_error_box(
+                        &b.filter,
+                        &next_night,
+                        spatial_binner,
+                        kalman_context,
+                        engine_config,
+                    )
                 })
                 .collect();
             let radii = metric_stats(&boxes, |bx| bx.radius_arcsec);

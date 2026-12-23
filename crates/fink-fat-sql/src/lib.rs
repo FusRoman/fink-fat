@@ -71,7 +71,7 @@
 //! are filled from scratch inside one transaction, invisible until commit.
 //! The nightly sync writes the live tables with their constraints in place.
 //!
-//! [`BranchCollection`]: fink_fat_engine::topocentric_kf::branching::BranchCollection
+//! [`BranchCollection`]: fink_fat_engine::tracking::BranchCollection
 
 #![warn(missing_docs)]
 

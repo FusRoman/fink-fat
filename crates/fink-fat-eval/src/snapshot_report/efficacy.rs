@@ -15,7 +15,7 @@ use photom::{
 };
 use serde::{Deserialize, Serialize};
 
-use fink_fat_engine::topocentric_kf::branching::BranchCollection;
+use fink_fat_engine::tracking::BranchCollection;
 
 use crate::{
     length_bin::LengthBin,
@@ -132,14 +132,14 @@ pub struct ReconstructionEfficacy {
 ///
 /// A lineage purged for staleness stops being propagated but keeps its arc
 /// (see
-/// [`ArchivedTrajectory`](fink_fat_engine::topocentric_kf::branching::ArchivedTrajectory)).
+/// [`ArchivedTrajectory`](fink_fat_engine::tracking::ArchivedTrajectory)).
 /// Reading only `collection.branches` would therefore report every such
 /// lineage as though it had never been reconstructed — which, measured on a
 /// 200-night run, was 23 % of all trackable trajectories.
 ///
 /// Returned as an indexable `Vec` because [`compute_reconstruction_efficacy`]
 /// stores positions into it and re-reads them later.
-pub fn all_reconstructions<'c>(collection: &'c BranchCollection<'_, '_>) -> Vec<&'c [ObsId]> {
+pub fn all_reconstructions(collection: &BranchCollection) -> Vec<&[ObsId]> {
     collection
         .branches
         .iter()
@@ -165,7 +165,7 @@ pub fn all_reconstructions<'c>(collection: &'c BranchCollection<'_, '_>) -> Vec<
 /// the `.rkyv` file. Counting archived arcs here narrows that gap: a night
 /// whose lineages have all since gone stale is still represented.
 pub fn determine_last_processed_night(
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     obs_to_night: &AHashMap<ObsId, NightId>,
 ) -> Option<NightId> {
     all_reconstructions(collection)
@@ -208,7 +208,7 @@ pub fn build_gold_tracker_for_processed_nights(
 }
 
 pub fn compute_reconstruction_efficacy(
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     ground_truth: &ObsTrajLookup,
     gold_tracker: &GoldTrajectoryTracker,
     traj_population: &AHashMap<TrajId, Population>,

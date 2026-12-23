@@ -4,7 +4,7 @@
 //! ([`copy_trajectory_rows`]).
 
 use fink_fat_engine::{
-    engine_config::lifecycle_config::LifecycleConfig, topocentric_kf::branching::BranchCollection,
+    engine_config::lifecycle_config::LifecycleConfig, tracking::BranchCollection,
 };
 use indicatif::ProgressBar;
 use postgres::Transaction;
@@ -254,7 +254,7 @@ pub fn write_bulk_tables(
 
 #[cfg(test)]
 mod tests {
-    use fink_fat_engine::topocentric_kf::branching::{IdCounters, RunId};
+    use fink_fat_engine::tracking::{IdCounters, RunId};
 
     use super::*;
 

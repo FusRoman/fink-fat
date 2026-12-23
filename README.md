@@ -525,8 +525,8 @@ RUSTDOCFLAGS="--html-in-header $(pwd)/katex-header.html" cargo doc --workspace -
 ```
 
 Good entry points are `fink_fat_engine::seeding` (from detections to
-orbits), `fink_fat_engine::topocentric_kf::lineage_filter` (the Kalman filter
-of a lineage), `fink_fat_engine::topocentric_kf::branching` (multi-hypothesis
+orbits), `fink_fat_engine::kalman` (the topocentric Kalman filter, usable on
+its own to follow one asteroid), `fink_fat_engine::tracking` (multi-hypothesis
 tracking) and `fink_fat_engine::engine_config` (every configuration key and its
 units).
 

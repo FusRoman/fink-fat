@@ -30,10 +30,10 @@ use fink_fat_engine::{
         EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
     },
     sky_index::healpix_binner::HealpixBinner,
-    topocentric_kf::branching::{
+    tracking::{
         AdminAction, AdminCommand, AppliedCommand, ArchivedTrajectory, BranchCollection, BranchId,
-        CommandOutcome, LifecycleMark, LineageClass, NightSession, lifecycle::classify_branch,
-        visit::group_observations_into_visits,
+        CommandOutcome, LifecycleMark, LineageClass, NightSession, SiteEphemeris, VisitSettings,
+        lifecycle::classify_branch, visit::group_observations_into_visits,
     },
 };
 use fink_fat_io::snapshot;
@@ -72,13 +72,13 @@ fn aggressive_config(tmp: &TempDir, name: &str) -> EngineConfig {
 /// # Returns
 /// The closed collection and the commands applied.
 fn advance_with_commands<'a>(
-    collection: BranchCollection<'a, 'a>,
+    collection: BranchCollection,
     obs_dataset: &ObsDataset,
     night_id: NightId,
     config: &'a EngineConfig,
     ctx: &'a KalmanContext,
     commands: &[AdminCommand],
-) -> (BranchCollection<'a, 'a>, Vec<AppliedCommand>) {
+) -> (BranchCollection, Vec<AppliedCommand>) {
     let night_obs = night_observations(obs_dataset, night_id);
     let params = &config.advance_params;
     let binner = HealpixBinner::new(config.healpix_depth);
@@ -88,7 +88,12 @@ fn advance_with_commands<'a>(
         NightSession::begin(collection, Some(night_id), step).expect("open the fixture night");
     let applied = session.apply_admin_commands(commands);
     for visit in group_observations_into_visits(&night_obs, params.visit_epoch_tolerance_days) {
-        session.advance_visit(&visit, obs_dataset, ctx, params, &binner);
+        session.advance_visit(
+            &visit,
+            &SiteEphemeris::new(obs_dataset, ctx),
+            VisitSettings::new(ctx, config),
+            &binner,
+        );
     }
     let closed = session
         .close(&night_obs, ctx, &seeding, config)
@@ -146,13 +151,13 @@ fn archived_lineage(archived: &ArchivedTrajectory) -> &str {
 /// # Panics
 /// When `nights` runs out first.
 fn advance_until_trashed<'a>(
-    mut collection: BranchCollection<'a, 'a>,
+    mut collection: BranchCollection,
     nights: &mut impl Iterator<Item = NightId>,
     n_trashed: usize,
     obs_dataset: &ObsDataset,
     config: &'a EngineConfig,
     ctx: &'a KalmanContext,
-) -> BranchCollection<'a, 'a> {
+) -> BranchCollection {
     for night_id in nights.by_ref() {
         collection = advance(collection, obs_dataset, night_id, config, ctx);
         if collection.trashed.len() >= n_trashed {
@@ -287,7 +292,7 @@ fn admin_commands_take_lineages_out_of_the_trash() {
     // snapshot.
     let snapshot_path = storage_dir(&tmp, "commands").join("round_trip.rkyv");
     snapshot::save(&snapshot_path, &collection).expect("save the snapshot");
-    let loaded = snapshot::load(&snapshot_path, &ctx, &config).expect("load the snapshot");
+    let loaded = snapshot::load(&snapshot_path).expect("load the snapshot");
     assert_eq!(
         loaded.pending_command_outcomes,
         collection.pending_command_outcomes
@@ -601,7 +606,6 @@ fn a_command_queued_in_the_database_is_applied_when_the_next_night_opens() {
     let (tmp, first, _) = load_nights(FIRST_NIGHTS);
     let (_tmp_all, all, _) = load_nights(FIRST_NIGHTS + 5);
     let config = aggressive_config(&tmp, "driver");
-    let ctx = kalman_context(&config);
     let mut client = connect();
     reset_database(&mut client);
 
@@ -648,7 +652,7 @@ fn a_command_queued_in_the_database_is_applied_when_the_next_night_opens() {
     assert!(was_reactivated);
     assert_eq!(reactivated_at_night, applied_at_night);
 
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     assert!(
         collection
             .published_branches()

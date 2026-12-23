@@ -29,7 +29,7 @@
 
 use ahash::{AHashMap, AHashSet};
 
-use fink_fat_engine::topocentric_kf::branching::{BranchCollection, orchestrate::GateRecord};
+use fink_fat_engine::tracking::{BranchCollection, GateRecord};
 
 use crate::obs_truth::{ObsTrajLookup, SeedPurity};
 
@@ -65,12 +65,12 @@ impl ContaminationOriginStats {
     /// turned `prev` into `current`.
     pub fn observe_night(
         &mut self,
-        prev: &BranchCollection<'_, '_>,
-        current: &BranchCollection<'_, '_>,
+        prev: &BranchCollection,
+        current: &BranchCollection,
         gate_records: &[GateRecord],
         ground_truth: &ObsTrajLookup,
     ) {
-        let purity_of = |collection: &BranchCollection<'_, '_>| -> AHashMap<u64, SeedPurity> {
+        let purity_of = |collection: &BranchCollection| -> AHashMap<u64, SeedPurity> {
             let mut map = AHashMap::default();
             for b in &collection.branches {
                 map.insert(b.lineage_id, ground_truth.classify(b.track_ids()));

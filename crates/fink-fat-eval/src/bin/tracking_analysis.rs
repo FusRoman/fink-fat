@@ -13,9 +13,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use fink_fat_engine::{
-    sky_index::healpix_binner::HealpixBinner, topocentric_kf::branching::BranchCollection,
-};
+use fink_fat_engine::{sky_index::healpix_binner::HealpixBinner, tracking::BranchCollection};
 use fink_fat_eval::{
     cli::{Cli, load_data},
     obs_truth::ObsTrajLookup,
@@ -446,11 +444,8 @@ fn write_object_outcome_plots(
 fn run_snapshot_analysis(cli: &TrackingAnalysisCli) -> Result<()> {
     let obs_dataset = load_data(&cli.common.alerts, None);
     let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
-    let kalman_ctx =
-        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
-
     let snapshot_path = engine_config.snapshot_path();
-    let mut collection = snapshot::load(&snapshot_path, &kalman_ctx, &engine_config)?;
+    let mut collection = snapshot::load(&snapshot_path)?;
     println!("Loaded snapshot from {snapshot_path}");
 
     // Archived trajectories no longer live in the snapshot (see

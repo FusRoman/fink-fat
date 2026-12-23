@@ -1,6 +1,6 @@
 //! How much evidence a lineage holds: seed, young or protected.
 //!
-//! The engine decides it (`fink_fat_engine::topocentric_kf::branching::lifecycle`
+//! The engine decides it (`fink_fat_engine::tracking::lifecycle`
 //! classifies every lineage from its branches' evidence counters) and uses it
 //! to decide what may happen to a stale lineage. The SQL writers store it in
 //! `lineage_status.class`, which the explorer reads to show and filter it.

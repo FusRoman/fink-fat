@@ -94,8 +94,30 @@ and uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Engine modules reorganized** (`fink-fat-engine`): `topocentric_kf` is
+  split into `kalman`, `ephemeris` and `tracking`.
+  - `kalman` is the topocentric Kalman filter on its own: `KalmanFilter`
+    (formerly `KFState`) owns its state and borrows nothing. The tuning
+    (`KalmanConfig`) and the observer's state (`kalman::Observer`) are passed
+    to `predict` and `update`, so the filter can follow one asteroid outside
+    the engine. The innovation (`Innovation`: residual, `S`, `d²`) is
+    computed once and serves both the gate and the update.
+  - `tracking` is the multi-hypothesis tracking, laid out in the order the
+    data flows: `visit`, `prefilter`, `association` (one lineage × one
+    visit: region, candidates, cascade, score), `session` (the visit loop
+    and the close), `pruning`, `discovery`.
+  - `Branch`, `LineageFilter`, `BranchCollection` and `NightSession` no
+    longer carry lifetimes. The snapshot loads without a `KalmanContext`
+    (`fink_fat_io::snapshot::load(path)`), and its layout is unchanged
+    (`SNAPSHOT_VERSION` 7).
+  - The visit's observer comes through the `VisitEphemeris` trait
+    (`SiteEphemeris` in production), so the visit loop runs offline in
+    tests.
+  - Removed: the whole-collection pruning passes (`cap_top_b_per_lineage`,
+    `apply_n_scan_pruning`, `purge_stale_lineages`), which only the tests
+    used; the per-lineage passes are unchanged.
 - **Per-lineage storage during a night** (`NightSession`): the live branches
-  are held lineage by lineage (`branching::lineage_slots`). A visit rewrites
+  are held lineage by lineage (`tracking::session::slots`). A visit rewrites
   only the lineages that branched instead of moving and regrouping the whole
   live set, and the end-of-night N-scan and stale purge run lineage by
   lineage, in parallel. Each branch's pre-filter path is stored with it.

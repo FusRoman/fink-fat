@@ -1,11 +1,11 @@
 //! # Lineage-filter settings (`LineageFilterConfig`)
 //!
 //! The settings of the Kalman filter each lineage carries
-//! ([`LineageFilter`](crate::topocentric_kf::lineage_filter::LineageFilter)),
+//! ([`LineageFilter`](crate::tracking::lineage_filter::LineageFilter)),
 //! in the order they act at a visit:
 //!
 //! 1. `search_region_chi2` sizes the cone in which the visit's candidates
-//!    are looked for ([`SearchRegion`](crate::topocentric_kf::search_region::SearchRegion));
+//!    are looked for ([`SearchRegion`](crate::tracking::association::region::SearchRegion));
 //! 2. `gate_chi2` is the χ² gate a candidate's innovation must pass before
 //!    it updates the filter;
 //! 3. `slope_parameter_g` removes the phase term from the absolute
@@ -19,7 +19,7 @@ use crate::{
         error::FieldError,
         validate_helpers::{check_finite_in_range, check_finite_positive},
     },
-    topocentric_kf::branching::detection_probability,
+    tracking::photometry,
 };
 
 /// Gate, search-region and photometric settings of the lineage filters.
@@ -51,13 +51,13 @@ pub struct LineageFilterConfig {
     /// object here has). `None` exists to isolate this term's effect when
     /// reading a run, not as a normal operating mode.
     ///
-    /// See [`DEFAULT_SLOPE_PARAMETER_G`](crate::topocentric_kf::branching::detection_probability::DEFAULT_SLOPE_PARAMETER_G).
+    /// See [`DEFAULT_SLOPE_PARAMETER_G`](crate::tracking::photometry::DEFAULT_SLOPE_PARAMETER_G).
     pub slope_parameter_g: Option<f64>,
 
     /// χ² size of the search region only, decoupled from `gate_chi2`.
     ///
     /// Dimensionless, strictly positive. The cone radius of the
-    /// [`SearchRegion`](crate::topocentric_kf::search_region::SearchRegion)
+    /// [`SearchRegion`](crate::tracking::association::region::SearchRegion)
     /// is `√(search_region_chi2 · λ_max(S))`, bounded by the radius strategy
     /// of the advance parameters.
     ///
@@ -74,7 +74,7 @@ impl Default for LineageFilterConfig {
     fn default() -> Self {
         Self {
             gate_chi2: 23.0,
-            slope_parameter_g: Some(detection_probability::DEFAULT_SLOPE_PARAMETER_G),
+            slope_parameter_g: Some(photometry::DEFAULT_SLOPE_PARAMETER_G),
             search_region_chi2: 400.0,
         }
     }

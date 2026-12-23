@@ -11,7 +11,7 @@
 //! `tracking_analysis`) read the whole run back ([`read_log`]).
 
 use camino::Utf8Path;
-use fink_fat_engine::topocentric_kf::branching::ArchivedTrajectory;
+use fink_fat_engine::tracking::ArchivedTrajectory;
 
 use crate::{error::Result, framed_file};
 
@@ -82,7 +82,7 @@ impl Appender {
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
-    use fink_fat_engine::topocentric_kf::{branching::BranchId, single_kalman::KFStateSnapshot};
+    use fink_fat_engine::{kalman::KalmanFilterSnapshot, tracking::BranchId};
     use tempfile::TempDir;
 
     use super::*;
@@ -103,7 +103,7 @@ mod tests {
             n_real_updates: 3,
             last_real_update_step: id as usize,
             archived_at_step: id as usize + 10,
-            map_state: KFStateSnapshot {
+            map_state: KalmanFilterSnapshot {
                 state: [x, 0.1, 0.2, 0.3, 1e-3, 2.0],
                 covariance: [x; 36],
                 epoch: 60_000.0 + x,

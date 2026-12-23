@@ -22,7 +22,7 @@ pub fn plot_track_length_histogram(stats: &SnapshotStats, output_path: &Utf8Path
 
 /// Histogram of each lineage's best `cumulative_llr` across the snapshot —
 /// the same per-lineage aggregate
-/// `purge_stale_lineages`/`stale_llr_floor` gate on, so this is the
+/// `purge_one_lineage`/`stale_llr_floor` gate on, so this is the
 /// distribution to look at when calibrating that config value against a
 /// real run.
 pub fn plot_cumulative_llr_per_lineage_histogram(

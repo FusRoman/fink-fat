@@ -29,7 +29,7 @@ use crate::{
         units::de_time_days,
         validate_helpers::check_finite_positive,
     },
-    topocentric_kf::lineage_filter::from_orbit::OrbitPrior,
+    kalman::OrbitPrior,
 };
 
 /// Parameters of the initial orbit determination of the chains, and of the

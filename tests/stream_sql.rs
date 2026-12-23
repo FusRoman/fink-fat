@@ -83,7 +83,7 @@ use common::{
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     seeding::SeedingContext,
-    topocentric_kf::branching::{Branch, BranchCollection, RunId},
+    tracking::{Branch, BranchCollection, RunId},
 };
 use fink_fat_sql::{
     SqlError, Survey,
@@ -181,7 +181,7 @@ fn sync_nights<'a>(
     night_ids: &[NightId],
     config: &'a EngineConfig,
     ctx: &'a KalmanContext,
-) -> BranchCollection<'a, 'a> {
+) -> BranchCollection {
     let mut collection = new_run();
     for &night_id in night_ids {
         collection = advance(collection, obs_dataset, night_id, config, ctx);
@@ -209,7 +209,7 @@ fn one_night_ahead<'a>(
     night_ids: &[NightId],
     config: &'a EngineConfig,
     ctx: &'a KalmanContext,
-) -> (BranchCollection<'a, 'a>, NightId) {
+) -> (BranchCollection, NightId) {
     let mut collection = new_run();
     for &night_id in night_ids {
         collection = advance(collection, obs_dataset, night_id, config, ctx);
@@ -236,7 +236,7 @@ fn one_night_ahead<'a>(
 /// mistake, a partial restore. Its id.
 fn delete_a_referenced_observation(
     client: &mut Client,
-    branches: &[&Branch<'_, '_>],
+    branches: &[&Branch],
     night_id: NightId,
 ) -> i64 {
     let ids = referenced_obs_ids(branches);
@@ -292,8 +292,7 @@ fn a_replay_publishes_what_convert_would_load() {
     );
     assert_eq!(file_len(&StreamPaths::under(&config).sql_outbox), 0);
 
-    let ctx = kalman_context(&config);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     let last_synced = last_synced_night(&mut client);
     assert_eq!(
         last_synced,
@@ -915,8 +914,7 @@ fn a_restarted_tracker_is_refused_until_it_adopts_the_database() {
     assert_eq!(adopted.n_nights_synced, 1);
     assert_eq!(adopted.n_sync_failures, 0);
 
-    let ctx = kalman_context(&second_config);
-    let collection = final_collection(&ctx, &second_config);
+    let collection = final_collection(&second_config);
     let second_run = run_position(&collection);
     assert_ne!(second_run.run_id, first_run.run_id);
     let state = sync_state_record(&mut client);
@@ -1011,8 +1009,7 @@ fn a_database_outage_is_caught_up_at_restart() {
     assert_eq!(up.n_observations_inserted, alerts.len() as u64);
     assert_eq!(file_len(&outbox), 0);
 
-    let ctx = kalman_context(&config);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     assert_eq!(
         count(&mut client, "SELECT count(*) FROM observations"),
         alerts.len() as i64
@@ -1186,14 +1183,13 @@ fn the_v3_migration_upgrades_a_v2_database_with_data() {
     let alerts = synthetic_alerts(&obs_dataset);
     // Archiving: the kept archive rows are part of what is upgraded.
     let config = archiving_engine_config(&storage_dir(&tmp, "upgrade"));
-    let ctx = kalman_context(&config);
     let mut client = connect();
 
     // The data a V2 deployment would hold: the rows a run publishes.
     reset_database(&mut client);
     replay(alerts, database(&database_url()), &config);
     let observations = observation_rows(&mut client);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     let archived = build_archived_rows(&collection.archived);
     assert!(!archived.is_empty(), "the fixture archives trajectories");
 

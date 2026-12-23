@@ -1,5 +1,5 @@
 //! Night-after-night multi-hypothesis-tracking evaluation: drives
-//! [`BranchCollection::advance_one_night`](fink_fat_engine::topocentric_kf::branching::BranchCollection::advance_one_night)
+//! [`BranchCollection::advance_one_night`](fink_fat_engine::tracking::BranchCollection::advance_one_night)
 //! across a whole dataset and reports timing,
 //! branching volume, gold-trajectory recall/purity/completeness, LLR
 //! confidence, and Kalman error-box sizing — per night and aggregated.

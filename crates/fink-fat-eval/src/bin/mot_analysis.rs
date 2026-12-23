@@ -26,25 +26,20 @@ use fink_fat_engine::{
         EngineConfig, kalman_context::KalmanContext, lineage_filter_config::LineageFilterConfig,
         night_advance_params::NightAdvanceParams,
     },
+    kalman::{KalmanFilter, sky::wrap_angle},
     seeding::SeedingContext,
     sky_index::{
         bucket::{BucketIndex, build_alert_bucket_index},
         clutter_density::local_clutter_density,
         healpix_binner::HealpixBinner,
     },
-    topocentric_kf::{
-        branching::{
-            Branch,
-            candidate_search::find_candidates,
-            orchestrate::{lineage_might_be_in_visit, prefilter_path, resolve_observer_state},
-            prefilter::{PrefilterPath, Window},
-            visit::{Visit, group_observations_into_visits},
-        },
-        lineage_filter::{
-            LineageFilter, Rejection,
-            from_arc::{ARC_NIGHTS, ArcOrbitDetermination, filter_from_first_nights},
-        },
-        single_kalman::{KFState, update::wrap_angle},
+    tracking::{
+        Branch, PredictedFilter, SiteEphemeris, VisitEphemeris, VisitSettings,
+        association::candidates::find_candidates,
+        lineage_filter::{FilterModel, Rejection},
+        prefilter::{PrefilterPath, Window, lineage_might_be_in_visit, prefilter_path},
+        seed::{ARC_NIGHTS, ArcOrbitDetermination, filter_from_first_nights},
+        visit::{Visit, group_observations_into_visits},
     },
 };
 use fink_fat_eval::{
@@ -421,12 +416,12 @@ impl TruncationReason {
     }
 }
 
-/// JSON-serializable mirror of `KFState`'s existing (`rkyv`-only)
-/// `KFStateSnapshot` — same flat fields, built via `.to_snapshot()`, just
+/// JSON-serializable mirror of the (`rkyv`-only)
+/// `KalmanFilterSnapshot` — same flat fields, built via `.to_snapshot()`, just
 /// re-exposed with `serde::Serialize` so a failure case can be dumped to
 /// disk without touching `fink-fat-engine`.
 #[derive(Debug, Clone, serde::Serialize)]
-struct KFStateDump {
+struct KalmanFilterDump {
     state: [f64; 6],
     /// 6x6 covariance, column-major (36 entries) — `Vec` rather than a
     /// fixed array since `serde`'s array impl doesn't cover this length.
@@ -438,8 +433,8 @@ struct KFStateDump {
     nis_ema: Option<f64>,
 }
 
-impl From<&KFState<'_>> for KFStateDump {
-    fn from(kf: &KFState<'_>) -> Self {
+impl From<&KalmanFilter> for KalmanFilterDump {
+    fn from(kf: &KalmanFilter) -> Self {
         let s = kf.to_snapshot();
         Self {
             state: s.state,
@@ -468,13 +463,13 @@ struct FailureCaseDump {
     observation: Observation,
     /// The filter predicted to `predict_epoch` — `None` when that
     /// propagation is what failed.
-    predicted_state: Option<KFStateDump>,
+    predicted_state: Option<KalmanFilterDump>,
     /// The filter just *before* the `predict_to(predict_epoch,
-    /// predict_r_obs, predict_v_obs)` call. Replaying `KFState::predict`
+    /// predict_r_obs, predict_v_obs)` call. Replaying `KalmanFilter::predict`
     /// on it against the same epoch/observer geometry reveals which
-    /// `PropagateError` variant stopped it (Kepler solver failure, singular
+    /// `PredictError` variant stopped it (Kepler solver failure, singular
     /// Jacobian, or ρ leaving the sane range).
-    pre_predict_state: KFStateDump,
+    pre_predict_state: KalmanFilterDump,
     predict_epoch: f64,
     predict_r_obs: [f64; 3],
     predict_v_obs: [f64; 3],
@@ -556,7 +551,7 @@ struct ShortDtMissDump {
     /// The true observation the search missed.
     observation: Observation,
     /// The predicted filter at the time of the miss.
-    predicted_state: KFStateDump,
+    predicted_state: KalmanFilterDump,
 }
 
 /// Snapshot of a `SearchedButNotMatched` case at the first or second
@@ -576,7 +571,7 @@ struct BootstrapStepDump {
     cross_track_arcsec: Option<f64>,
     nis: Option<f64>,
     observation: Observation,
-    predicted_state: KFStateDump,
+    predicted_state: KalmanFilterDump,
 }
 
 /// One trajectory's MOT contamination study: how many candidates (true +
@@ -1267,6 +1262,10 @@ fn study_kalman_asteroid(
         // a new window — carrying the previous end knot over, as production
         // does — and when the branch is replaced by a freshly updated one.
         let advance_params = &engine_config.advance_params;
+        let settings = VisitSettings {
+            filter: FilterModel::new(context, filter_config),
+            params: advance_params,
+        };
         let window_origin = night_data.visits.iter().find_map(|pv| {
             geometry_cache
                 .get(obs_dataset, context, pv.visit.representative_obs)
@@ -1295,10 +1294,8 @@ fn study_kalman_asteroid(
                 advance_params.prefilter_window_days,
                 pv.visit.epoch,
             );
-            let observer_at = |epoch| {
-                resolve_observer_state(obs_dataset, context, pv.visit.representative_obs, epoch)
-                    .ok()
-            };
+            let site = SiteEphemeris::new(obs_dataset, context);
+            let observer_at = |epoch| site.observer(pv.visit.representative_obs, epoch);
             let carried = match &prefilter {
                 Some((current, _)) if *current == window && !path_is_stale => None,
                 Some((_, path)) if !path_is_stale => Some(path.end_knot()),
@@ -1309,9 +1306,9 @@ fn study_kalman_asteroid(
                     &tmp_branch_visit,
                     window,
                     carried,
-                    observer_at(window.start),
-                    observer_at(window.end),
-                    advance_params,
+                    observer_at(window.start).as_ref(),
+                    observer_at(window.end).as_ref(),
+                    settings,
                 );
                 prefilter = Some((window, path));
                 path_is_stale = false;
@@ -1321,7 +1318,7 @@ fn study_kalman_asteroid(
                 path,
                 &pv.visit,
                 &pv.bucket_index,
-                advance_params,
+                advance_params.quick_reject_radius_rad,
                 spatial_binner,
             );
 
@@ -1330,31 +1327,33 @@ fn study_kalman_asteroid(
             }
             visit_prefilter_passed[visit_index] = true;
 
-            let Some((visit_r_obs, visit_v_obs)) =
+            let Some(visit_observer) =
                 geometry_cache.get(obs_dataset, context, pv.visit.representative_obs)
             else {
                 continue;
             };
+            // The visit's prediction borrows its parent: keep the branch as
+            // it was before the visit, `tmp_branch_visit` advances below.
+            let visit_parent = tmp_branch_visit.clone();
             let Ok(predicted_filter) =
-                tmp_branch_visit
+                visit_parent
                     .filter
-                    .predict_to(pv.visit.epoch, visit_r_obs, visit_v_obs)
+                    .predict_to(&context.config, pv.visit.epoch, &visit_observer)
             else {
                 continue;
             };
             let Some(search_region) = predicted_filter.search_region(
+                filter_config,
                 engine_config.advance_params.obs_noise.into(),
                 engine_config.advance_params.radius_strategy,
             ) else {
                 continue;
             };
 
-            // Same candidate search as
-            // `orchestrate::spawn_branches_for_lineage`, so `not_matched%`
-            // measures the engine.
+            // Same candidate search as `association::associate`, so
+            // `not_matched%` measures the engine.
             let candidates = find_candidates(
                 &search_region,
-                tmp_branch_visit.track_ids().to_vec(),
                 &pv.bucket_index,
                 spatial_binner,
                 filter_config.gate_chi2,
@@ -1366,25 +1365,25 @@ fn study_kalman_asteroid(
             // counts) + shadow evaluation of the whole filter suite. The
             // filters themselves never see the ground truth.
             let is_true: Vec<bool> = candidates
-                .matches
                 .iter()
                 .map(|c| traj_map.get(c.observation.id()) == Some(&traj_id))
                 .collect();
             // Same clutter background the engine already uses to score
             // spawned branches (`observation_llr_delta` in
-            // `orchestrate::spawn_branches_for_lineage`) — reused here by
+            // `association::associate`) — reused here by
             // `TopKGate` to rank candidates one stage earlier.
             let region_center = EquCoord::new(
-                candidates.search_region.center_ra(),
+                search_region.center_ra(),
                 0.,
-                candidates.search_region.center_dec(),
+                search_region.center_dec(),
                 0.,
             );
             let clutter_density =
                 local_clutter_density(&pv.bucket_index, spatial_binner, &region_center);
             let filter_ctx = FilterContext::new(
-                &candidates.search_region,
+                &search_region,
                 &predicted_filter,
+                filter_config,
                 Some(last_accepted),
                 pv.visit.epoch,
                 branch.n_real_updates,
@@ -1395,7 +1394,7 @@ fn study_kalman_asteroid(
                 filter_suite,
                 DEFAULT_CASCADE,
                 &filter_ctx,
-                &candidates.matches,
+                &candidates,
                 &is_true,
                 &mut shadow,
             );
@@ -1411,7 +1410,7 @@ fn study_kalman_asteroid(
                 // real observations — see `VisitStat::from_masks`,
                 // just above, for the equivalent check used for the
                 // per-visit contamination counts).
-                for cand in candidates.matches.iter() {
+                for cand in candidates.iter() {
                     let obs = cand.observation;
 
                     if let Some(&slot) = obs_id_to_slot.get(obs.id())
@@ -1425,6 +1424,7 @@ fn study_kalman_asteroid(
                         let diag = Some(geometry_diagnostic(
                             &predicted_filter,
                             obs,
+                            filter_config,
                             &engine_config.advance_params,
                         ));
                         outcomes[slot] = ObsOutcome {
@@ -1443,6 +1443,7 @@ fn study_kalman_asteroid(
 
                         if let Ok(new_branch) = Branch::from_observation(
                             &predicted_filter,
+                            settings.filter,
                             &tmp_branch_visit,
                             obs,
                             0.,
@@ -1482,12 +1483,15 @@ fn study_kalman_asteroid(
                 let canonical_predicted =
                     geometry_cache
                         .get(obs_dataset, context, obs)
-                        .and_then(|(obs_r, obs_v)| {
-                            branch.filter.predict_to(obs.mjd_tt(), obs_r, obs_v).ok()
+                        .and_then(|observer| {
+                            branch
+                                .filter
+                                .predict_to(&context.config, obs.mjd_tt(), &observer)
+                                .ok()
                         });
-                let diag = canonical_predicted
-                    .as_ref()
-                    .map(|cp| geometry_diagnostic(cp, obs, &engine_config.advance_params));
+                let diag = canonical_predicted.as_ref().map(|cp| {
+                    geometry_diagnostic(cp, obs, filter_config, &engine_config.advance_params)
+                });
                 outcomes[slot] = ObsOutcome {
                     reason,
                     dt_since_last_real_update,
@@ -1562,9 +1566,9 @@ fn study_kalman_asteroid(
                 // components (erratic Kalman-gain jumps, eventually ρ
                 // crossing zero into the ill-conditioned region and
                 // diverging outright).
-                let Some((obs_epoch, obs_r, obs_v)) = geometry_cache
+                let Some((obs_epoch, obs_observer)) = geometry_cache
                     .get(obs_dataset, context, current_obs)
-                    .map(|(r, v)| (current_obs.mjd_tt(), r, v))
+                    .map(|observer| (current_obs.mjd_tt(), observer))
                 else {
                     // No resolvable geometry for this specific exposure —
                     // skip just this observation rather than corrupt the
@@ -1584,7 +1588,8 @@ fn study_kalman_asteroid(
                 // iteration the filter must be predicted to `current_obs`'s
                 // own epoch, not shared across the whole night (see the
                 // visits-loop doc above).
-                let failure_dump_of = |predicted: Option<&LineageFilter<'_, '_>>| FailureCaseDump {
+                let (obs_r, obs_v) = (obs_observer.position, obs_observer.velocity);
+                let failure_dump_of = |predicted: Option<&PredictedFilter<'_>>| FailureCaseDump {
                     traj_id: traj_id.to_string(),
                     night_id: night_id.0,
                     step,
@@ -1600,22 +1605,27 @@ fn study_kalman_asteroid(
                     state_history: state_history.clone(),
                 };
 
-                let predicted_filter = match branch.filter.predict_to(obs_epoch, obs_r, obs_v) {
-                    Ok(predicted) => predicted,
-                    Err(_) => {
-                        stop_reason = TruncationReason::CollapsedByPropagation;
-                        if DumpBudgets::try_reserve(
-                            &dump_budgets.propagation_failures,
-                            MAX_DUMPED_CASES_PER_REASON * DUMP_BUDGET_MULTIPLIER,
-                        ) {
-                            failure_dump = Some(failure_dump_of(None));
+                let predicted_filter =
+                    match branch
+                        .filter
+                        .predict_to(&context.config, obs_epoch, &obs_observer)
+                    {
+                        Ok(predicted) => predicted,
+                        Err(_) => {
+                            stop_reason = TruncationReason::CollapsedByPropagation;
+                            if DumpBudgets::try_reserve(
+                                &dump_budgets.propagation_failures,
+                                MAX_DUMPED_CASES_PER_REASON * DUMP_BUDGET_MULTIPLIER,
+                            ) {
+                                failure_dump = Some(failure_dump_of(None));
+                            }
+                            break 'night_loop;
                         }
-                        break 'night_loop;
-                    }
-                };
+                    };
 
                 let new_branch = match Branch::from_observation(
                     &predicted_filter,
+                    FilterModel::new(context, filter_config),
                     &branch,
                     current_obs,
                     0.,
@@ -1643,23 +1653,17 @@ fn study_kalman_asteroid(
                 branch = new_branch;
 
                 let kf = branch.filter.kf();
-                let p = &kf.covariance;
+                let p = kf.covariance();
+                let x = kf.state();
                 state_history.push(StateHistoryPoint {
                     step,
                     epoch: obs_epoch,
                     n_real_updates: branch.n_real_updates,
                     dt_since_last_real_update: obs_epoch - last_real_update_epoch,
-                    state: [
-                        kf.state[0],
-                        kf.state[1],
-                        kf.state[2],
-                        kf.state[3],
-                        kf.state[4],
-                        kf.state[5],
-                    ],
+                    state: [x[0], x[1], x[2], x[3], x[4], x[5]],
                     p_rho_au2: p[(4, 4)],
                     p_rho_dot_au2: p[(5, 5)],
-                    nis_ema: kf.nis_ema.unwrap_or(f64::NAN),
+                    nis_ema: kf.nis_ema().unwrap_or(f64::NAN),
                     p_cross_rho_ra: p[(4, 0)],
                     p_asymmetry: (p - p.transpose())
                         .iter()
@@ -1763,17 +1767,19 @@ fn along_cross_track_arcsec(
 
 /// How far was `obs` (a real observation) from what `predicted_filter`
 /// (already predicted to `obs`'s epoch — see callers) expected? The search
-/// region is the engine's own ([`LineageFilter::search_region`]), and so is
-/// the pre-update NIS ([`LineageFilter::normalized_innovation_squared`]).
+/// region is the engine's own ([`PredictedFilter::search_region`]), and so is
+/// the pre-update NIS ([`PredictedFilter::normalized_innovation_squared`]).
 fn geometry_diagnostic(
-    predicted_filter: &LineageFilter<'_, '_>,
+    predicted_filter: &PredictedFilter<'_>,
     obs: &Observation,
+    filter_config: &LineageFilterConfig,
     advance_params: &NightAdvanceParams,
 ) -> GeometryDiagnostic {
-    let kf = predicted_filter.kf();
+    let state = predicted_filter.kf().state();
     let nis = predicted_filter.normalized_innovation_squared(obs);
 
     let region = predicted_filter.search_region(
+        filter_config,
         advance_params.obs_noise.into(),
         advance_params.radius_strategy,
     );
@@ -1790,9 +1796,9 @@ fn geometry_diagnostic(
                 r.center_ra(),
                 r.center_dec(),
                 obs,
-                kf.state[2],
-                kf.state[3],
-                kf.state[1],
+                state[2],
+                state[3],
+                state[1],
             )
         })
         .map_or((None, None), |(a, c)| (Some(a), Some(c)));

@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 
-use fink_fat_engine::topocentric_kf::branching::AlertCounts;
+use fink_fat_engine::tracking::AlertCounts;
 
 use crate::journal::{JournalEntry, RejectReason};
 

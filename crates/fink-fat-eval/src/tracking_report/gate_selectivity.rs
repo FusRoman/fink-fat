@@ -12,7 +12,7 @@
 //! objects are contaminated more than the MBA majority.
 
 use ahash::AHashMap;
-use fink_fat_engine::topocentric_kf::branching::{Branch, orchestrate::GateRecord};
+use fink_fat_engine::tracking::{Branch, GateRecord};
 use photom::TrajId;
 
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
 const BUCKET_DEPTH: usize = 20;
 
 /// A lineage counts as "coasting" once it has gone this many nights without a
-/// real update — the population `purge_stale_lineages` would consider.
+/// real update — the population `purge_one_lineage` would consider.
 const COASTING_MIN_NIGHTS: usize = 2;
 
 /// Coarse class of a lineage for the LLR-floor diagnostic.
@@ -108,7 +108,7 @@ fn print_percentile_row(label: &str, xs: &[f64]) {
 /// best-LLR branch (class, `cumulative_llr`, `n_real_updates`) and freshest
 /// `last_real_update_step` (coasting age = `current_step − freshest`).
 pub fn print_coasting_llr_by_class(
-    branches: &[Branch<'_, '_>],
+    branches: &[Branch],
     ground_truth: &ObsTrajLookup,
     traj_population: &AHashMap<TrajId, Population>,
     current_step: usize,
@@ -131,7 +131,7 @@ pub fn print_coasting_llr_by_class(
         });
         e.freshest_update = e.freshest_update.max(b.last_real_update_step);
         // `>` so a NaN best_llr is replaced by any finite one (NaN comparisons
-        // are false), matching how `purge_stale_lineages` treats the group.
+        // are false), matching how `purge_one_lineage` treats the group.
         if b.cumulative_llr > e.best_llr || e.best_track.is_empty() {
             e.best_llr = b.cumulative_llr;
             e.best_n_updates = b.n_real_updates;
@@ -238,7 +238,7 @@ impl GateSelectivity {
     pub fn observe_night(
         &mut self,
         gate_records: &[GateRecord],
-        branches: &[Branch<'_, '_>],
+        branches: &[Branch],
         ground_truth: &ObsTrajLookup,
         traj_population: &AHashMap<TrajId, Population>,
     ) {

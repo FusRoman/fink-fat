@@ -26,15 +26,15 @@
 //! and
 //! [`EngineConfig::archive_log_path`](fink_fat_engine::engine_config::EngineConfig::archive_log_path).
 //!
-//! [`encode_snapshot_into`]: fink_fat_engine::topocentric_kf::branching::encode_snapshot_into
-//! [`decode_snapshot`]: fink_fat_engine::topocentric_kf::branching::decode_snapshot
+//! [`encode_snapshot_into`]: fink_fat_engine::tracking::encode_snapshot_into
+//! [`decode_snapshot`]: fink_fat_engine::tracking::decode_snapshot
 //! [`framed_log`]: fink_fat_engine::framed_log
-//! [`ArchivedTrajectory`]: fink_fat_engine::topocentric_kf::branching::ArchivedTrajectory
+//! [`ArchivedTrajectory`]: fink_fat_engine::tracking::ArchivedTrajectory
 //! [`EngineConfig::from_yaml_and_env`]: fink_fat_engine::engine_config::EngineConfig::from_yaml_and_env
-//! [`EphemState`]: fink_fat_engine::topocentric_kf::observer_state::EphemState
+//! [`EphemState`]: fink_fat_engine::ephemeris::EphemState
 //! [`KalmanContextConfig::build`]: fink_fat_engine::engine_config::kalman_context::KalmanContextConfig::build
-//! [`ut1::parse`]: fink_fat_engine::topocentric_kf::ut1::parse
-//! [`Freshness`]: fink_fat_engine::topocentric_kf::ut1::Freshness
+//! [`ut1::parse`]: fink_fat_engine::ephemeris::ut1::parse
+//! [`Freshness`]: fink_fat_engine::ephemeris::ut1::Freshness
 //! [`filter_directive`]: fink_fat_engine::logging::filter::filter_directive
 //! [`LinkPriorFile`]: fink_fat_engine::seeding::intra_night::LinkPriorFile
 //! [`SeedingContext::new`]: fink_fat_engine::seeding::SeedingContext::new

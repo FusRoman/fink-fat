@@ -3,7 +3,7 @@
 //! did.
 //!
 //! The engine decides and applies them
-//! (`fink_fat_engine::topocentric_kf::branching::lifecycle`), the SQL writers
+//! (`fink_fat_engine::tracking::lifecycle`), the SQL writers
 //! store them as text (`lineage_status.trash_reason`,
 //! `lineage_admin_commands.action` and `.outcome`), and the explorer reads
 //! them back to show the trash and queue commands. Each type has one text

@@ -92,7 +92,7 @@ impl GoldTrajectoryTracker {
 
     /// Whether `traj_id` ever had >= 2 observations within a *single* night
     /// over the run so far. Seeding in this pipeline is strictly intra-night
-    /// (see `fink_fat_engine::topocentric_kf::branching::discovery`), so an
+    /// (see `fink_fat_engine::tracking::discovery`), so an
     /// object that never satisfies this can never be picked up by any
     /// lineage no matter how its total observation count grows across
     /// nights — it is structurally unreachable, not a tracking failure.

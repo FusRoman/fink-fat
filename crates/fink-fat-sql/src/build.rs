@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use fink_fat_engine::topocentric_kf::branching::{ArchivedTrajectory, Branch, BranchCollection};
+use fink_fat_engine::tracking::{ArchivedTrajectory, Branch, BranchCollection};
 use nalgebra::Vector3;
 use rayon::prelude::*;
 

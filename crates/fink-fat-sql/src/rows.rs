@@ -2,12 +2,12 @@
 //! for `lineage_status` ([`crate::lifecycle`]).
 //!
 //! Plain data only — no I/O, no Postgres types. One struct per table, built
-//! by [`crate::build`] from a [`fink_fat_engine::topocentric_kf::branching::BranchCollection`]
+//! by [`crate::build`] from a [`fink_fat_engine::tracking::BranchCollection`]
 //! (or, for [`ObservationRow`], by the caller from its alerts) and consumed
 //! by [`crate::copy`]'s `COPY ... FROM STDIN BINARY` writers.
 
 use fink_fat_ades::survey::Survey;
-use fink_fat_engine::topocentric_kf::single_kalman::KFStateSnapshot;
+use fink_fat_engine::kalman::KalmanFilterSnapshot;
 
 /// Columns shared by the `kf_state` and `archived_trajectories` tables,
 /// mirroring the `fink-fat` binary's `converter::parquet::KfStateColumns` but as a per-row
@@ -61,7 +61,7 @@ impl KfStateFields {
     /// The equivalent [`KfStateFields`], a plain field-for-field copy (no
     /// unit conversion or validation — `kf`'s fields are already in the
     /// representation the `kf_state`/`archived_trajectories` columns expect).
-    pub fn from_snapshot(kf: &KFStateSnapshot) -> Self {
+    pub fn from_snapshot(kf: &KalmanFilterSnapshot) -> Self {
         Self {
             ra: kf.state[0],
             dec: kf.state[1],
@@ -219,12 +219,12 @@ pub struct LineageStatusRow {
     /// `active` or `trashed`.
     pub status: String,
     /// `seed`, `young` or `protected`
-    /// ([`LineageClass::as_column`](fink_fat_engine::topocentric_kf::branching::LineageClass::as_column)).
+    /// ([`LineageClass::as_column`](fink_fat_engine::tracking::LineageClass::as_column)).
     pub class: String,
     /// Night the lineage went to the trash; `None` when active or unnamed.
     pub trashed_at_night: Option<i64>,
     /// Why it went to the trash
-    /// ([`StaleReason::as_str`](fink_fat_engine::topocentric_kf::branching::StaleReason::as_str));
+    /// ([`StaleReason::as_str`](fink_fat_engine::tracking::StaleReason::as_str));
     /// `None` when active.
     pub trash_reason: Option<String>,
     /// Whether an admin ever reactivated it.

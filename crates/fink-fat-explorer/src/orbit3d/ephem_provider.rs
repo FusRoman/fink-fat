@@ -243,7 +243,7 @@ pub fn keplerian_from_attributable_state(
     v_obs: &Vector3<f64>,
     epoch_mjd_tt: f64,
 ) -> Option<Keplerian> {
-    use fink_fat_engine::topocentric_kf::conversion::attributable_to_cartesian;
+    use fink_fat_engine::kalman::attributable::attributable_to_cartesian;
 
     let cartesian = attributable_to_cartesian(state, r_obs, v_obs);
     keplerian_from_state(&cartesian.pos, &cartesian.vel, epoch_mjd_tt)

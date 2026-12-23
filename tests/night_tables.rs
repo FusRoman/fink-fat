@@ -32,7 +32,7 @@ use common::{
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
     seeding::SeedingContext,
-    topocentric_kf::branching::{
+    tracking::{
         AlertCounts, BranchId, LineageNightUpdate, NightReport,
         best_branch::{best_index, ranked_llr},
     },
@@ -181,8 +181,7 @@ fn every_published_night_has_its_report() {
             "lineage {lineage_id}, night {night_id}"
         );
     }
-    let ctx = kalman_context(&config);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     let n_new: i64 = summaries.iter().map(|s| s.4).sum();
     assert_eq!(n_new, collection.ids.next_lineage_id as i64);
     assert_eq!(first_night.len() as u64, collection.ids.next_lineage_id);
@@ -245,8 +244,8 @@ struct PublishedState {
 }
 
 /// [`night_fingerprint`] of the run's final snapshot and archive.
-fn engine_fingerprint(ctx: &KalmanContext, config: &EngineConfig) -> String {
-    let collection = final_collection(ctx, config);
+fn engine_fingerprint(config: &EngineConfig) -> String {
+    let collection = final_collection(config);
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
@@ -313,7 +312,7 @@ fn an_interrupted_night_publishes_the_same_reports() {
     .run()
     .expect("reference run");
     let reference = published_state(&mut client);
-    let reference_engine = engine_fingerprint(&reference_ctx, &reference_config);
+    let reference_engine = engine_fingerprint(&reference_config);
 
     // Interrupted inside a night, its last batches journaled but not
     // acknowledged: no night opened or closed during them, so their entries
@@ -369,7 +368,7 @@ fn an_interrupted_night_publishes_the_same_reports() {
     );
 
     assert_eq!(
-        engine_fingerprint(&ctx, &config),
+        engine_fingerprint(&config),
         reference_engine,
         "engine state"
     );

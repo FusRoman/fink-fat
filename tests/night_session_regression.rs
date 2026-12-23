@@ -55,7 +55,7 @@ use common::{
 use fink_fat_engine::{
     engine_config::EngineConfig,
     error::EngineError,
-    topocentric_kf::branching::{
+    tracking::{
         BranchCollection, IdCounters, NightSession, SNAPSHOT_FILENAME,
         visit::group_observations_into_visits,
     },
@@ -67,12 +67,12 @@ use photom::{NightId, observation_dataset::ObsDataset};
 /// Advance `collection` through `night_id`, as `fink-fat track` does (the
 /// seeding context is rebuilt from `config` each night: it is deterministic).
 fn advance<'a>(
-    collection: BranchCollection<'a, 'a>,
+    collection: BranchCollection,
     obs_dataset: &ObsDataset,
     night_id: NightId,
     config: &'a EngineConfig,
     ctx: &'a fink_fat_engine::engine_config::kalman_context::KalmanContext,
-) -> Result<BranchCollection<'a, 'a>, EngineError> {
+) -> Result<BranchCollection, EngineError> {
     let step = collection.current_step;
     collection.advance_one_night(
         &night_observations(obs_dataset, night_id),
@@ -176,7 +176,7 @@ fn resume_from_snapshot_matches_golden_fingerprint() {
     let saved_step = collection.current_step;
     let saved_branches = collection.branches.len();
     drop(collection);
-    let mut collection = snapshot::load(&snapshot_path, &ctx, &config).expect("load snapshot");
+    let mut collection = snapshot::load(&snapshot_path).expect("load snapshot");
     assert_eq!(collection.ids, saved_ids);
     assert_eq!(collection.last_closed_night_id, saved_last_closed);
     assert_eq!(collection.current_step, saved_step);

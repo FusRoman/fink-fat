@@ -4,7 +4,7 @@
 //! when the source Parquet file has one (see
 //! [`ObsDataset::iter_full_trajectory`]) — this module just flattens that
 //! index into an `ObsId -> TrajId` map for O(1) lookups while scoring a
-//! [`Branch`](fink_fat_engine::topocentric_kf::branching::Branch)'s seed
+//! [`Branch`](fink_fat_engine::tracking::Branch)'s seed
 //! pair against ground truth. It also reads a ground-truth trajectory's
 //! observations back ([`materialize_contiguous_traj`], [`dedupe_by_epoch`]).
 

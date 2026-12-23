@@ -25,7 +25,7 @@
 //! same rows again and they are skipped. No cursor to keep consistent.
 
 use camino::Utf8Path;
-use fink_fat_engine::topocentric_kf::branching::ArchivedTrajectory;
+use fink_fat_engine::tracking::ArchivedTrajectory;
 use fink_fat_io::framed_file;
 use fink_fat_sql::rows::ObservationRow;
 

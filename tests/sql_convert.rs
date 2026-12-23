@@ -166,7 +166,7 @@ fn assert_conversion_succeeded(
         // `archived_trajectories` only gains rows once a lineage goes
         // `max_lineage_lifetime_nights` (10, see tests/config.yaml) nights
         // without a real update and gets purged as stale (see
-        // `crate::topocentric_kf::branching::pruning::purge_stale_lineages`)
+        // `crate::tracking::pruning::purge_one_lineage`)
         // — not guaranteed within the nights this test tracks, so it's
         // exempted from the "at least one row" check and only has to exist.
         let must_hold_rows =

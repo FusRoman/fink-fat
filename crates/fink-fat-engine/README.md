@@ -205,12 +205,12 @@ phase is simply skipped.
 | Observation | `photom::observation_dataset::ObsDataset` | Detections with RA/Dec and their errors (rad), MJD TT, magnitude, band and observer. Provided by the [`photom`](https://crates.io/crates/photom) crate. |
 | Tracklet | `seeding::tracklet::Tracklet` | Every detection of one object in one night (at least two, `min_span` apart), with its apparent motion. |
 | Seed orbit | `seeding::SeedOrbit` | A chain of three tracklets on three nights, its detections, their observer states and its Gauss orbit. |
-| Filter state | `topocentric_kf::single_kalman::KFState` | One topocentric Kalman filter: 6-D attributable state, covariance, epoch, observer state, NIS EMA. `KFStateSnapshot` is its rkyv form. |
-| Lineage filter | `topocentric_kf::lineage_filter::LineageFilter` | One `KFState` with **one** association history (`track_ids`) and a running absolute-magnitude estimate. `LineageFilterSnapshot` is its rkyv form. |
-| Branch | `topocentric_kf::branching::Branch` | A `LineageFilter` with one specific association history, its cumulative LLR, and its ancestry (`lineage_id`, `branch_id`, `parent_branch_id`, N-scan anchor, last real update). |
+| Filter state | `kalman::KalmanFilter` | One topocentric Kalman filter: 6-D attributable state, covariance, epoch, observer state, NIS EMA. `KalmanFilterSnapshot` is its rkyv form. Usable on its own, outside the tracking (see [the filter](#the-topocentric-kalman-filter)). |
+| Lineage filter | `tracking::LineageFilter` | One `KalmanFilter` with **one** association history (`track_ids`) and a running absolute-magnitude estimate. `LineageFilterSnapshot` is its rkyv form. |
+| Branch | `tracking::Branch` | A `LineageFilter` with one specific association history, its cumulative LLR, and its ancestry (`lineage_id`, `branch_id`, `parent_branch_id`, N-scan anchor, last real update). |
 | Lineage | `lineage_id: u64` | Identity of a candidate object, started by a seed orbit. Several branches can share a lineage. |
-| Collection | `topocentric_kf::branching::BranchCollection` | All live branches, the night counter, the IDs consumed then pruned last night, and the trajectories archived during the current night. |
-| Archived trajectory | `topocentric_kf::branching::archive::ArchivedTrajectory` | Result of a lineage that stopped being propagated: designation, `track_ids`, cumulative LLR, final filter state (`map_state`), H estimate. |
+| Collection | `tracking::BranchCollection` | All live branches, the night counter, the IDs consumed then pruned last night, and the trajectories archived during the current night. |
+| Archived trajectory | `tracking::ArchivedTrajectory` | Result of a lineage that stopped being propagated: designation, `track_ids`, cumulative LLR, final filter state (`map_state`), H estimate. |
 
 **Why branch on the association history?** A filter estimates the orbit
 from a fixed list of observations. A branch decides *which* observation that
@@ -280,7 +280,19 @@ states of its detections are recomputed after a restart.
 
 *Symbols: see [Notation](#notation-kalman-filter).*
 
-`topocentric_kf::single_kalman`.
+`kalman`. The filter owns its state and borrows nothing: the tuning
+(`KalmanConfig`) and the observer's heliocentric state (`kalman::Observer`)
+are passed to each call, so it can follow one asteroid outside the engine:
+
+```rust
+let kf = KalmanFilter::from_orbit(&orbit, t0, &observer_t0, &OrbitPrior::default())?;
+let predicted = kf.predict(&config, t1, &observer_t1)?;
+if let Some(innovation) = predicted.innovation(&measurement)
+    && innovation.d2() <= gate
+{
+    let updated = predicted.update(&config, &innovation);
+}
+```
 
 **State.** The state is the attributable vector
 $\mathbf x = (\alpha, \delta, \dot\alpha, \dot\delta, \rho, \dot\rho)$ in
@@ -349,7 +361,7 @@ Numerical safeguards:
 
 *Symbols: see [Notation](#notation-kalman-filter).*
 
-`topocentric_kf::lineage_filter::LineageFilter`. Each branch carries one
+`tracking::LineageFilter`. Each branch carries one
 topocentric Kalman filter, started from the lineage's Gauss orbit. At each
 visit it offers:
 
@@ -381,7 +393,7 @@ from the `lineage_filter` section.
 
 *Symbols: see [Notation](#notation-photometry-search-region-and-mht-scoring).*
 
-`topocentric_kf::search_region`, built by `LineageFilter::search_region`.
+`tracking::association::region`, built by `PredictedFilter::search_region`.
 To find where a lineage expects its next detection, its filter is predicted
 to the visit epoch and gives one 2-D Gaussian of the sky position,
 $S_\mathrm{search} = HP^-H^\top + R_\mathrm{search}$ (`SkyGaussian`).
@@ -402,7 +414,7 @@ below).
 
 *Symbols: see [Notation](#notation-photometry-search-region-and-mht-scoring).*
 
-`topocentric_kf::branching`. This is track-oriented MHT branched on the
+`tracking`. This is track-oriented MHT branched on the
 association history, one lineage filter per branch, with top-B and N-scan
 pruning.
 
@@ -417,11 +429,11 @@ At LSST cadence a night holds hundreds of visits.
 
 `NightSession::advance_visit` (driven by `BranchCollection::advance_one_night`
 in batch). The live branches are stored lineage by lineage
-(`branching::lineage_slots`): a visit rewrites only the lineages that
+(`tracking::session::slots`): a visit rewrites only the lineages that
 branched. For each visit, the lineages near its alerts are processed in
 parallel:
 
-1. **Quick prefilter** (`branching::prefilter`): the night is cut into
+1. **Quick prefilter** (`tracking::prefilter`): the night is cut into
    windows of `prefilter_window_days` (default 1 h). When a window opens,
    each branch's filter is predicted at its end (two-body, covariance
    included); between that knot and the one at its start, the position is
@@ -437,10 +449,10 @@ parallel:
    `prefilter_wide_radius_rad` (default 1°) is tested at every visit.
 2. **Prediction and candidate search**: the lineage's filter is predicted to
    the visit epoch and its search region is built. The visit's HEALPix index
-   is queried with a cone (`branching::candidate_search`). Candidates pass a
+   is queried with a cone (`tracking::association::candidates`). Candidates pass a
    two-step gate: Mahalanobis distance within `gate_chi2` of the predicted
    Gaussian, then predictive likelihood ≥ `likelihood_threshold`.
-3. **Optional candidate filters** (`candidate_filters`): photometric
+3. **Optional candidate filters** (`tracking::association::cascade`): photometric
    consistency, cross-track distance, relative likelihood and top-K by
    combined score. Each filter is off when its parameter is 0.
 4. **Branching**: each candidate spawns a child branch
@@ -478,13 +490,13 @@ parallel:
   stale when its best branch has not had a real update for
   `max_lineage_lifetime_nights` and its LLR is below `stale_llr_floor`, or,
   whatever its LLR, after `hard_stale_nights`. A purged lineage is not lost:
-  its best branch (`branching::best_branch`: highest `cumulative_llr`, a
+  its best branch (`tracking::best_branch`: highest `cumulative_llr`, a
   non-finite value counted as 0, lowest `branch_id` on a tie — the rule the
   database and the explorer apply too) becomes an `ArchivedTrajectory` if it has at least
   `archive_min_real_updates` real updates. Stopping the propagation of a
   coasting lineage (whose error box keeps growing and mis-associating) and
   keeping its reconstruction are two separate concerns.
-- **Trash** (`branching::lifecycle`): a stale lineage that is **protected**
+- **Trash** (`tracking::lifecycle`): a stale lineage that is **protected**
   (at least `protected_min_real_updates` real updates over at least
   `protected_min_nights` nights, section `lifecycle`) is neither archived nor
   discarded. Its best protected branch, filter included, goes to
@@ -496,7 +508,7 @@ parallel:
   so it goes back to the trash if it goes stale again. Applied commands stay
   in `BranchCollection::pending_command_outcomes` until the database records
   them, and are never applied twice.
-- **Night report** (`branching::night_report`): the close also reports
+- **Night report** (`tracking::night_report`): the close also reports
   what the night did — visits, lineages with a real update that night
   (extended, or seeded by its discovery), lineages trashed, lineages
   reactivated — in `BranchCollection::last_night_report` (not persisted).
@@ -627,7 +639,7 @@ always uses `f64::total_cmp`.
 src/
 ├── engine_config/        YAML schema, units, validation
 │   ├── main_config.rs    EngineConfig (root), parse + validate
-│   ├── kalman_context.rs, single_kalman_config.rs
+│   ├── kalman_context.rs (ephemeris + KalmanConfig)
 │   ├── lineage_filter_config.rs, night_advance_params.rs, lifecycle_config.rs
 │   └── units.rs, validate_helpers.rs, log_level.rs, error.rs
 ├── seeding/              new objects: SeedingState, SeedingContext, config
@@ -637,16 +649,27 @@ src/
 │   ├── store.rs          window of tracklets, links and chains
 │   └── tracklet.rs, sky.rs, state.rs, context.rs, error.rs
 ├── sky_index/            HEALPix index of a visit's alerts, clutter density
-├── topocentric_kf/
-│   ├── conversion.rs, observer_state.rs, constants.rs
-│   ├── ut1.rs            EOP2 parsing, freshness policy of a kept copy
-│   ├── single_kalman/    KFState: propagate (Kepler + light time), update
-│   ├── lineage_filter/   LineageFilter (one Kalman per branch), from_orbit,
-│   │                     from_arc (start from a known arc)
-│   ├── search_region.rs  predicted sky Gaussian, search cone, radius strategy
-│   └── branching/        MHT: visit, night_session, orchestrate, candidate
-│                         search / filters, LLR, detection probability,
-│                         pruning, discovery, archive, BranchCollection
+├── ephemeris/            JPL ephemeris + UT1 → observer heliocentric state
+│   └── ut1.rs            EOP2 parsing, freshness policy of a kept copy
+├── kalman/               the topocentric Kalman filter, standalone
+│   ├── filter.rs         KalmanFilter, its snapshot and accessors
+│   ├── config.rs         KalmanConfig (process noise, solver, inflation)
+│   ├── init.rs           from_orbit, OrbitPrior
+│   ├── predict.rs        Kepler + light time, STM, SNC noise, inflation
+│   ├── innovation.rs     residual, S, d² — computed once per detection
+│   ├── update.rs         Joseph update, NIS EMA, angular variance floor
+│   └── attributable.rs, observer.rs, sky.rs, constants.rs
+├── tracking/             the MHT, in the order the data flows
+│   ├── visit.rs          a night's detections → visits
+│   ├── prefilter/        which lineages may be near a visit (paths, index)
+│   ├── association/      one lineage × one visit: region, candidates,
+│   │                     cascade, LLR score → branches
+│   ├── session/          NightSession: begin, advance_visit, close
+│   ├── pruning.rs        top-B, N-scan, stale purge (per lineage)
+│   ├── discovery.rs      leftovers → seeding → new lineages (seed.rs)
+│   ├── lineage_filter.rs LineageFilter, PredictedFilter
+│   ├── branch.rs, collection.rs, snapshot.rs, archive.rs, lifecycle.rs,
+│   └── night_report.rs, photometry.rs, observer.rs, best_branch.rs, …
 ├── logging/              LogTarget trait, target registry, filter directive
 ├── framed_log.rs         encoding of append-only length-prefixed rkyv logs
 └── error.rs              EngineError and shared error types
@@ -674,8 +697,10 @@ cargo test -p fink-fat-engine
 RUST_TEST_THREADS=1 RAYON_NUM_THREADS=2 cargo test -p fink-fat-engine   # as in CI
 ```
 
-Unit tests and `proptest` property tests live next to the code. Anything that
-holds a `KFState` needs a live `KalmanContext` (ephemeris loaded by
-`fink-fat-io`, from the network on first use), so
-end-to-end tracking is tested at the workspace level (`tests/`) and through
+Unit tests and `proptest` property tests live next to the code. The filter
+and the visit loop run offline on a synthetic scenario (`kalman::test_support`,
+`tracking::test_support`: an Earth-like observer, objects on circular orbits,
+seeded noise; `tracking::session::offline_tests`). Seeding and the night's
+close need the ephemeris (loaded by `fink-fat-io`, from the network on first
+use), so they are tested at the workspace level (`tests/`) and through
 `fink-fat-eval`.

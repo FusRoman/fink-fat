@@ -94,7 +94,7 @@ pub struct EngineConfig {
     /// Role in the engine
     /// ------------------
     /// Indexes each visit's detections, so that a lineage's cone query
-    /// ([`SearchRegion`](crate::topocentric_kf::search_region::SearchRegion))
+    /// ([`SearchRegion`](crate::tracking::association::region::SearchRegion))
     /// only scans the cells it overlaps.
     ///
     /// Trade-off
@@ -195,15 +195,15 @@ impl EngineConfig {
     /// `storage_path_buf().join(SNAPSHOT_FILENAME)`.
     pub fn snapshot_path(&self) -> Utf8PathBuf {
         self.storage_path_buf()
-            .join(crate::topocentric_kf::branching::SNAPSHOT_FILENAME)
+            .join(crate::tracking::SNAPSHOT_FILENAME)
     }
 
     /// Path to the append-only log of archived trajectories — see
-    /// [`crate::topocentric_kf::branching::ARCHIVE_LOG_FILENAME`]. Sibling of
+    /// [`crate::tracking::ARCHIVE_LOG_FILENAME`]. Sibling of
     /// [`Self::snapshot_path`] under `storage_path`.
     pub fn archive_log_path(&self) -> Utf8PathBuf {
         self.storage_path_buf()
-            .join(crate::topocentric_kf::branching::ARCHIVE_LOG_FILENAME)
+            .join(crate::tracking::ARCHIVE_LOG_FILENAME)
     }
 
     /// Parse and validate an [`EngineConfig`] from YAML text, without any
@@ -389,7 +389,7 @@ mod engine_config_tests {
     use approx::{assert_relative_eq, assert_ulps_eq};
     use proptest::prelude::*;
 
-    use crate::topocentric_kf::search_region::RadiusStrategy;
+    use crate::tracking::association::region::RadiusStrategy;
 
     /* --------------------------------------------------------------------- */
     /*  Helpers                                                              */

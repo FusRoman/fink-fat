@@ -10,7 +10,7 @@ use photom::{
 };
 use serde::{Deserialize, Serialize};
 
-use fink_fat_engine::topocentric_kf::branching::BranchCollection;
+use fink_fat_engine::tracking::BranchCollection;
 
 use crate::stats::{MetricStats, fmt_stats, metric_stats};
 
@@ -32,7 +32,7 @@ pub struct SnapshotStats {
     pub track_length_per_branch_samples: Vec<f64>,
     /// Best (max) `cumulative_llr` per distinct `lineage_id` — the same
     /// per-lineage aggregate
-    /// [`purge_stale_lineages`](fink_fat_engine::topocentric_kf::branching::pruning::purge_stale_lineages)
+    /// [`purge_one_lineage`](fink_fat_engine::tracking::pruning::purge_one_lineage)
     /// gates on, exposed here to help calibrate
     /// `NightAdvanceParams::stale_llr_floor` against a real snapshot instead
     /// of guessing a value.
@@ -49,7 +49,7 @@ pub struct SnapshotStats {
 }
 
 pub fn compute_snapshot_stats(
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     obs_to_night: &AHashMap<ObsId, NightId>,
 ) -> SnapshotStats {
     let len_samples: Vec<f64> = collection

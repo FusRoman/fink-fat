@@ -125,7 +125,7 @@ use fink_fat_engine::{
         EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
     },
     seeding::SeedingContext,
-    topocentric_kf::branching::{AdminCommand, BranchCollection},
+    tracking::{AdminCommand, BranchCollection},
 };
 use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::rows::ObservationRow;
@@ -267,7 +267,7 @@ struct OpenNight<'ctx, 'cfg> {
 enum Phase<'ctx, 'cfg> {
     /// No open night; the collection the next night will start from
     /// (boxed, like the open night: both are much larger than `Poisoned`).
-    Idle(Box<BranchCollection<'ctx, 'cfg>>),
+    Idle(Box<BranchCollection>),
     /// A night is open (boxed: much larger than the other variants).
     Open(Box<OpenNight<'ctx, 'cfg>>),
     /// Placeholder left by `std::mem::replace` while a transition moves the
@@ -370,7 +370,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     ) -> Result<Self> {
         std::fs::create_dir_all(engine_config.storage_path())?;
         let paths = StreamPaths::under(engine_config);
-        let collection = snapshot::load_or_start(&paths.snapshot, kalman_context, engine_config)?;
+        let collection = snapshot::load_or_start(&paths.snapshot)?;
         let archive = archive::Appender::open(&paths.archive)?;
         let (journal, entries) = NightJournal::open(&paths.journal)?;
         let ingestor = Ingestor::new(config.ingest.quality_cuts, config.ingest.conversion);
@@ -621,7 +621,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// pass a collection it owns while the driver is borrowed.
     fn sync_collection(
         sink: Option<&mut SqlSink>,
-        collection: &mut BranchCollection<'ctx, 'cfg>,
+        collection: &mut BranchCollection,
         lifecycle_config: &LifecycleConfig,
         stats: &mut DriverStats,
     ) {
@@ -1210,7 +1210,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
 
 /// Drop what a sync wrote from the collection's pending lists: the admin
 /// command outcomes and the night reports.
-fn clear_published_pending(collection: &mut BranchCollection<'_, '_>) {
+fn clear_published_pending(collection: &mut BranchCollection) {
     collection.pending_command_outcomes.clear();
     collection.pending_night_reports.clear();
 }

@@ -15,7 +15,7 @@ use common::{
     CONFIG_PATH, FIRST_NIGHT, HARD_STALE_NIGHTS, archived_hash, sorted_night_paths,
     write_combined_parquet,
 };
-use fink_fat_engine::topocentric_kf::branching::{ARCHIVE_LOG_FILENAME, SNAPSHOT_FILENAME};
+use fink_fat_engine::tracking::{ARCHIVE_LOG_FILENAME, SNAPSHOT_FILENAME};
 use fink_fat_io::{archive, snapshot};
 use tempfile::TempDir;
 

@@ -38,7 +38,7 @@
 //! ([`request_reset`]): the next such sync then resets the tables to the
 //! engine's run instead ([`SyncPlan::Reset`]).
 
-use fink_fat_engine::topocentric_kf::branching::{IdCounters, RunId};
+use fink_fat_engine::tracking::{IdCounters, RunId};
 use postgres::GenericClient;
 
 use crate::SqlError;

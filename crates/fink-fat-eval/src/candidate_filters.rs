@@ -12,14 +12,17 @@
 //! rate. The per-filter counters exist precisely to measure that trade-off
 //! before anything is ported into the engine's `filter_candidates`.
 
-use fink_fat_engine::topocentric_kf::{
-    branching::{
-        candidate_search::CandidateMatch,
-        llr_score::{observation_llr_delta, photometric_llr_delta},
+use fink_fat_engine::{
+    engine_config::lineage_filter_config::LineageFilterConfig,
+    kalman::sky::wrap_angle,
+    tracking::{
+        PredictedFilter,
+        association::{
+            candidates::CandidateMatch,
+            region::SearchRegion,
+            score::{observation_llr_delta, photometric_llr_delta},
+        },
     },
-    lineage_filter::LineageFilter,
-    search_region::SearchRegion,
-    single_kalman::update::wrap_angle,
 };
 use nalgebra::Vector2;
 use outfit::constants::RAD2ARC;
@@ -75,14 +78,15 @@ impl<'a> FilterContext<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         region: &'a SearchRegion,
-        predicted_filter: &LineageFilter<'_, '_>,
+        predicted_filter: &PredictedFilter<'_>,
+        lineage_config: &LineageFilterConfig,
         last_accepted: Option<LastAccepted>,
         visit_epoch: f64,
         n_real_updates: usize,
         clutter_density: f64,
         photometric_sigma_mag: f64,
     ) -> Self {
-        let state = &predicted_filter.kf().state;
+        let state = predicted_filter.kf().state();
         let (ra_dot, dec_dot, mean_dec) = (state[2], state[3], state[1]);
         let vx = ra_dot * mean_dec.cos();
         let vy = dec_dot;
@@ -99,7 +103,7 @@ impl<'a> FilterContext<'a> {
         Self {
             region,
             visit_epoch,
-            predicted_mag: predicted_filter.predicted_apparent_magnitude(),
+            predicted_mag: predicted_filter.predicted_apparent_magnitude(lineage_config),
             motion,
             sigma_cross_arcsec,
             last_accepted,
@@ -361,8 +365,8 @@ impl CandidateFilter for RelativeLikelihoodGate {
 /// Hard cap on candidates per visit: score every candidate with the same
 /// combined log-likelihood-ratio the engine already uses to rank *branches*
 /// downstream (`observation_llr_delta` + `photometric_llr_delta`, see
-/// `orchestrate::spawn_branches_for_lineage` and
-/// `pruning::cap_top_b_per_lineage`, which sorts by this exact quantity),
+/// `tracking::association::associate` and
+/// `pruning::cap_one_lineage`, which sorts by this exact quantity),
 /// and keep only the `k` best — applied one stage earlier, on raw
 /// candidates, before any branch exists. Unlike the boolean gates above,
 /// this guarantees `keep_mask` never returns more than `k` `true`s, so a

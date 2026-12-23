@@ -10,7 +10,7 @@
 use nalgebra::{Vector3, Vector6};
 use outfit::OrbitalElements;
 
-use fink_fat_engine::topocentric_kf::conversion::attributable_to_cartesian;
+use fink_fat_engine::kalman::attributable::attributable_to_cartesian;
 
 /// Dynamical family of an asteroid, classified from its (semi-major axis,
 /// eccentricity) based on the IMCCE SSP population table:

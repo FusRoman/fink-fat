@@ -15,7 +15,7 @@ pub(super) const PLOT_DESCRIPTION: &str = "Evolution of the range and range-rate
 
 /// Core plot-reading concepts, shown before the glossary. ρ/ρ̇ are the last
 /// two components of the attributable-coordinates state vector
-/// (α, δ, α̇, δ̇, ρ, ρ̇) — see `fink-fat-engine`'s `KFState` doc comment
+/// (α, δ, α̇, δ̇, ρ, ρ̇) — see `fink-fat-engine`'s `KalmanFilter` doc comment
 /// (Milani et al. 2007).
 pub(super) const CONCEPTS: &[(&str, &str)] = &[
     (

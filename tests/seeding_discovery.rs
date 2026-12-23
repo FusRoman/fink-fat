@@ -11,14 +11,14 @@
 
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
+    kalman::Observer,
     seeding::{SeedingContext, SeedingState, intra_night::LinkCost},
-    topocentric_kf::{branching::BranchCollection, lineage_filter::LineageFilter},
+    tracking::{BranchCollection, FilterModel, LineageFilter},
 };
 use fink_fat_orbit::{ObserverGeometry, to_keplerian};
 use nalgebra::{Rotation3, Vector3};
 use outfit::{
     GAUSS_GRAV, VLIGHT_AU,
-    constants::ROT_EQUMJ2000_TO_ECLMJ2000,
     kepler::{SolverType, propagate_universal},
 };
 use photom::{
@@ -234,7 +234,7 @@ fn advance_over_the_chain<'ctx>(
     config: &'ctx EngineConfig,
     ctx: &'ctx KalmanContext,
     detections: &ObsDataset,
-) -> BranchCollection<'ctx, 'ctx> {
+) -> BranchCollection {
     let seeding = SeedingContext::new(config.seeding.clone(), None).expect("seeding context");
     let mut collection = BranchCollection::empty();
     for (night, &night_id) in NIGHTS.iter().enumerate() {
@@ -299,22 +299,25 @@ fn the_lineage_filter_extends_the_lineage_on_a_later_night() {
     let observer = geometry.state(obs).expect("inserted");
     // The Kalman filter's frame, as `filter_from_orbit` and the night loop
     // (`KalmanContext::helio_observer_state`) give it.
-    let r_obs = ROT_EQUMJ2000_TO_ECLMJ2000 * observer.position;
-    let v_obs = ROT_EQUMJ2000_TO_ECLMJ2000 * observer.velocity;
+    let observer = Observer::from_equatorial(&observer);
 
     // The prediction reaches the detection's epoch, and the detection of
     // the same object is well inside its search region and its gate.
     let predicted = filter
-        .predict_to(obs.mjd_tt(), r_obs, v_obs)
+        .predict_to(&ctx.config, obs.mjd_tt(), &observer)
         .expect("predict the filter");
-    assert_eq!(predicted.kf().epoch, obs.mjd_tt());
+    assert_eq!(predicted.kf().epoch(), obs.mjd_tt());
     let params = &config.advance_params;
     let region = predicted
-        .search_region(params.obs_noise.into(), params.radius_strategy)
+        .search_region(
+            &config.lineage_filter,
+            params.obs_noise.into(),
+            params.radius_strategy,
+        )
         .expect("filter search region");
     assert!(region.radius_rad.is_finite() && region.radius_rad > 0.0);
     let coord = obs.equ_coord();
-    let gate_chi2 = filter.config().gate_chi2;
+    let gate_chi2 = config.lineage_filter.gate_chi2;
     assert!(region.prediction.contains(coord.ra, coord.dec, gate_chi2));
     let nis = predicted
         .normalized_innovation_squared(obs)
@@ -323,18 +326,18 @@ fn the_lineage_filter_extends_the_lineage_on_a_later_night() {
 
     // The extension: a positive likelihood, the detection appended to the
     // history, and a sky uncertainty the update reduced.
-    let (extended, likelihood) = predicted.branch_with(obs).expect("in the gate");
-    assert!(likelihood > 0.0);
+    assert!(predicted.predictive_likelihood(obs) > 0.0);
+    let extended = predicted
+        .branch_with(FilterModel::new(&ctx, &config.lineage_filter), obs)
+        .expect("in the gate");
     let mut expected_track = filter.track_ids().to_vec();
     expected_track.push(*obs.id());
     assert_eq!(extended.track_ids(), expected_track.as_slice());
     assert!(extended.kf().sky_covariance().trace() < predicted.kf().sky_covariance().trace());
 
     // The snapshot gives the same filter back.
-    let back = LineageFilter::from_snapshot(extended.to_snapshot(), &ctx, filter.config());
-    assert_eq!(back.kf().state, extended.kf().state);
-    assert_eq!(back.kf().covariance, extended.kf().covariance);
-    assert_eq!(back.kf().epoch, extended.kf().epoch);
+    let back = LineageFilter::from_snapshot(extended.to_snapshot());
+    assert_eq!(back.kf(), extended.kf());
     assert_eq!(back.track_ids(), extended.track_ids());
     assert_eq!(
         back.absolute_magnitude_estimate(),

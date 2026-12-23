@@ -3,7 +3,7 @@
 //! Groups objects (the detections of one visit) by sky cell
 //! ([`SpatialKey`]). The resulting [`BucketIndex`] is the pre-filter of the
 //! visit-level candidate search of the live lineages
-//! (`topocentric_kf::branching::candidate_search`): a cone query only reads
+//! (`tracking::association::candidates`): a cone query only reads
 //! the cells it overlaps.
 //!
 //! Design goals

@@ -9,7 +9,7 @@
 //! none of them can forget a table.
 
 use fink_fat_engine::{
-    engine_config::lifecycle_config::LifecycleConfig, topocentric_kf::branching::BranchCollection,
+    engine_config::lifecycle_config::LifecycleConfig, tracking::BranchCollection,
 };
 use postgres::GenericClient;
 

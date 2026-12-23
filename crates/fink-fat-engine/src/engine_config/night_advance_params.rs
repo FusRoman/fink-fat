@@ -1,13 +1,13 @@
 //! # Night-advance tuning configuration (`NightAdvanceParams`)
 //!
 //! This module defines [`NightAdvanceParams`], the tuning knobs consumed by
-//! [`crate::topocentric_kf::branching::NightSession`] every time a visit is
+//! [`crate::tracking::NightSession`] every time a visit is
 //! folded into the collection of lineages, and when the night
 //! is closed (pruning).
 //!
 //! The fields are grouped, and documented below, in the order the pipeline
 //! consumes them for a single night:
-//! 1. Group raw alerts into [`crate::topocentric_kf::branching::visit::Visit`]s
+//! 1. Group raw alerts into [`crate::tracking::visit::Visit`]s
 //!    (`visit_epoch_tolerance_days`).
 //! 2. Cheaply pre-filter which lineages are even worth propagating this
 //!    visit (`quick_reject_radius_rad`), through an index of the lineages
@@ -45,10 +45,10 @@ use crate::engine_config::units::{de_angle_rad, de_angle_var_rad2_pair, de_time_
 use crate::engine_config::validate_helpers::{
     check_finite, check_finite_nonneg, check_finite_positive, check_min_usize,
 };
-use crate::topocentric_kf::search_region::RadiusStrategy;
+use crate::tracking::association::region::RadiusStrategy;
 
 /// Tuning parameters shared by every lineage advanced in one call to
-/// [`crate::topocentric_kf::branching::NightSession`] — everything except the branches
+/// [`crate::tracking::NightSession`] — everything except the branches
 /// being advanced and the current step index, which are the session's
 /// primary inputs rather than tuning knobs.
 ///
@@ -59,8 +59,8 @@ use crate::topocentric_kf::search_region::RadiusStrategy;
 #[serde(default, deny_unknown_fields)]
 pub struct NightAdvanceParams {
     /// Maximum epoch spread for two observations to be folded into the same
-    /// [`crate::topocentric_kf::branching::visit::Visit`] (see
-    /// [`crate::topocentric_kf::branching::visit::group_observations_into_visits`]).
+    /// [`crate::tracking::visit::Visit`] (see
+    /// [`crate::tracking::visit::group_observations_into_visits`]).
     ///
     /// Units
     /// -----
@@ -135,7 +135,7 @@ pub struct NightAdvanceParams {
     /// sane radius and widening this value was the only (bad) remedy. The
     /// pre-filter now follows each branch along a path predicted at both ends
     /// of a short window, and widens its test to the branch's own search
-    /// region (see [`prefilter`](crate::topocentric_kf::branching::prefilter)).
+    /// region (see [`prefilter`](crate::tracking::prefilter)).
     /// This radius is only the floor of that test, and the whole test when a
     /// branch's search region is unknown.
     ///
@@ -146,7 +146,7 @@ pub struct NightAdvanceParams {
     pub quick_reject_radius_rad: f64,
 
     /// Length of the time window the pre-filter's lineage index covers (see
-    /// [`prefilter`](crate::topocentric_kf::branching::prefilter)).
+    /// [`prefilter`](crate::tracking::prefilter)).
     ///
     /// Units
     /// -----
@@ -183,7 +183,7 @@ pub struct NightAdvanceParams {
 
     /// Search-region radius beyond which a lineage is tested by the
     /// pre-filter at **every** visit instead of being indexed by sky cell
-    /// (see [`prefilter`](crate::topocentric_kf::branching::prefilter)).
+    /// (see [`prefilter`](crate::tracking::prefilter)).
     ///
     /// Units
     /// -----
@@ -213,7 +213,7 @@ pub struct NightAdvanceParams {
     /// **A priori** diagonal astrometric noise `[σ_RA², σ_Dec²]`, added to
     /// the lineage filter's predicted sky covariance solely to size the
     /// search region in
-    /// [`LineageFilter::search_region`](crate::topocentric_kf::lineage_filter::LineageFilter::search_region).
+    /// [`PredictedFilter::search_region`](crate::tracking::lineage_filter::PredictedFilter::search_region).
     ///
     /// Units
     /// -----
@@ -238,7 +238,7 @@ pub struct NightAdvanceParams {
     /// up scattered by this much in a real observation, due to
     /// instrumental/astrometric noise. The combined innovation covariance
     /// $S = HPH^\top + R$ is the standard Kalman formula — the exact same
-    /// additive pattern [`LineageFilter::branch_with`](crate::topocentric_kf::lineage_filter::LineageFilter::branch_with)
+    /// additive pattern [`PredictedFilter::branch_with`](crate::tracking::lineage_filter::PredictedFilter::branch_with)
     /// uses downstream for the real update. Dropping this term would make the search ellipse
     /// too small and miss valid associations.
     ///
@@ -249,7 +249,7 @@ pub struct NightAdvanceParams {
     /// typical astrometric precision stands in instead (e.g. `σ ≈ 0.1"` →
     /// `σ_rad ≈ 4.85e-7`, so `σ² ≈ 2.35e-13`). Once candidates are actually
     /// found, every real scoring/update step downstream —
-    /// [`LineageFilter::branch_with`](crate::topocentric_kf::lineage_filter::LineageFilter::branch_with)'s
+    /// [`PredictedFilter::branch_with`](crate::tracking::lineage_filter::PredictedFilter::branch_with)'s
     /// likelihood scoring and the Kalman update itself — ignores this field entirely and instead uses the
     /// candidate observation's *own* `ra_error`/`dec_error` (via
     /// `Observation::equ_coord`), which is always the more accurate value
@@ -264,17 +264,17 @@ pub struct NightAdvanceParams {
     /// How the cone radius of the search region is bounded — see
     /// [`RadiusStrategy`] (`Covariance` or `Clamped { max_arcsec }`). Passed
     /// straight through to
-    /// [`LineageFilter::search_region`](crate::topocentric_kf::lineage_filter::LineageFilter::search_region).
+    /// [`PredictedFilter::search_region`](crate::tracking::lineage_filter::PredictedFilter::search_region).
     ///
     /// `RadiusStrategy::Clamped`'s `max_arcsec` is parsed by the type
     /// itself, so `"30 arcmin"` is accepted.
     pub radius_strategy: RadiusStrategy,
 
     /// Minimum predictive likelihood (a Gaussian density value, rad⁻² — see
-    /// [`SkyGaussian::density`](crate::topocentric_kf::search_region::SkyGaussian::density))
+    /// [`SkyGaussian::density`](crate::kalman::SkyGaussian::density))
     /// a candidate observation must reach, *after* passing the Mahalanobis
     /// gate, to be kept by
-    /// [`crate::topocentric_kf::branching::candidate_search::find_candidates`]. A second-stage cut on top of the gate:
+    /// [`crate::tracking::association::candidates::find_candidates`]. A second-stage cut on top of the gate:
     /// the gate says "geometrically plausible," this says "and not
     /// negligibly unlikely." Must be `≥ 0.0`; `0.0` disables this stage
     /// (keep everything the gate accepts).
@@ -282,7 +282,7 @@ pub struct NightAdvanceParams {
 
     /// Max `|observed_magnitude - predicted_magnitude|` a candidate may have
     /// to survive the post-gate filter cascade — see
-    /// [`crate::topocentric_kf::branching::candidate_filters::apply_candidate_filters`].
+    /// [`crate::tracking::association::cascade::apply_candidate_filters`].
     /// A no-op whenever the lineage has no photometric history yet
     /// (`predicted_magnitude` is `None`), same convention as
     /// [`Self::photometric_sigma_mag`]'s LLR term.
@@ -298,7 +298,7 @@ pub struct NightAdvanceParams {
     /// `candidate_cross_track_k_sigma · σ_cross` (floored at
     /// [`Self::candidate_cross_track_floor_arcsec`]), where `σ_cross` is the
     /// search region's cross-track spread — see
-    /// [`crate::topocentric_kf::branching::candidate_filters::apply_candidate_filters`].
+    /// [`crate::tracking::association::cascade::apply_candidate_filters`].
     /// Motivated by prediction error being along-track dominated (rate/
     /// timing uncertainty) while astrometric clutter lands isotropically in
     /// the search region.
@@ -319,9 +319,9 @@ pub struct NightAdvanceParams {
 
     /// Relative-likelihood gate ("ambiguity check" — Cao et al., PKF):
     /// within one visit's candidate list, keep only candidates whose
-    /// [`CandidateMatch::likelihood`](crate::topocentric_kf::branching::candidate_search::CandidateMatch::likelihood)
+    /// [`CandidateMatch::likelihood`](crate::tracking::association::candidates::CandidateMatch::likelihood)
     /// is at least this fraction of the visit's best candidate — see
-    /// [`crate::topocentric_kf::branching::candidate_filters::apply_candidate_filters`].
+    /// [`crate::tracking::association::cascade::apply_candidate_filters`].
     ///
     /// Units: dimensionless fraction in `[0, 1]`. `0.0` **disables this
     /// stage** and is the current default. Validated: `0.01` removes ~41%
@@ -332,10 +332,10 @@ pub struct NightAdvanceParams {
     /// Hard cap on candidates kept per visit, ranked by the same combined
     /// astrometric+photometric log-likelihood-ratio used downstream to rank
     /// branches (see
-    /// [`crate::topocentric_kf::branching::llr_score::observation_llr_delta`]/
-    /// [`photometric_llr_delta`](crate::topocentric_kf::branching::llr_score::photometric_llr_delta)),
+    /// [`crate::tracking::association::score::observation_llr_delta`]/
+    /// [`photometric_llr_delta`](crate::tracking::association::score::photometric_llr_delta)),
     /// applied one stage earlier — before any branch exists — via
-    /// [`crate::topocentric_kf::branching::candidate_filters::apply_candidate_filters`].
+    /// [`crate::tracking::association::cascade::apply_candidate_filters`].
     /// Unlike the gates above, this bounds a visit's surviving candidate
     /// count (and therefore branching cost) *by construction*, regardless
     /// of how many candidates pass the other stages.
@@ -346,7 +346,7 @@ pub struct NightAdvanceParams {
     pub max_candidates_per_visit: usize,
 
     /// Top-B cap: maximum number of branches kept **per lineage**, applied
-    /// via [`crate::topocentric_kf::branching::pruning::cap_top_b_per_lineage`] after *every visit* — not just once
+    /// via [`crate::tracking::pruning::cap_one_lineage`] after *every visit* — not just once
     /// per night, since branch counts multiply at every branching event
     /// (M candidates + 1 null branch) and would explode across a night's
     /// worth of visits otherwise.
@@ -357,8 +357,8 @@ pub struct NightAdvanceParams {
     pub branch_cap: usize,
 
     /// N-scan pruning window, in **nights** (not visits — see
-    /// [`crate::topocentric_kf::branching::pruning::apply_n_scan_pruning`]), applied exactly once per call to
-    /// [`crate::topocentric_kf::branching::NightSession::close`], after every visit that night
+    /// [`crate::tracking::pruning::n_scan_one_lineage`]), applied exactly once per call to
+    /// [`crate::tracking::NightSession::close`], after every visit that night
     /// has been folded in. For every branch-tree node this many nights old,
     /// only the single best-scoring descendant survives; siblings are
     /// discarded.
@@ -374,7 +374,7 @@ pub struct NightAdvanceParams {
     /// Maximum age, in **nights**, since a lineage's last real (non-null)
     /// observation before the whole lineage is purged from
     /// `BranchCollection` — see
-    /// [`crate::topocentric_kf::branching::pruning::purge_stale_lineages`],
+    /// [`crate::tracking::pruning::purge_one_lineage`],
     /// applied once per night, right after `n_scan` pruning.
     ///
     /// Without this, the number of live lineages is monotone increasing for
@@ -390,7 +390,7 @@ pub struct NightAdvanceParams {
     /// is **not** necessarily lost — see
     /// [`Self::archive_min_real_updates`], which decides whether the arc
     /// leaves as an
-    /// [`ArchivedTrajectory`](crate::topocentric_kf::branching::ArchivedTrajectory)
+    /// [`ArchivedTrajectory`](crate::tracking::ArchivedTrajectory)
     /// or is discarded outright.
     ///
     /// (Earlier revisions of this doc claimed purging "loses no
@@ -413,12 +413,12 @@ pub struct NightAdvanceParams {
     /// LLR floor gating `max_lineage_lifetime_nights`: a stale lineage is
     /// only purged if its *best* surviving branch's `cumulative_llr` is at
     /// or below this value — see
-    /// [`crate::topocentric_kf::branching::pruning::purge_stale_lineages`].
+    /// [`crate::tracking::pruning::purge_one_lineage`].
     ///
     /// Protects a lineage that is merely quiet (out of survey footprint, or
     /// predicted too faint to expect a detection — see
-    /// [`crate::topocentric_kf::branching::llr_score::null_branch_llr_delta`]/
-    /// [`crate::topocentric_kf::branching::detection_probability::detection_probability`],
+    /// [`crate::tracking::association::score::null_branch_llr_delta`]/
+    /// [`crate::tracking::photometry::detection_probability`],
     /// whose LLR penalty is near-zero or not applied at all in exactly
     /// those cases) from being purged just because it hasn't produced a
     /// real detection in a while: only a lineage whose own LLR judges it
@@ -427,7 +427,7 @@ pub struct NightAdvanceParams {
     ///
     /// Unitless — same scale as `cumulative_llr`, a sum of log-likelihood-
     /// ratio terms against a clutter background (see
-    /// [`crate::topocentric_kf::branching::llr_score`]). `0.0` is the
+    /// [`crate::tracking::association::score`]). `0.0` is the
     /// natural default: "at best, no better than pure clutter." Has no
     /// effect while `max_lineage_lifetime_nights == 0` (pass disabled).
     pub stale_llr_floor: f64,
@@ -467,9 +467,9 @@ pub struct NightAdvanceParams {
     /// Minimum number of **real** (non-null) observations a lineage purged by
     /// `max_lineage_lifetime_nights` must have consumed for its reconstruction
     /// to be retained as an
-    /// [`ArchivedTrajectory`](crate::topocentric_kf::branching::ArchivedTrajectory)
+    /// [`ArchivedTrajectory`](crate::tracking::ArchivedTrajectory)
     /// instead of discarded — see
-    /// [`crate::topocentric_kf::branching::pruning::purge_stale_lineages`].
+    /// [`crate::tracking::pruning::purge_one_lineage`].
     ///
     /// Archiving decouples "stop propagating this lineage" (cheap, and the
     /// reason the purge exists) from "throw away what it reconstructed"
@@ -477,7 +477,7 @@ pub struct NightAdvanceParams {
     /// reporting.
     ///
     /// The test is on the real-update count rather than `cumulative_llr`
-    /// because [`Branch::from_null`](crate::topocentric_kf::branching::Branch::from_null)
+    /// because [`Branch::from_null`](crate::tracking::Branch::from_null)
     /// leaves that counter untouched: a lineage still sitting at `1` was
     /// seeded from a pair and never confirmed by any later night — the
     /// two-point noise tracklet that should not reach the output. An arc
@@ -492,7 +492,7 @@ pub struct NightAdvanceParams {
 
     /// Survey/field limiting magnitude for this night, used as the midpoint
     /// of the null branch's detection-probability curve — see
-    /// [`crate::topocentric_kf::branching::detection_probability::detection_probability`].
+    /// [`crate::tracking::photometry::detection_probability`].
     ///
     /// Units: magnitudes (no `units.rs` parser — a single, unambiguous
     /// photometric scale, unlike angles/time which have many common units).
@@ -502,7 +502,7 @@ pub struct NightAdvanceParams {
     pub limiting_magnitude: f64,
 
     /// Completeness roll-off width of the survey's detection curve around
-    /// `limiting_magnitude` — see [`crate::topocentric_kf::branching::detection_probability::detection_probability`]. Real surveys
+    /// `limiting_magnitude` — see [`crate::tracking::photometry::detection_probability`]. Real surveys
     /// don't have a hard cutoff magnitude; detection probability decays
     /// smoothly over roughly this many magnitudes on either side of
     /// `limiting_magnitude`.
@@ -515,7 +515,7 @@ pub struct NightAdvanceParams {
     /// Assumed 1-sigma spread (magnitudes) of a candidate observation's
     /// apparent-magnitude residual against a lineage's photometric prediction
     /// — see
-    /// [`crate::topocentric_kf::branching::llr_score::photometric_llr_delta`].
+    /// [`crate::tracking::association::score::photometric_llr_delta`].
     /// An *additional* LLR term alongside the astrometric one, used to help
     /// discriminate two lineages whose predicted sky positions/rates are
     /// nearly indistinguishable but whose objects have different absolute
@@ -524,7 +524,7 @@ pub struct NightAdvanceParams {
     /// Units: magnitudes. Must be strictly positive. Typical values ≈
     /// 0.3–0.5 mag — wide enough to absorb the H-without-phase-term
     /// simplification (see
-    /// [`crate::topocentric_kf::branching::detection_probability::implied_absolute_magnitude`])
+    /// [`crate::tracking::photometry::implied_absolute_magnitude`])
     /// plus ordinary photometric noise, narrow enough to still discriminate
     /// objects that differ by more than a few tenths of a magnitude.
     pub photometric_sigma_mag: f64,

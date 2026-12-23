@@ -27,7 +27,7 @@ use common::{
     },
     stream::{engine_config, storage_dir},
 };
-use fink_fat_engine::topocentric_kf::branching::{BranchCollection, RunId};
+use fink_fat_engine::tracking::{BranchCollection, RunId};
 use fink_fat_sql::sync_state;
 use fink_fat_stream::sink::{SqlSink, SyncKind};
 use postgres::{Client, IsolationLevel, Transaction};
@@ -64,7 +64,7 @@ fn snapshot_reader(client: &mut Client) -> Transaction<'_> {
 
 /// Sync `collection` through `sink`, failing if it takes [`SYNC_DEADLINE`]
 /// or more; how it was synced.
-fn timed_sync(sink: &mut SqlSink, collection: &BranchCollection<'_, '_>, what: &str) -> SyncKind {
+fn timed_sync(sink: &mut SqlSink, collection: &BranchCollection, what: &str) -> SyncKind {
     let started = Instant::now();
     let kind = sync(sink, collection);
     assert!(

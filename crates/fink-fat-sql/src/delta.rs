@@ -14,7 +14,7 @@
 //!   included;
 //! * every write on a bank (step, weight normalization, cap, prune, merge)
 //!   happens on the copy that becomes a child;
-//! * `apply_n_scan_pruning` re-anchors the surviving branch of a group in
+//! * `n_scan_one_lineage` re-anchors the surviving branch of a group in
 //!   place: `ancestor_at_scan_horizon` and `ancestor_creation_step` are the
 //!   only fields of a kept `branch_id` that change.
 //!
@@ -35,7 +35,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fink_fat_engine::topocentric_kf::branching::Branch;
+use fink_fat_engine::tracking::Branch;
 
 /// The two columns of `branches` the engine updates in place (see the
 /// [module doc](self)).
@@ -101,8 +101,8 @@ impl<T> NightDelta<'_, T> {
 /// The [`NightDelta`], see [`diff_branches`].
 pub fn night_delta<'c, 's: 'c, 'b: 'c>(
     db: &DbBranchIndex,
-    branches: impl IntoIterator<Item = &'c Branch<'s, 'b>>,
-) -> NightDelta<'c, Branch<'s, 'b>> {
+    branches: impl IntoIterator<Item = &'c Branch>,
+) -> NightDelta<'c, Branch> {
     diff_branches(db, branches, |branch| {
         (branch.branch_id as i64, AncestorFields::of(branch))
     })
@@ -154,9 +154,7 @@ pub fn diff_branches<'c, T: 'c>(
 
 /// Number of distinct lineages among `branches` (recorded with every sync,
 /// see [`crate::sync_state::SyncRecord`]).
-pub fn lineage_count<'c, 's: 'c, 'b: 'c>(
-    branches: impl IntoIterator<Item = &'c Branch<'s, 'b>>,
-) -> usize {
+pub fn lineage_count<'c, 's: 'c, 'b: 'c>(branches: impl IntoIterator<Item = &'c Branch>) -> usize {
     branches
         .into_iter()
         .map(|branch| branch.lineage_id)

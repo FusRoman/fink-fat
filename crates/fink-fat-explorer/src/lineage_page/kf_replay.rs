@@ -73,16 +73,17 @@ const DEDUPE_TOLERANCE_DAYS: f64 = 1e-6;
 /// observation by real observation. The filter is started the way the
 /// seeding starts it — a Gauss orbit fitted to every detection of the
 /// branch's first nights
-/// ([`filter_from_first_nights`](fink_fat_engine::topocentric_kf::lineage_filter::from_arc::filter_from_first_nights))
+/// ([`filter_from_first_nights`](fink_fat_engine::tracking::seed::filter_from_first_nights))
 /// — then each later observation is predicted, scored and absorbed with the
-/// engine's own [`LineageFilter`](fink_fat_engine::topocentric_kf::lineage_filter::LineageFilter)
+/// engine's own [`LineageFilter`](fink_fat_engine::tracking::lineage_filter::LineageFilter)
 /// (see [`step::replay_step`]).
 #[server]
 pub async fn replay_kalman_branch(
     lineage_designation: String,
 ) -> Result<ReplayResult, ServerFnError> {
-    use fink_fat_engine::topocentric_kf::lineage_filter::from_arc::{
-        filter_from_first_nights, ArcOrbitDetermination, ARC_NIGHTS,
+    use fink_fat_engine::tracking::{
+        seed::{filter_from_first_nights, ArcOrbitDetermination, ARC_NIGHTS},
+        SiteEphemeris, VisitSettings,
     };
     use outfit::Gauss;
     use photom::{
@@ -232,26 +233,19 @@ pub async fn replay_kalman_branch(
     {
         // A failure on one observation truncates the replay rather than
         // failing the whole request.
-        let outcome = obs_dataset
-            .get_observer(*observation.id())
-            .ok_or_else(|| "the observation has no observer".to_string())
+        let outcome = SiteEphemeris::new(&obs_dataset, kalman_context)
+            .try_observer(observation, obs_row.mjd_tt)
+            .map_err(|e| e.to_string())
             .and_then(|observer| {
-                kalman_context
-                    .get_ephem()
-                    .helio_observer_state(observer, obs_row.mjd_tt)
-                    .map_err(|e| e.to_string())
-            })
-            .and_then(|helio| {
                 step::replay_step(
                     &filter,
                     step::StepInput {
                         step: index as i32 + 1,
                         row: obs_row,
                         observation,
-                        r_obs: helio.helio_cart_pos,
-                        v_obs: helio.helio_cart_vel,
+                        observer,
                     },
-                    &engine_config.advance_params,
+                    VisitSettings::new(kalman_context, engine_config),
                 )
             });
 
@@ -281,13 +275,12 @@ pub async fn replay_kalman_branch(
 #[cfg(feature = "server")]
 mod step {
     use fink_fat_engine::{
-        engine_config::night_advance_params::NightAdvanceParams,
-        topocentric_kf::{
+        kalman::{sky::wrap_angle, Observer},
+        tracking::{
             lineage_filter::{LineageFilter, Rejection},
-            single_kalman::update::wrap_angle,
+            VisitSettings,
         },
     };
-    use nalgebra::Vector3;
     use outfit::constants::RAD2ARC;
     use photom::observation_dataset::observation::Observation;
 
@@ -303,17 +296,16 @@ mod step {
         pub row: &'a ObservationRow,
         /// The same observation, as the engine reads it.
         pub observation: &'a Observation,
-        /// Heliocentric observer position (AU, ecliptic J2000).
-        pub r_obs: Vector3<f64>,
-        /// Heliocentric observer velocity (AU/day, ecliptic J2000).
-        pub v_obs: Vector3<f64>,
+        /// Heliocentric observer state (ecliptic J2000).
+        pub observer: Observer,
     }
 
     /// Predict `filter` to the observation's epoch, measure the observation
     /// against that prediction, then absorb it — the same calls the
     /// production extension makes
-    /// ([`LineageFilter::predict_to`], [`LineageFilter::search_region`],
-    /// [`LineageFilter::branch_with`]).
+    /// ([`LineageFilter::predict_to`],
+    /// [`PredictedFilter::search_region`](fink_fat_engine::tracking::PredictedFilter::search_region),
+    /// [`PredictedFilter::branch_with`](fink_fat_engine::tracking::PredictedFilter::branch_with)).
     ///
     /// # Returns
     ///
@@ -323,26 +315,27 @@ mod step {
     ///
     /// A message when the prediction fails, the innovation covariance is
     /// singular, or the observation is gated out or fails to update.
-    pub(super) fn replay_step<'s, 'c>(
-        filter: &LineageFilter<'s, 'c>,
+    pub(super) fn replay_step(
+        filter: &LineageFilter,
         input: StepInput<'_>,
-        advance_params: &NightAdvanceParams,
-    ) -> Result<(KfStep, LineageFilter<'s, 'c>), String> {
+        settings: VisitSettings<'_>,
+    ) -> Result<(KfStep, LineageFilter), String> {
         let StepInput {
             step,
             row,
             observation,
-            r_obs,
-            v_obs,
+            observer,
         } = input;
+        let advance_params = settings.params;
 
         let predicted = filter
-            .predict_to(row.mjd_tt, r_obs, v_obs)
+            .predict_to(settings.filter.kalman, row.mjd_tt, &observer)
             .map_err(|e| format!("prediction failed: {e:?}"))?;
-        let equ_pred = predicted.kf().to_equ_coord();
+        let equ_pred = predicted.kf().sky_position();
         let sigma_sky = predicted.kf().sky_covariance();
         let region = predicted
             .search_region(
+                settings.filter.lineage,
                 advance_params.obs_noise.into(),
                 advance_params.radius_strategy,
             )
@@ -359,13 +352,12 @@ mod step {
         let residual_dec = row.dec - equ_pred.dec;
         let separation_rad = (residual_ra * equ_pred.dec.cos()).hypot(residual_dec);
 
-        let (updated, _) =
-            predicted
-                .branch_with(observation)
-                .map_err(|rejection| match rejection {
-                    Rejection::Gated { d2 } => format!("gated out (d² = {d2:.2})"),
-                    Rejection::Failed => "the measurement update failed".to_string(),
-                })?;
+        let updated = predicted
+            .branch_with(settings.filter, observation)
+            .map_err(|rejection| match rejection {
+                Rejection::Gated { d2 } => format!("gated out (d² = {d2:.2})"),
+                Rejection::Failed => "the measurement update failed".to_string(),
+            })?;
         let posterior = updated.kf();
 
         let kf_step = KfStep {
@@ -389,10 +381,10 @@ mod step {
             nis,
             log_likelihood,
 
-            posterior_rho_au: posterior.state[4],
-            sigma_rho_au: posterior.covariance[(4, 4)].max(0.0).sqrt(),
-            posterior_rho_dot_au_per_day: posterior.state[5],
-            sigma_rho_dot_au_per_day: posterior.covariance[(5, 5)].max(0.0).sqrt(),
+            posterior_rho_au: posterior.state()[4],
+            sigma_rho_au: posterior.covariance()[(4, 4)].max(0.0).sqrt(),
+            posterior_rho_dot_au_per_day: posterior.state()[5],
+            sigma_rho_dot_au_per_day: posterior.covariance()[(5, 5)].max(0.0).sqrt(),
 
             search_region_radius_arcsec: region.radius_rad * RAD2ARC,
         };

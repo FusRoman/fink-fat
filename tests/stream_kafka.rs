@@ -82,9 +82,9 @@ const PARTITIONS: i32 = 4;
 
 /// Everything two runs must agree on, read back from storage (as in
 /// `stream_resume.rs`).
-fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
+fn final_state(config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
@@ -196,10 +196,7 @@ fn assert_kafka_run_matches_the_replay(partitions: i32) {
     );
     assert_eq!(stats.n_late, 0, "no alert reaches a closed night");
     assert_eq!(stats.n_nights_closed, reference.n_nights_closed);
-    assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config)
-    );
+    assert_eq!(final_state(&config), final_state(&reference_config));
 }
 
 #[test]
@@ -294,10 +291,7 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
         resumed.n_late, 0,
         "no alert of a closed night is redelivered"
     );
-    assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config)
-    );
+    assert_eq!(final_state(&config), final_state(&reference_config));
 }
 
 #[test]
@@ -345,7 +339,7 @@ fn a_kafka_run_publishes_what_convert_would_load() {
     assert_eq!(stats.n_observations_inserted, alerts.len() as u64);
     assert_eq!(file_len(&StreamPaths::under(&config).sql_outbox), 0);
 
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     assert_eq!(
         last_synced_night(&mut client),
         collection.last_closed_night_id.map(|n| i64::from(n.0))
@@ -385,7 +379,6 @@ fn assert_a_stopped_run_publishes_every_row_once(
     // Reference: an uninterrupted replay, its observations and table sizes.
     reset_database(&mut client);
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = kalman_context(&reference_config);
     replay(alerts.clone(), database(&database_url()), &reference_config);
     let reference_observations = digest(&mut client, "observations");
     let reference_sizes = table_sizes(&mut client);
@@ -443,13 +436,13 @@ fn assert_a_stopped_run_publishes_every_row_once(
         "every observation inserted once over the two runs"
     );
     assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config),
+        final_state(&config),
+        final_state(&reference_config),
         "the state of an uninterrupted replay"
     );
     assert_eq!(digest(&mut client, "observations"), reference_observations);
     assert_eq!(table_sizes(&mut client), reference_sizes);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     assert_eq!(recorded_run(&mut client), Some(run_position(&collection)));
     assert_tables_match_convert(&mut client, &collection, "resumed Kafka run");
 }

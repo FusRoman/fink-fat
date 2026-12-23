@@ -1,8 +1,6 @@
 use std::fs::File;
 
-use fink_fat_engine::topocentric_kf::{
-    branching::BranchCollection, single_kalman::KFStateSnapshot,
-};
+use fink_fat_engine::{kalman::KalmanFilterSnapshot, tracking::BranchCollection};
 use polars::prelude::*;
 
 /// Convert one fixed-size (or ragged) value per row into a Polars `List`
@@ -29,9 +27,9 @@ pub struct BranchCollectionDataFrames {
 }
 
 /// Columns shared by the `kf_state` and `archived_trajectories` tables,
-/// built from a single [`KFStateSnapshot`] — used both for a live
+/// built from a single [`KalmanFilterSnapshot`] — used both for a live
 /// branch filter's `kf().to_snapshot()` and an archived trajectory's already-
-/// snapshotted `map_state`, so the two tables encode a `KFState` identically.
+/// snapshotted `map_state`, so the two tables encode a filter identically.
 #[derive(Default)]
 pub(crate) struct KfStateColumns {
     ra: Vec<f64>,
@@ -74,7 +72,7 @@ impl KfStateColumns {
         }
     }
 
-    fn push(&mut self, kf: &KFStateSnapshot) {
+    fn push(&mut self, kf: &KalmanFilterSnapshot) {
         self.ra.push(kf.state[0]);
         self.dec.push(kf.state[1]);
         self.ra_dot.push(kf.state[2]);

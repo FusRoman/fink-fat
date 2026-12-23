@@ -5,7 +5,7 @@
 //! The tracker folds a night in **one visit at a time**, and each visit must
 //! be complete: clutter density, top-K candidate selection and the single
 //! null branch per lineage are per-visit quantities (see
-//! [`NightSession::advance_visit`](fink_fat_engine::topocentric_kf::branching::NightSession::advance_visit)).
+//! [`NightSession::advance_visit`](fink_fat_engine::tracking::NightSession::advance_visit)).
 //! Alerts, however, arrive one by one: a visit's alerts spread over a few
 //! tens of seconds, possibly interleaved with the next visit's, and nothing
 //! in the stream says "this visit is over".
