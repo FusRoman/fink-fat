@@ -543,7 +543,9 @@ mod healpix_binner_tests {
                 let b = HealpixBinner::new(depth);
                 let coord = EquCoord { ra, ra_error: 0.0_f64, dec, dec_error: 0.0_f64 };
                 let key = b.key_for(&coord);
-                let r = b.cell_radius();
+                // The local mode's threshold is the cell's own radius, which
+                // varies with latitude around `cell_radius()` (the equator's).
+                let r = b.local_cell_radius(key);
 
                 let neighs = b.neighbors(key, r);
                 prop_assert!(!neighs.is_empty(), "local neighbors must include at least the center");

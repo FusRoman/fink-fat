@@ -151,9 +151,6 @@ seeding:
     error_model: LSST
     batch_gap: "8 h"
     max_normalized_rms: 1.0
-    # Cone around the orbit's prediction where a new lineage takes the
-    # tracklets its chain skipped (0 takes none).
-    backfill_radius: "1 arcmin"
     lineage_prior:
       position: "2 arcsec"
       rate_fraction: 0.1

@@ -49,17 +49,6 @@ and uses [Semantic Versioning](https://semver.org/).
   it from an orbit: at the first detection of the chain, with a loose
   diagonal prior (`seeding.iod.lineage_prior`), updated by every other
   detection of the chain through the tracking's own predict and update.
-- Backfill at the start of a lineage
-  (`from_orbit::filter_from_orbit_with_backfill`): the new lineage also
-  takes the object's tracklets the chain skipped, on the window's nights
-  between the chain's first and last nights. The candidates lie within
-  `seeding.iod.backfill_radius` (new, default `1 arcmin`, `0` disables) of
-  the orbit's prediction; the filter's χ² gate decides, the most likely
-  tracklet of a night is taken and consumed, one lineage per tracklet, the
-  lowest RMS first. The discovery summary log counts them
-  (`n_backfilled_tracklets`). Single detections, tracks shorter than
-  `seeding.intra_night.min_span` and nights before the chain are not
-  recovered.
 - `tests/reconstruction.rs`: new baseline for the three-night seeding
   (4330/4414 observations in the best branches, 4377 with the grid
   seeding, purity still 100%): the gap is seeding latency at the start of

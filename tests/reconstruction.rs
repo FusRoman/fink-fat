@@ -384,8 +384,7 @@ fn alternating_single_and_batch_modes_reconstruct_known_trajectories() {
     //   before the chain's first one are lost;
     // - a night's detections spanning less than the intra-night `min_span`
     //   (10 min), single detections included, form no tracklet and never
-    //   reach the seeding's window, so neither the chain nor the backfill at
-    //   the start of a lineage (`seeding.iod.backfill_radius`) can take them.
+    //   reach the seeding's window, so no chain can take them.
     //   Most of the arcs' early nights in this fixture are such nights.
     // The previous admissible-region grid seeding started from pairs without
     // a span constraint and covered 4377/4414 observations; this seeding

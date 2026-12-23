@@ -9,7 +9,6 @@
 //!   error_model: LSST
 //!   batch_gap: "8 h"
 //!   max_normalized_rms: 1.0
-//!   backfill_radius: "1 arcmin"
 //!   lineage_prior:
 //!     position: "2 arcsec"
 //!     rate_fraction: 0.1
@@ -27,10 +26,9 @@ use crate::{
     engine_config::{
         Validate,
         error::{FieldError, prefix_errors},
-        units::{de_angle_rad, de_time_days},
-        validate_helpers::{check_finite_nonneg, check_finite_positive},
+        units::de_time_days,
+        validate_helpers::check_finite_positive,
     },
-    seeding::sky::ARCSEC,
     topocentric_kf::lineage_filter::from_orbit::OrbitPrior,
 };
 
@@ -50,17 +48,6 @@ pub struct IodConfig {
     /// Largest RMS of the normalized residuals of a Gauss orbit that starts
     /// a lineage.
     pub max_normalized_rms: f64,
-    /// Radius of the cone, around the position the Gauss orbit predicts,
-    /// where a new lineage looks for the tracklets its chain skipped (the
-    /// nights of the window between the chain's first and last nights), in
-    /// radians; the sky motion of the object during the night is added. The
-    /// filter's χ² gate decides which tracklet is taken. `0` takes none.
-    ///
-    /// Only tracklets are candidates: single detections and tracks shorter
-    /// than the intra-night `min_span` are not in the window (see
-    /// [`discovery`](crate::topocentric_kf::branching::discovery)).
-    #[serde(deserialize_with = "de_angle_rad")]
-    pub backfill_radius: f64,
     /// Prior of the lineage's filter around the Gauss state.
     pub lineage_prior: OrbitPrior,
 }
@@ -84,7 +71,6 @@ impl Default for IodConfig {
             error_model: ObsErrorModel::LSST,
             batch_gap: fink_fat_orbit::DEFAULT_GAP_MAX_DAYS,
             max_normalized_rms: 1.0,
-            backfill_radius: 60.0 * ARCSEC,
             lineage_prior: OrbitPrior::default(),
         }
     }
@@ -102,11 +88,6 @@ impl Validate for IodConfig {
             "max_normalized_rms",
             self.max_normalized_rms,
             "set a positive RMS, e.g. 1.0",
-        ));
-        errors.extend(check_finite_nonneg(
-            "backfill_radius",
-            self.backfill_radius,
-            "set an angle, e.g. \"1 arcmin\", or 0 to take no tracklet",
         ));
         if let Err(e) = self.lineage_prior.validate() {
             errors.extend(prefix_errors(e, "lineage_prior"));

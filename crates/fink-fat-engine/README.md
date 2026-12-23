@@ -260,15 +260,9 @@ rustdoc of each module gives the algorithms and their derivations.
 Each orbit then starts one lineage: `lineage_filter::from_orbit::filter_from_orbit`
 starts a `LineageFilter` at the chain's first detection, with a loose
 diagonal prior (`seeding.iod.lineage_prior`), and updates it with every
-other detection of the chain. On the way, the filter takes the object's
-tracklets the chain skipped (`filter_from_orbit_with_backfill`): on every
-night of the window between the chain's first and last nights, the
-tracklets not consumed within `seeding.iod.backfill_radius` of the orbit's
-prediction (widened by the night's sky motion) are tried through the
-filter's χ² gate, and the most likely one is taken and consumed. A tracklet
-goes to one lineage at most, the lowest RMS first. Single detections are
-not in the window, and nights older than the window are gone: neither is
-recovered.
+other detection of the chain, through the χ² gate of the tracking. An
+orbit whose filter cannot start (a detection of the chain out of the gate,
+an unbound orbit, a failed propagation) starts no lineage.
 
 Tools that follow an already-known association (the evaluation against
 ground truth, the explorer's replay of a lineage) start their filter with
@@ -576,7 +570,7 @@ reads the file and the process environment and calls it:
 | Section | Type | Controls |
 | --- | --- | --- |
 | (root) | `EngineConfig` | `version` (1), `log_level`, `storage_path` (`./storage`), `healpix_depth`, `log_retention_days` (5). |
-| `seeding` | `SeedingConfig` | `intra_night` (passes, gates, `min_span`, `prior_file`), `inter_night` (distance bands, disk and tube, `chi_max`), `iod` (error model, `max_normalized_rms`, `backfill_radius`, `lineage_prior`). |
+| `seeding` | `SeedingConfig` | `intra_night` (passes, gates, `min_span`, `prior_file`), `inter_night` (distance bands, disk and tube, `chi_max`), `iod` (error model, `max_normalized_rms`, `lineage_prior`). |
 | `kalman_shared_context` | `KalmanContextConfig` | `ephem_file_name`, `ut1_file_version`, and under `config:` the single-filter tuning: `q0`, `dt_ref`, `solver_type`, `inflation_chi2_threshold`, `max_inflation`, `min_angular_variance_ratio`. |
 | `lineage_filter` | `LineageFilterConfig` | `gate_chi2` (association gate), `search_region_chi2` (size of the search region), `slope_parameter_g` (H-G slope of the magnitude estimate). |
 | `advance_params` | `NightAdvanceParams` | Visits, prefilter, search region (`obs_noise`, `radius_strategy`), candidate filters, `branch_cap`, `n_scan`, stale / archive policy, photometric model (`limiting_magnitude`, `completeness_width_mag`, `photometric_sigma_mag`). |
