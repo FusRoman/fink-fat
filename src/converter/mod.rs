@@ -22,13 +22,10 @@ pub fn convert(
     let engine_config = fink_fat_io::config::load_engine_config(&config_path)?;
     let snapshot_path = engine_config.snapshot_path();
 
-    let kalman_context =
-        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
-
     if !snapshot_path.exists() {
         return Err(FinkFatError::NoSnapshot.into());
     }
-    let mut collection = snapshot::load(&snapshot_path, &kalman_context, &engine_config)?;
+    let mut collection = snapshot::load(&snapshot_path)?;
 
     // Archived trajectories no longer live in the snapshot (see
     // `BranchCollection::archived`'s doc) — load the full run's archive from

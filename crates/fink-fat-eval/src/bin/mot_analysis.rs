@@ -1,7 +1,9 @@
 //! Multi Object Tracking (MOT) candidate-contamination study.
 //!
-//! For every trajectory the topocentric Kalman filter bank can actually
-//! track (bootstrap succeeds, at least one processable observation), this
+//! For every trajectory whose lineage can be started the way the seeding
+//! starts one (a Gauss orbit of its first nights, see
+//! [`filter_from_first_nights`]) and that has at least one observation left
+//! after that seed arc, this
 //! scans the dataset night by night and counts how many observations fall
 //! inside each visit's predicted search region — split into the true
 //! observation (if present) and "bad candidates" (everything else, i.e.
@@ -21,41 +23,35 @@ use anyhow::Result;
 use clap::Parser;
 use fink_fat_engine::{
     engine_config::{
-        EngineConfig, kalman_context::KalmanContext, kf_bank_config::KFBankConfig,
+        EngineConfig, kalman_context::KalmanContext, lineage_filter_config::LineageFilterConfig,
         night_advance_params::NightAdvanceParams,
     },
-    error::{EngineError, FinkFatError},
-    spacetime_bucket::{
+    kalman::{KalmanConfig, KalmanFilter, sky::wrap_angle},
+    seeding::SeedingContext,
+    sky_index::{
         bucket::{BucketIndex, build_alert_bucket_index},
         clutter_density::local_clutter_density,
         healpix_binner::HealpixBinner,
     },
-    topocentric_kf::{
-        branching::{
-            Branch,
-            candidate_search::{
-                SingleBinTimeBinner, find_candidates_for_bank,
-                find_candidates_for_bank_multi_region,
-            },
-            orchestrate::{PrefilterAnchor, lineage_might_be_in_visit},
-            visit::{Visit, group_observations_into_visits},
-        },
-        kalman_bank::{KFBank, ellipse_region_finder::cover_if_clamped},
-        single_kalman::{KFState, update::wrap_angle},
+    tracking::{
+        Branch, PredictedFilter, SiteEphemeris, VisitEphemeris, VisitSettings,
+        association::candidates::find_candidates,
+        lineage_filter::{FilterModel, Rejection},
+        prefilter::{PrefilterPath, Window, lineage_might_be_in_visit, prefilter_path},
+        seed::{ARC_NIGHTS, ArcOrbitDetermination, filter_from_first_nights},
+        visit::{Visit, group_observations_into_visits},
     },
 };
 use fink_fat_eval::{
     candidate_filters::{
-        CandidateFilter, DEFAULT_CASCADE, FilterContext, LastAccepted, ShadowStats,
-        default_filter_suite, evaluate_filters,
+        CONFIDENT_MIN_REAL_UPDATES, CandidateFilter, DEFAULT_CASCADE, FilterContext, LastAccepted,
+        ShadowStats, default_filter_suite, evaluate_filters,
     },
-    cli::{Cli, load_data},
-    kalman_traj::{
-        ObserverGeometryCache, compute_predictive_nis, compute_search_region, dedupe_by_epoch,
-        init_bank_from_first_pair,
-    },
+    cli::Cli,
+    geometry_cache::ObserverGeometryCache,
+    obs_truth::{dedupe_by_epoch, materialize_contiguous_traj},
     population::Population,
-    trajectory_processing::{MetricStats, fmt_stats, materialize_contiguous_traj, metric_stats},
+    stats::{MetricStats, fmt_stats, metric_stats},
 };
 use indicatif::{ProgressBar, ProgressStyle};
 use photom::{
@@ -260,15 +256,15 @@ enum MissReason {
     /// even attempted for the visit that actually contains this observation.
     NoVisitPassedPrefilter,
     /// The visit containing this observation passed the prefilter and was
-    /// searched, but the observation didn't pass `find_candidates_for_bank`'s
+    /// searched, but the observation didn't pass `find_candidates`'s
     /// gate (`gate_chi2`/`likelihood_threshold`).
     SearchedButNotMatched,
     /// `geometry_cache.get` failed for this observation's night — no
     /// prediction/search could be attempted at all.
     GeometryUnavailable,
     /// Default: the trajectory's walk never reached this observation at all
-    /// (the loop ended early — see the `Branch::from_observation` failure
-    /// path in [`study_kalman_asteroid`] — or the dataset's own night list
+    /// (the loop ended early — see the [`TruncationReason`] paths in
+    /// [`study_kalman_asteroid`] — or the dataset's own night list
     /// ran out first).
     NotReached,
 }
@@ -319,11 +315,11 @@ struct ObsOutcome {
     /// for [`MissReason::NotReached`] (never classified).
     dt_since_last_real_update: f64,
     /// Predictive NIS (χ²(2) if well-calibrated) of the true observation
-    /// against `branch`'s predicted mixture at this epoch. `None` when no
+    /// against `branch`'s predicted filter at this epoch. `None` when no
     /// prediction could be computed (`MissReason::GeometryUnavailable`/
-    /// `NotReached`, or a degenerate mixture).
+    /// `NotReached`, or a degenerate covariance).
     nis: Option<f64>,
-    /// Days since `branch`'s bootstrap pair (fixed, unlike
+    /// Days since the end of `branch`'s seed arc (fixed, unlike
     /// `dt_since_last_real_update`) — the length of the *total* two-body
     /// arc propagated so far, as opposed to just the last gap. `NaN` for
     /// `MissReason::NotReached`.
@@ -334,18 +330,12 @@ struct ObsOutcome {
     /// The predicted search region's conservative bounding radius (arcsec)
     /// at this epoch — how big the "box" was.
     region_radius_arcsec: Option<f64>,
-    /// Truth-vs-prediction error projected along the mixture's weighted
+    /// Truth-vs-prediction error projected along the filter's predicted
     /// apparent-motion direction — see [`GeometryDiagnostic`].
     along_track_arcsec: Option<f64>,
     /// Truth-vs-prediction error projected perpendicular to the motion
     /// direction — see [`GeometryDiagnostic`].
     cross_track_arcsec: Option<f64>,
-    /// Number of surviving hypotheses in the predicted bank — see
-    /// [`GeometryDiagnostic::n_hypotheses`].
-    n_hypotheses: Option<usize>,
-    /// MAP hypothesis's weight fraction — see
-    /// [`GeometryDiagnostic::map_weight_fraction`].
-    map_weight_fraction: Option<f64>,
     /// How many real observations `branch` had already consumed *before*
     /// this one (`Branch::n_real_updates` at classification time) — lets
     /// the report distinguish "not enough points yet to converge" (misses
@@ -365,32 +355,25 @@ impl ObsOutcome {
             region_radius_arcsec: None,
             along_track_arcsec: None,
             cross_track_arcsec: None,
-            n_hypotheses: None,
-            map_weight_fraction: None,
             n_real_updates_so_far: 0,
         }
     }
 }
 
-/// Why the trajectory's real (`branch`) lineage walk stopped where it did
-/// — mirrors `kalman_traj::TrajStopReason`'s gating/propagation split, but
-/// for the `Branch::from_observation` path used here.
+/// Why the trajectory's real (`branch`) lineage walk stopped where it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum TruncationReason {
     /// Default: the walk consumed every real observation of the trajectory.
     ReachedEnd,
-    /// `Branch::from_observation` collapsed to zero hypotheses because every
-    /// one was rejected by the chi-square gate (`n_gated > 0`, `n_failed ==
-    /// 0`) — the true observation was a statistical outlier for the bank at
-    /// that point (real disagreement), not a numerical failure.
+    /// The true observation fell outside the filter's χ² gate
+    /// ([`Rejection::Gated`]) — a statistical disagreement between the
+    /// filter and the truth.
     CollapsedByGating,
-    /// ...because every hypothesis failed numerically instead (propagation/
-    /// innovation/update failure, `n_failed > 0`, `n_gated == 0`) — a
+    /// The filter failed to propagate to the observation's epoch — a
     /// solver/geometry edge case, not a statistical disagreement.
     CollapsedByPropagation,
-    /// Neither counter alone explains the collapse (both gated and failed
-    /// contributed, or neither did) — defensive fallback.
-    DegenerateState,
+    /// The Kalman update failed numerically ([`Rejection::Failed`]).
+    UpdateFailed,
 }
 
 impl TruncationReason {
@@ -401,7 +384,7 @@ impl TruncationReason {
             TruncationReason::CollapsedByPropagation => {
                 "collapsed (propagation failure — numerical)"
             }
-            TruncationReason::DegenerateState => "collapsed (degenerate state)",
+            TruncationReason::UpdateFailed => "collapsed (update failure — numerical)",
         }
     }
 
@@ -410,7 +393,7 @@ impl TruncationReason {
             TruncationReason::ReachedEnd,
             TruncationReason::CollapsedByGating,
             TruncationReason::CollapsedByPropagation,
-            TruncationReason::DegenerateState,
+            TruncationReason::UpdateFailed,
         ]
     }
 
@@ -420,28 +403,25 @@ impl TruncationReason {
             TruncationReason::ReachedEnd => 0,
             TruncationReason::CollapsedByGating => 1,
             TruncationReason::CollapsedByPropagation => 2,
-            TruncationReason::DegenerateState => 3,
+            TruncationReason::UpdateFailed => 3,
         }
     }
 
-    /// Classify a collapsed `Branch::from_observation_diag` call from its
-    /// `(n_gated, n_failed)` counts — same priority rule as
-    /// `kalman_traj::TrajStopReason`'s classification of `BankStep`.
-    fn from_gate_fail_counts(n_gated: usize, n_failed: usize) -> Self {
-        match (n_gated, n_failed) {
-            (0, f) if f > 0 => TruncationReason::CollapsedByPropagation,
-            (g, _) if g > 0 => TruncationReason::CollapsedByGating,
-            _ => TruncationReason::DegenerateState,
+    /// The truncation of a refused [`Branch::from_observation`].
+    fn from_rejection(rejection: Rejection) -> Self {
+        match rejection {
+            Rejection::Gated { .. } => TruncationReason::CollapsedByGating,
+            Rejection::Failed => TruncationReason::UpdateFailed,
         }
     }
 }
 
-/// JSON-serializable mirror of `KFState`'s existing (`rkyv`-only)
-/// `KFStateSnapshot` — same flat fields, built via `.to_snapshot()`, just
+/// JSON-serializable mirror of the (`rkyv`-only)
+/// `KalmanFilterSnapshot` — same flat fields, built via `.to_snapshot()`, just
 /// re-exposed with `serde::Serialize` so a failure case can be dumped to
 /// disk without touching `fink-fat-engine`.
 #[derive(Debug, Clone, serde::Serialize)]
-struct KFStateDump {
+struct KalmanFilterDump {
     state: [f64; 6],
     /// 6x6 covariance, column-major (36 entries) — `Vec` rather than a
     /// fixed array since `serde`'s array impl doesn't cover this length.
@@ -450,13 +430,11 @@ struct KFStateDump {
     r_obs: [f64; 3],
     v_obs: [f64; 3],
     universal_anomaly: Option<f64>,
-    /// 3x4 Kalman gain (12 entries) — see `covariance`'s doc for why `Vec`.
-    kalman_gain: Option<Vec<f64>>,
     nis_ema: Option<f64>,
 }
 
-impl From<&KFState<'_>> for KFStateDump {
-    fn from(kf: &KFState<'_>) -> Self {
+impl From<&KalmanFilter> for KalmanFilterDump {
+    fn from(kf: &KalmanFilter) -> Self {
         let s = kf.to_snapshot();
         Self {
             state: s.state,
@@ -465,72 +443,42 @@ impl From<&KFState<'_>> for KFStateDump {
             r_obs: s.r_obs,
             v_obs: s.v_obs,
             universal_anomaly: s.universal_anomaly,
-            kalman_gain: s.kalman_gain.map(|k| k.to_vec()),
             nis_ema: s.nis_ema,
         }
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-struct HypothesisDump {
-    kf: KFStateDump,
-    log_weight: f64,
-    id: u64,
-}
-
-impl From<&fink_fat_engine::topocentric_kf::kalman_bank::hypothesis::Hypothesis<'_>>
-    for HypothesisDump
-{
-    fn from(h: &fink_fat_engine::topocentric_kf::kalman_bank::hypothesis::Hypothesis<'_>) -> Self {
-        Self {
-            kf: (&h.kf).into(),
-            log_weight: h.log_weight,
-            id: h.id,
-        }
-    }
-}
-
-/// Everything needed to reconstruct and replay, standalone, a
-/// `predicted_bank.branch_with_diag(obs)` call that collapsed the bank to
-/// zero hypotheses — a reproducible case for a regression test. Captured at
-/// the moment `Branch::from_observation_diag` returns `None` in the
-/// "god-mode" advance block of `study_kalman_asteroid`.
+/// Everything needed to reconstruct and replay, standalone, the step that
+/// stopped a trajectory's lineage: the propagation of its filter to the
+/// observation's epoch, or the update with that observation — a
+/// reproducible case for a regression test. Captured in the "god-mode"
+/// advance block of `study_kalman_asteroid`.
 #[derive(Debug, Clone, serde::Serialize)]
 struct FailureCaseDump {
     traj_id: String,
     night_id: u32,
     step: usize,
     n_real_updates_so_far: usize,
-    n_gated: usize,
-    n_failed: usize,
-    /// The candidate real observation `branch_with_diag` was called with.
+    /// The real observation the filter was to be updated with.
     observation: Observation,
-    /// `predicted_bank.hypotheses()` — the bank's full hypothesis
-    /// population *before* the failing call. An empty list here means the
-    /// bank had already collapsed upstream (e.g. in `predict_to`) rather
-    /// than during this call itself — see `pre_predict_hypotheses` below
-    /// for the state that actually produced that collapse.
-    hypotheses: Vec<HypothesisDump>,
-    /// `branch.bank.hypotheses()` just *before* the `predict_to(predict_epoch,
-    /// predict_r_obs, predict_v_obs)` call that produced `predicted_bank`
-    /// (and, for `DegenerateState`, produced it *empty*). Replaying
-    /// `KFState::predict` on each of these against the same epoch/observer
-    /// geometry reveals which `PropagateError` variant dropped it (Kepler
-    /// solver failure, singular Jacobian, or ρ leaving the sane range) —
-    /// `predict_hypotheses` (`KFBank`) silently filters out failures, so
-    /// `hypotheses`/hypotheses-after never shows this.
-    pre_predict_hypotheses: Vec<HypothesisDump>,
+    /// The filter predicted to `predict_epoch` — `None` when that
+    /// propagation is what failed.
+    predicted_state: Option<KalmanFilterDump>,
+    /// The filter just *before* the `predict_to(predict_epoch,
+    /// predict_r_obs, predict_v_obs)` call. Replaying `KalmanFilter::predict`
+    /// on it against the same epoch/observer geometry reveals which
+    /// `PredictError` variant stopped it (Kepler solver failure, singular
+    /// Jacobian, or ρ leaving the sane range).
+    pre_predict_state: KalmanFilterDump,
     predict_epoch: f64,
     predict_r_obs: [f64; 3],
     predict_v_obs: [f64; 3],
-    bank_config: serde_json::Value,
+    filter_config: serde_json::Value,
     /// One entry per real update this trajectory's lineage successfully
-    /// consumed *before* the failure, in order — the best (MAP) hypothesis's
-    /// state right after each update. Lets a replay tool see the actual
-    /// trend (did ρ/ρ̇ drift gradually or jump suddenly? did it start once
-    /// the bank had already collapsed to very few hypotheses, i.e. the
-    /// chi-square gate's `is_protected` exemption had made every survivor
-    /// ungateable?) instead of only the final, already-diverged state.
+    /// consumed *before* the failure, in order — the filter's state right
+    /// after each update. Lets a replay tool see the actual trend (did ρ/ρ̇
+    /// drift gradually or jump suddenly?) instead of only the final,
+    /// already-diverged state.
     state_history: Vec<StateHistoryPoint>,
 }
 
@@ -541,50 +489,25 @@ struct StateHistoryPoint {
     epoch: f64,
     n_real_updates: usize,
     dt_since_last_real_update: f64,
-    /// Number of live hypotheses in the bank right after this update — once
-    /// this drops to `min_hypotheses` (often 1), every survivor is
-    /// trivially in the gate's protected top-`min_hypotheses` set and can
-    /// never be gated out again regardless of statistical consistency.
-    n_hypotheses: usize,
-    /// Number of live hypotheses in `predicted_bank`, i.e. the population
-    /// *before* this update's gate/prune — compare against `n_hypotheses`
-    /// (the count *after*) to see whether a collapse happened in this one
-    /// step, and against `rho_min_before`/`rho_max_before` to see whether
-    /// that population still had a wide ρ spread right before collapsing.
-    n_hyp_before: usize,
-    /// Min/max ρ (AU) across every hypothesis in `predicted_bank`, i.e.
-    /// immediately before this update's gate/prune — the spread the
-    /// survivor was drawn from.
-    rho_min_before: f64,
-    rho_max_before: f64,
     state: [f64; 6],
     /// `covariance[(4,4)]` — Var(ρ) right after this update. A value that's
     /// already tiny before ρ starts diverging points at an underestimated
-    /// posterior (mode-collapse-like loss of uncertainty during pruning)
-    /// rather than a bad single-step correction.
+    /// posterior rather than a bad single-step correction.
     p_rho_au2: f64,
     /// `covariance[(5,5)]` — Var(ρ̇), same rationale as `p_rho_au2`.
     p_rho_dot_au2: f64,
-    /// Frobenius norm of the Kalman gain used in this update (0.0 if this
-    /// state was never updated, which shouldn't happen here since every
-    /// entry follows a real update). A norm spiking only at the diverging
-    /// step (while `p_rho_au2` stays reasonable) points at a bad gain/
-    /// Jacobian computation on that specific step rather than an
-    /// underestimated prior.
-    kalman_gain_norm: f64,
     /// Exponentially-smoothed NIS carried on the state. A gradual climb
     /// leading up to the jump is consistent with a genuine (if uncorrected)
     /// statistical drift rather than a single-step numerical bug.
     nis_ema: f64,
     /// `covariance[(4,0)]` — Cov(ρ, α). The Kalman gain's ρ row is
     /// `K[4,:] = P[4, 0:2] · S⁻¹`: it depends on this cross-term, not on
-    /// `p_rho_au2` (Var(ρ)) alone — a modest `p_rho_au2` next to a huge
-    /// `kalman_gain_norm` only makes sense if this (or the ρ↔δ term) is
-    /// itself disproportionately large.
+    /// `p_rho_au2` (Var(ρ)) alone, so a large ρ correction next to a modest
+    /// `p_rho_au2` points at this (or the ρ↔δ term).
     p_cross_rho_ra: f64,
     /// Largest absolute entry of `covariance - covariance.transpose()` —
     /// should be exactly 0 for a mathematically valid covariance. Nothing
-    /// in the propagate/update/merge pipeline symmetrizes the full 6×6 `P`
+    /// in the propagate/update pipeline symmetrizes the full 6×6 `P`
     /// (only the 2×2 innovation covariance `S` is, in
     /// `regularize_covariance_2x2`) — a nonzero value here is a direct
     /// numerical-bug signal, not just a modeling limitation.
@@ -614,10 +537,7 @@ struct StateHistoryPoint {
 /// where the confirmed n-body secular-drift mechanism
 /// (`crates/fink-fat-engine/tests/two_body_vs_perturbed_drift.rs`) is too
 /// small to be the explanation, so these are candidates for manual
-/// inspection of whatever else is going on. Carries only the MAP
-/// hypothesis's state (not the full bank, which can run to hundreds of
-/// hypotheses) to keep the in-memory candidate list — one per trajectory,
-/// kept until the dataset-wide top-N is written — bounded.
+/// inspection of whatever else is going on.
 #[derive(Debug, Clone, serde::Serialize)]
 struct ShortDtMissDump {
     traj_id: String,
@@ -628,27 +548,18 @@ struct ShortDtMissDump {
     along_track_arcsec: f64,
     cross_track_arcsec: Option<f64>,
     nis: Option<f64>,
-    n_hypotheses: Option<usize>,
-    map_weight_fraction: Option<f64>,
     /// The true observation the search missed.
     observation: Observation,
-    /// The predicted bank's MAP (highest-weight) hypothesis at the time of
-    /// the miss.
-    best_hypothesis: KFStateDump,
+    /// The predicted filter at the time of the miss.
+    predicted_state: KalmanFilterDump,
 }
 
-/// Full-bank snapshot of a `SearchedButNotMatched` case at step 1 or
-/// step 2 post-bootstrap (`step_index` 0 or 1 — position in the
-/// trajectory's own `outcomes`, see [`ObsOutcome`]'s doc on why that's
-/// not the same thing as `n_real_updates_so_far`). Unlike
-/// [`ShortDtMissDump`] (best hypothesis only, picked as the single worst
-/// case dataset-wide), this carries **every** surviving hypothesis —
-/// deliberately heavier, but only for a capped, targeted sample (see
-/// [`write_bootstrap_step_dumps`]) — to let a step-1-vs-step-2 case pair
-/// be inspected by hand for how the weight distribution actually shifts
-/// across the whole mixture, since the aggregate "MAP weight fraction"
-/// metric turned out not to move between step 1 and step 2 even as the
-/// along-track bias did (see the investigation plan doc).
+/// Snapshot of a `SearchedButNotMatched` case at the first or second
+/// observation after the seed arc (`step_index` 0 or 1 — position in the
+/// trajectory's own `outcomes`, see [`ObsOutcome`]'s doc on why that's not
+/// the same thing as `n_real_updates_so_far`), with the predicted filter —
+/// to let a step-1-vs-step-2 case pair be inspected by hand right where the
+/// tracking takes over from the seeding.
 #[derive(Debug, Clone, serde::Serialize)]
 struct BootstrapStepDump {
     traj_id: String,
@@ -659,10 +570,8 @@ struct BootstrapStepDump {
     along_track_arcsec: Option<f64>,
     cross_track_arcsec: Option<f64>,
     nis: Option<f64>,
-    n_hypotheses: Option<usize>,
-    map_weight_fraction: Option<f64>,
     observation: Observation,
-    hypotheses: Vec<HypothesisDump>,
+    predicted_state: KalmanFilterDump,
 }
 
 /// One trajectory's MOT contamination study: how many candidates (true +
@@ -680,13 +589,12 @@ pub struct TrajStat {
     /// see [`ObsOutcome`].
     outcomes: Vec<ObsOutcome>,
     /// Reproducible dump of the collapse, if `stop_reason` is
-    /// `CollapsedByPropagation` or `DegenerateState` — see
-    /// [`FailureCaseDump`].
+    /// `CollapsedByPropagation` or `UpdateFailed` — see [`FailureCaseDump`].
     failure_dump: Option<FailureCaseDump>,
     /// Worst short-dt `SearchedButNotMatched` case this trajectory hit —
     /// see [`ShortDtMissDump`].
     short_dt_dump: Option<ShortDtMissDump>,
-    /// Full-bank snapshots of this trajectory's step-1/step-2
+    /// Snapshots of this trajectory's step-1/step-2
     /// `SearchedButNotMatched` cases, if any — see [`BootstrapStepDump`].
     /// At most 2 entries (one per step).
     bootstrap_step_dumps: Vec<BootstrapStepDump>,
@@ -784,7 +692,6 @@ fn precompute_nights<'o>(
                     let bucket_index = build_alert_bucket_index(
                         visit.observations.iter().copied(),
                         spatial_binner,
-                        &SingleBinTimeBinner,
                     );
                     PrecomputedVisit {
                         visit,
@@ -817,23 +724,18 @@ enum MotOutcome {
     Stat(Box<TrajStat>),
 }
 
-/// Caps on how many *candidate* heavy dumps (`FailureCaseDump`,
-/// `BootstrapStepDump` — both embed a `Vec<HypothesisDump>` that can run to
-/// hundreds of entries, since a bank can hold up to `cap_schedule`'s
-/// configured start value right after bootstrap) get constructed at all
-/// during the parallel trajectory scan, shared across every worker via
-/// [`DumpBudgets`].
+/// Caps on how many *candidate* dumps (`FailureCaseDump`,
+/// `BootstrapStepDump`) get constructed at all during the parallel
+/// trajectory scan, shared across every worker via [`DumpBudgets`].
 ///
 /// Only a small, fixed number of these ever get written to disk in the end
-/// (`MAX_DUMPED_CASES_PER_REASON`, `MAX_DUMPED_BOOTSTRAP_PAIRS`), but without
-/// this gate every trajectory that hits the relevant condition — which for
-/// `DegenerateState` alone can be tens of thousands on a full-survey run —
-/// built and retained its own copy of the bank's full hypothesis population
-/// in `TrajStat` until the very end of the run, which is what actually
-/// exhausted memory. These caps are a generous multiple of the final
-/// on-disk caps (not equal to them) so the existing post-hoc selection
-/// logic in `write_failure_dump_file`/`write_bootstrap_step_dumps` (which
-/// needs a candidate pool larger than what it keeps, e.g. to prefer
+/// (`MAX_DUMPED_CASES_PER_REASON`, `MAX_DUMPED_BOOTSTRAP_PAIRS`); without
+/// this gate every trajectory that hits the relevant condition built and
+/// retained its own dump (a failure dump carries the whole state history)
+/// in `TrajStat` until the very end of the run. These caps are a generous
+/// multiple of the final on-disk caps (not equal to them) so the post-hoc
+/// selection logic in `write_failure_dump_file`/`write_bootstrap_step_dumps`
+/// (which needs a candidate pool larger than what it keeps, e.g. to prefer
 /// step-1/step-2 pairs over singles) still has a reasonable pool to choose
 /// from — the tradeoff accepted here is an approximately-representative
 /// sample rather than an exact global ranking.
@@ -845,7 +747,7 @@ const DUMP_BUDGET_MULTIPLIER: usize = 10;
 #[derive(Default)]
 struct DumpBudgets {
     propagation_failures: AtomicUsize,
-    degenerate_state: AtomicUsize,
+    update_failures: AtomicUsize,
     bootstrap_step_candidates: AtomicUsize,
 }
 
@@ -874,7 +776,8 @@ fn process_one_trajectory_mot(
     obs_dataset: &ObsDataset,
     engine_config: &EngineConfig,
     context: &KalmanContext,
-    bank_config: &KFBankConfig,
+    filter_config: &LineageFilterConfig,
+    seeding_context: &SeedingContext,
     night_map: &AHashMap<ObsId, NightId>,
     traj_map: &AHashMap<ObsId, TrajId>,
     all_nights: &[NightId],
@@ -884,9 +787,8 @@ fn process_one_trajectory_mot(
     dump_budgets: &DumpBudgets,
     filter_suite: &[Box<dyn CandidateFilter>],
 ) -> MotOutcome {
-    let traj = match materialize_contiguous_traj(obs_dataset, traj_id) {
-        Ok(t) => t,
-        Err(_) => return MotOutcome::MaterializeFailed,
+    let Some(traj) = materialize_contiguous_traj(obs_dataset, traj_id) else {
+        return MotOutcome::MaterializeFailed;
     };
     if traj.len() < 3 {
         return MotOutcome::TooShort;
@@ -898,7 +800,8 @@ fn process_one_trajectory_mot(
         obs_dataset,
         engine_config,
         context,
-        bank_config,
+        filter_config,
+        seeding_context,
         night_map,
         traj_map,
         all_nights,
@@ -913,14 +816,15 @@ fn process_one_trajectory_mot(
     }
 }
 
-/// Run the MOT contamination study on every trajectory of `obs_dataset` that
-/// the Kalman filter bank can actually track (bootstrap succeeds, at least
-/// one processable observation afterwards).
+/// Run the MOT contamination study on every trajectory of `obs_dataset`
+/// whose lineage can be started (Gauss orbit of its first nights, at least
+/// one observation left afterwards).
 fn process_all_trajectories_mot(
     obs_dataset: &ObsDataset,
     engine_config: &EngineConfig,
     context: &KalmanContext,
-    bank_config: &KFBankConfig,
+    filter_config: &LineageFilterConfig,
+    seeding_context: &SeedingContext,
 ) -> (Vec<TrajStat>, MotCounters) {
     let traj_ids: Vec<TrajId> = obs_dataset
         .iter_traj_id()
@@ -987,7 +891,8 @@ fn process_all_trajectories_mot(
                 obs_dataset,
                 engine_config,
                 context,
-                bank_config,
+                filter_config,
+                seeding_context,
                 &night_map,
                 &traj_map,
                 &all_nights,
@@ -1019,16 +924,15 @@ fn process_all_trajectories_mot(
     (stats, counters)
 }
 
-/// Cap on how many reproducible failure cases get written per reason —
-/// `DegenerateState` alone can be tens of thousands of trajectories; the
+/// Cap on how many reproducible failure cases get written per reason — a
+/// reason can gather tens of thousands of trajectories; the
 /// dataset-wide histogram already reports the real total, these files are
 /// just a sample to isolate/replay concrete cases for a regression test.
 const MAX_DUMPED_CASES_PER_REASON: usize = 200;
 
-/// Write reproducible cases for the two collapse reasons worth debugging
-/// (`CollapsedByPropagation`: numerical solver failure; `DegenerateState`:
-/// the bank had already collapsed to zero hypotheses upstream) to two JSON
-/// Lines files — see [`FailureCaseDump`].
+/// Write reproducible cases for the two numerical collapse reasons
+/// (`CollapsedByPropagation`: propagation failure; `UpdateFailed`: Kalman
+/// update failure) to two JSON Lines files — see [`FailureCaseDump`].
 fn write_failure_dumps(stats: &[TrajStat]) {
     write_failure_dump_file(
         stats,
@@ -1037,8 +941,8 @@ fn write_failure_dumps(stats: &[TrajStat]) {
     );
     write_failure_dump_file(
         stats,
-        TruncationReason::DegenerateState,
-        "degenerate_state_failures.jsonl",
+        TruncationReason::UpdateFailed,
+        "update_failures.jsonl",
     );
 }
 
@@ -1092,14 +996,9 @@ fn write_short_dt_case_dumps(stats: &[TrajStat]) {
 /// before/after) are prioritized over singles.
 const MAX_DUMPED_BOOTSTRAP_PAIRS: usize = 30;
 
-/// Write full-bank (every hypothesis, not just the MAP one) snapshots of
-/// step-1/step-2 `SearchedButNotMatched` cases, prioritizing trajectories
-/// where *both* steps were missed (a real same-lineage before/after pair)
-/// — for manually inspecting how the hypothesis weight distribution
-/// actually shifts between step 1 and step 2, since the aggregate "MAP
-/// weight fraction" metric in `print_bootstrap_residual_diagnostics`
-/// turned out not to move even as the along-track bias did. See
-/// [`BootstrapStepDump`].
+/// Write snapshots of step-1/step-2 `SearchedButNotMatched` cases,
+/// prioritizing trajectories where *both* steps were missed (a real
+/// same-lineage before/after pair). See [`BootstrapStepDump`].
 fn write_bootstrap_step_dumps(stats: &[TrajStat]) {
     let mut pairs: Vec<&TrajStat> = stats
         .iter()
@@ -1191,7 +1090,8 @@ fn write_failure_dump_file(stats: &[TrajStat], reason: TruncationReason, path: &
 /// (candidates) fall inside the predicted search region — split into the
 /// true observation and everything else ("bad" candidates).
 ///
-/// Returns `None` if the bootstrap failed or left nothing to process.
+/// Returns `None` if the lineage could not be started from its seed arc
+/// (see [`filter_from_first_nights`]) or that arc left nothing to process.
 #[allow(clippy::too_many_arguments)]
 fn study_kalman_asteroid(
     traj: &[Observation],
@@ -1199,7 +1099,8 @@ fn study_kalman_asteroid(
     obs_dataset: &ObsDataset,
     engine_config: &EngineConfig,
     context: &KalmanContext,
-    bank_config: &KFBankConfig,
+    filter_config: &LineageFilterConfig,
+    seeding_context: &SeedingContext,
     night_map: &AHashMap<ObsId, NightId>,
     traj_map: &AHashMap<ObsId, TrajId>,
     all_nights: &[NightId],
@@ -1217,25 +1118,22 @@ fn study_kalman_asteroid(
     );
     let traj = traj.as_slice();
 
-    let (idx_first_obs, bank) = init_bank_from_first_pair(
+    let orbit_determination = ArcOrbitDetermination {
+        gauss: seeding_context.gauss(),
+        error_model: seeding_context.error_model(),
+        iod: &seeding_context.config().iod,
+    };
+    let seeded = filter_from_first_nights(
         traj,
-        obs_dataset,
+        |o| night_map.get(o.id()).copied(),
+        orbit_determination,
         context,
-        bank_config,
-        &engine_config.seeding_grid_config,
-    )?;
+        filter_config,
+    )
+    .ok()?;
+    let n_seed = seeded.n_arc_detections;
 
-    // `KFBank::from_grid` can legitimately return a bank with zero surviving
-    // hypotheses (every grid seed's weight gated to ≤ 0) — `Branch::seed`
-    // asserts on a live hypothesis and panics otherwise (see
-    // `discovery::seed_new_lineages_from_leftovers`, which guards the same
-    // way before its own `Branch::seed` calls). Treat it like any other
-    // unusable bootstrap.
-    if !bank.is_alive() {
-        return None;
-    }
-
-    let observations_to_process = &traj[idx_first_obs + 2..];
+    let observations_to_process = &traj[n_seed..];
     let n_obs = observations_to_process.len() as u32;
     if n_obs == 0 {
         return None;
@@ -1244,7 +1142,7 @@ fn study_kalman_asteroid(
     // Reverse lookup for classifying a `CandidateMatch` against this
     // trajectory's own (deduplicated, post-bootstrap) observations — also
     // caps credit to `ObsId`s that are actually members of
-    // `observations_to_process` (excludes the bootstrap pair and any
+    // `observations_to_process` (excludes the seed arc and any
     // near-duplicate-epoch alert `dedupe_by_epoch` folded away but which
     // still exists as its own `Observation` in the raw night data used by
     // candidate search), so `n_found <= n_obs` (coverage <= 100%) is true by
@@ -1263,38 +1161,39 @@ fn study_kalman_asteroid(
 
     let mut shadow = ShadowStats::new(filter_suite.len());
 
-    let mut branch = Branch::seed(bank.clone(), 0, 0, 0);
+    let mut branch = Branch::from_seed_orbit(seeded.filter, 0, 0, 0, ARC_NIGHTS);
     // Epoch `branch` was last updated with a *real* observation — the basis
     // for `dt_since_last_real_update`, which lets the report show whether
     // misses correlate with how stale the lineage's last real fix is (the
     // coarse prefilter's search radius is fixed, not `dt`-scaled).
-    let mut last_real_update_epoch = traj[idx_first_obs + 1].mjd_tt();
+    let last_seed_detection = &traj[n_seed - 1];
+    let mut last_real_update_epoch = last_seed_detection.mjd_tt();
     // Sky position/epoch of the last real observation `branch` consumed —
     // the observation-centric anchor for the direction/rate candidate
-    // filters (OC-SORT's OCM idea). Starts at the bootstrap pair's second
-    // observation, advances with `last_real_update_epoch`.
+    // filters (OC-SORT's OCM idea). Starts at the seed arc's last
+    // detection, advances with `last_real_update_epoch`.
     let mut last_accepted = {
-        let o = &traj[idx_first_obs + 1];
-        let c = o.equ_coord();
+        let c = last_seed_detection.equ_coord();
         LastAccepted {
-            epoch: o.mjd_tt(),
+            epoch: last_real_update_epoch,
             ra: c.ra,
             dec: c.dec,
         }
     };
     // Fixed (unlike `last_real_update_epoch`, which advances at every real
-    // update) — the epoch of the bootstrap pair, basis for
-    // `arc_span_since_bootstrap_days`: how long the *total* two-body arc
-    // has been propagating, as opposed to `dt_since_last_real_update`'s
-    // "since the last fix" gap. A trajectory can have a short last-fix gap
-    // while still sitting on a long, drift-prone total arc.
+    // update) — the end of the seed arc, basis for
+    // `arc_span_since_bootstrap_days`: how long the two-body arc has been
+    // propagating since the seeding handed over, as opposed to
+    // `dt_since_last_real_update`'s "since the last fix" gap. A trajectory
+    // can have a short last-fix gap while still sitting on a long,
+    // drift-prone arc.
     let bootstrap_epoch = last_real_update_epoch;
     let mut stop_reason = TruncationReason::ReachedEnd;
     let mut failure_dump: Option<FailureCaseDump> = None;
     let mut short_dt_dump: Option<ShortDtMissDump> = None;
     let mut bootstrap_step_dumps: Vec<BootstrapStepDump> = Vec::new();
-    // Post-update state of the best (MAP) hypothesis after every real
-    // update this lineage has successfully consumed so far — see
+    // Post-update filter state after every real update this lineage has
+    // successfully consumed so far — see
     // `StateHistoryPoint`. Cheap (a handful of f64s per real update, and
     // real updates are a small fraction of all steps), kept for every
     // trajectory so it's available regardless of which one ends up needing
@@ -1355,36 +1254,31 @@ fn study_kalman_asteroid(
         let mut tmp_branch_visit = branch.clone();
         let mut visit_prefilter_passed = vec![false; night_data.visits.len()];
 
-        // Mirrors production's per-night anchor (see `PrefilterAnchor`): the
-        // coarse prefilter extrapolates from the MAP hypothesis propagated
-        // to this night's first resolvable visit, not from a possibly
-        // weeks-stale bank epoch. Computed once per night, exactly like
-        // `NightSession::advance_visit` does.
-        //
-        // The `find_map` short-circuits on the *geometry*, never on the
-        // anchor result: `for_branch` legitimately returns `None` for a
-        // branch that is already fresh, and letting that drive the search
-        // would re-scan every visit of the night — a per-visit geometry
-        // lookup for every fresh (trajectory, night) pair, which is exactly
-        // the cost this whole mechanism is supposed to avoid.
-        let anchored_branch_id = tmp_branch_visit.branch_id;
-        let prefilter_anchor = night_data
-            .visits
-            .iter()
-            .find_map(|pv| {
-                geometry_cache
-                    .get(obs_dataset, context, pv.visit.representative_obs)
-                    .map(|(r_obs, v_obs)| (pv.visit.epoch, r_obs, v_obs))
-            })
-            .and_then(|(epoch, r_obs, v_obs)| {
-                PrefilterAnchor::for_branch(&tmp_branch_visit, epoch, r_obs, v_obs)
-            });
+        // Mirrors production's pre-filter (see `prefilter`): the night is cut
+        // into windows of `prefilter_window_days` laid end to end from its
+        // first resolvable visit, and the branch is followed along the path
+        // predicted at both ends of the window holding the visit
+        // (`prefilter_path`). The path is predicted again when a visit opens
+        // a new window — carrying the previous end knot over, as production
+        // does — and when the branch is replaced by a freshly updated one.
+        let advance_params = &engine_config.advance_params;
+        let settings = VisitSettings {
+            filter: FilterModel::new(context, filter_config),
+            params: advance_params,
+        };
+        let window_origin = night_data.visits.iter().find_map(|pv| {
+            geometry_cache
+                .get(obs_dataset, context, pv.visit.representative_obs)
+                .map(|_| pv.visit.epoch)
+        });
+        let mut prefilter: Option<(Window, PrefilterPath)> = None;
+        let mut path_is_stale = false;
 
         // Each visit gets its own fresh `predict_to`, at *its own* epoch
         // (`pv.visit.epoch`) and observer geometry — never shared across
         // visits. A ZTF night spans ~8h of distinct exposure epochs
         // (`Visit`'s own doc comment); reusing a single per-night epoch
-        // here used to propagate the bank to the wrong instant for every
+        // here used to propagate the filter to the wrong instant for every
         // visit but the first, silently mismatching the search region
         // against the true observer/object geometry — a spurious
         // along-track offset baked into both the actual candidate search
@@ -1392,20 +1286,39 @@ fn study_kalman_asteroid(
         // production's `NightSession::advance_visit`,
         // which predicts fresh per visit for the same reason.
         for (visit_index, pv) in night_data.visits.iter().enumerate() {
-            // The anchor belongs to the branch it was computed for; once
-            // `tmp_branch_visit` has been replaced by a freshly-updated
-            // branch its own bank epoch is already at a visit of this night,
-            // so it needs none — same rule as production, where only the
-            // incoming lineages are anchored.
-            let anchor = (tmp_branch_visit.branch_id == anchored_branch_id)
-                .then_some(prefilter_anchor.as_ref())
-                .flatten();
+            let Some(window_origin) = window_origin else {
+                continue;
+            };
+            let window = Window::on_grid(
+                window_origin,
+                advance_params.prefilter_window_days,
+                pv.visit.epoch,
+            );
+            let site = SiteEphemeris::new(obs_dataset, context);
+            let observer_at = |epoch| site.observer(pv.visit.representative_obs, epoch);
+            let carried = match &prefilter {
+                Some((current, _)) if *current == window && !path_is_stale => None,
+                Some((_, path)) if !path_is_stale => Some(path.end_knot()),
+                _ => Some(None),
+            };
+            if let Some(carried) = carried {
+                let path = prefilter_path(
+                    &tmp_branch_visit,
+                    window,
+                    carried,
+                    observer_at(window.start).as_ref(),
+                    observer_at(window.end).as_ref(),
+                    settings,
+                );
+                prefilter = Some((window, path));
+                path_is_stale = false;
+            }
+            let (_, path) = prefilter.as_ref().expect("set just above");
             let lineage_in_visit = lineage_might_be_in_visit(
-                &tmp_branch_visit,
-                anchor,
+                path,
                 &pv.visit,
                 &pv.bucket_index,
-                &engine_config.advance_params,
+                advance_params.quick_reject_radius_rad,
                 spatial_binner,
             );
 
@@ -1414,80 +1327,66 @@ fn study_kalman_asteroid(
             }
             visit_prefilter_passed[visit_index] = true;
 
-            let Some((visit_r_obs, visit_v_obs)) =
+            let Some(visit_observer) =
                 geometry_cache.get(obs_dataset, context, pv.visit.representative_obs)
             else {
                 continue;
             };
-            let predicted_bank =
-                tmp_branch_visit
-                    .bank
-                    .predict_to(pv.visit.epoch, visit_r_obs, visit_v_obs);
-
-            let Ok(search_region) = predicted_bank.search_region(
+            // The visit's prediction borrows its parent: keep the branch as
+            // it was before the visit, `tmp_branch_visit` advances below.
+            let visit_parent = tmp_branch_visit.clone();
+            let Ok(predicted_filter) =
+                visit_parent
+                    .filter
+                    .predict_to(&context.config, pv.visit.epoch, &visit_observer)
+            else {
+                continue;
+            };
+            let Some(search_region) = predicted_filter.search_region(
+                &context.config,
+                filter_config,
                 engine_config.advance_params.obs_noise.into(),
-                engine_config.advance_params.top_k,
                 engine_config.advance_params.radius_strategy,
             ) else {
                 continue;
             };
 
-            // Same coarse-search decision as
-            // `orchestrate::spawn_branches_for_lineage` — shared via
-            // `cover_if_clamped` precisely so the two cannot drift, since any
-            // divergence would make `not_matched%` stop measuring the engine.
-            let candidates = if let Some(cover) = cover_if_clamped(
+            // Same candidate search as `association::associate`, so
+            // `not_matched%` measures the engine.
+            let candidates = find_candidates(
                 &search_region,
-                engine_config.advance_params.radius_strategy,
-                engine_config
-                    .advance_params
-                    .cone_half_rad(search_region.components.len()),
-                engine_config.advance_params.max_search_cones,
-            ) {
-                find_candidates_for_bank_multi_region(
-                    &cover,
-                    &search_region,
-                    tmp_branch_visit.bank.track_ids().to_vec(),
-                    &pv.bucket_index,
-                    spatial_binner,
-                    tmp_branch_visit.bank.config.gate_chi2,
-                    engine_config.advance_params.likelihood_threshold,
-                )
-            } else {
-                find_candidates_for_bank(
-                    &search_region,
-                    tmp_branch_visit.bank.track_ids().to_vec(),
-                    &pv.bucket_index,
-                    spatial_binner,
-                    tmp_branch_visit.bank.config.gate_chi2,
-                    engine_config.advance_params.likelihood_threshold,
-                )
-            };
+                predicted_filter.kf(),
+                &context.config,
+                &pv.bucket_index,
+                spatial_binner,
+                filter_config.gate_chi2,
+                engine_config.advance_params.likelihood_threshold,
+            );
 
             // Ground-truth flag per candidate (any observation of the same
             // trajectory counts as true — same rule as the contamination
             // counts) + shadow evaluation of the whole filter suite. The
             // filters themselves never see the ground truth.
             let is_true: Vec<bool> = candidates
-                .matches
                 .iter()
                 .map(|c| traj_map.get(c.observation.id()) == Some(&traj_id))
                 .collect();
             // Same clutter background the engine already uses to score
             // spawned branches (`observation_llr_delta` in
-            // `orchestrate::spawn_branches_for_lineage`) — reused here by
+            // `association::associate`) — reused here by
             // `TopKGate` to rank candidates one stage earlier.
             let region_center = EquCoord::new(
-                candidates.search_region.center_ra,
+                search_region.center_ra(),
                 0.,
-                candidates.search_region.center_dec,
+                search_region.center_dec(),
                 0.,
             );
             let clutter_density =
                 local_clutter_density(&pv.bucket_index, spatial_binner, &region_center);
             let filter_ctx = FilterContext::new(
-                &candidates.search_region,
-                &predicted_bank,
+                &search_region,
+                &predicted_filter,
+                filter_config,
                 Some(last_accepted),
                 pv.visit.epoch,
                 branch.n_real_updates,
@@ -1498,7 +1397,7 @@ fn study_kalman_asteroid(
                 filter_suite,
                 DEFAULT_CASCADE,
                 &filter_ctx,
-                &candidates.matches,
+                &candidates,
                 &is_true,
                 &mut shadow,
             );
@@ -1506,30 +1405,31 @@ fn study_kalman_asteroid(
             let visit_stats = VisitStat::from_masks(night_id, visit_index, &is_true, &cascade_mask);
 
             if night_contains_next_true_obs {
-                // `candidates`/`find_candidates_for_bank` deliberately do NOT
+                // `candidates`/`find_candidates` deliberately do NOT
                 // filter by ground truth — a real MOT search has no oracle
                 // on identity, which is exactly why "bad candidates" exist.
                 // The ground-truth comparison happens here instead, via
                 // `obs_id_to_slot` (built only from this trajectory's own
-                // real observations — see `VisitStat::from_bank_candidate`,
+                // real observations — see `VisitStat::from_masks`,
                 // just above, for the equivalent check used for the
                 // per-visit contamination counts).
-                for cand in candidates.matches.iter() {
+                for cand in candidates.iter() {
                     let obs = cand.observation;
 
                     if let Some(&slot) = obs_id_to_slot.get(obs.id())
                         && outcomes[slot].reason == MissReason::NotReached
                     {
                         // Diagnostic against this visit's own freshly
-                        // predicted bank (`predicted_bank`, already
+                        // predicted filter (`predicted_filter`, already
                         // propagated to `pv.visit.epoch` — the same epoch
                         // `obs` itself belongs to, since it came from this
                         // visit's candidates).
                         let diag = Some(geometry_diagnostic(
-                            &predicted_bank,
+                            &predicted_filter,
                             obs,
+                            &context.config,
+                            filter_config,
                             &engine_config.advance_params,
-                            bank_config.search_region_chi2,
                         ));
                         outcomes[slot] = ObsOutcome {
                             reason: MissReason::Found,
@@ -1542,13 +1442,12 @@ fn study_kalman_asteroid(
                                 .and_then(|d| d.region_radius_arcsec),
                             along_track_arcsec: diag.as_ref().and_then(|d| d.along_track_arcsec),
                             cross_track_arcsec: diag.as_ref().and_then(|d| d.cross_track_arcsec),
-                            n_hypotheses: diag.as_ref().and_then(|d| d.n_hypotheses),
-                            map_weight_fraction: diag.as_ref().and_then(|d| d.map_weight_fraction),
                             n_real_updates_so_far: branch.n_real_updates,
                         };
 
-                        if let Some(new_branch) = Branch::from_observation(
-                            &predicted_bank,
+                        if let Ok(new_branch) = Branch::from_observation(
+                            &predicted_filter,
+                            settings.filter,
                             &tmp_branch_visit,
                             obs,
                             0.,
@@ -1556,6 +1455,7 @@ fn study_kalman_asteroid(
                             step,
                         ) {
                             tmp_branch_visit = new_branch;
+                            path_is_stale = true;
                         }
                     }
                 }
@@ -1584,15 +1484,22 @@ fn study_kalman_asteroid(
                 // epoch/geometry — a multi-observation night must not
                 // reuse an earlier observation's epoch here either (same
                 // reasoning as the visits loop above).
-                let canonical_predicted = geometry_cache
-                    .get(obs_dataset, context, obs)
-                    .map(|(obs_r, obs_v)| branch.bank.predict_to(obs.mjd_tt(), obs_r, obs_v));
+                let canonical_predicted =
+                    geometry_cache
+                        .get(obs_dataset, context, obs)
+                        .and_then(|observer| {
+                            branch
+                                .filter
+                                .predict_to(&context.config, obs.mjd_tt(), &observer)
+                                .ok()
+                        });
                 let diag = canonical_predicted.as_ref().map(|cp| {
                     geometry_diagnostic(
                         cp,
                         obs,
+                        &context.config,
+                        filter_config,
                         &engine_config.advance_params,
-                        bank_config.search_region_chi2,
                     )
                 });
                 outcomes[slot] = ObsOutcome {
@@ -1604,8 +1511,6 @@ fn study_kalman_asteroid(
                     region_radius_arcsec: diag.as_ref().and_then(|d| d.region_radius_arcsec),
                     along_track_arcsec: diag.as_ref().and_then(|d| d.along_track_arcsec),
                     cross_track_arcsec: diag.as_ref().and_then(|d| d.cross_track_arcsec),
-                    n_hypotheses: diag.as_ref().and_then(|d| d.n_hypotheses),
-                    map_weight_fraction: diag.as_ref().and_then(|d| d.map_weight_fraction),
                     n_real_updates_so_far: branch.n_real_updates,
                 };
 
@@ -1616,10 +1521,6 @@ fn study_kalman_asteroid(
                         .as_ref()
                         .is_none_or(|d| along.abs() > d.along_track_arcsec.abs())
                     && let Some(cp) = canonical_predicted.as_ref()
-                    && let Some(best) = cp
-                        .hypotheses()
-                        .iter()
-                        .max_by(|a, b| a.log_weight.total_cmp(&b.log_weight))
                 {
                     short_dt_dump = Some(ShortDtMissDump {
                         traj_id: traj_id.to_string(),
@@ -1630,18 +1531,15 @@ fn study_kalman_asteroid(
                         along_track_arcsec: along,
                         cross_track_arcsec: diag.as_ref().and_then(|d| d.cross_track_arcsec),
                         nis: diag.as_ref().and_then(|d| d.nis),
-                        n_hypotheses: diag.as_ref().and_then(|d| d.n_hypotheses),
-                        map_weight_fraction: diag.as_ref().and_then(|d| d.map_weight_fraction),
                         observation: obs.clone(),
-                        best_hypothesis: (&best.kf).into(),
+                        predicted_state: cp.kf().into(),
                     });
                 }
 
-                // Gated the same way as `FailureCaseDump` — see its comment
-                // above and [`DumpBudgets`]'s doc — `hypotheses` below
-                // clones the bank's full population, and only
-                // `MAX_DUMPED_BOOTSTRAP_PAIRS` trajectories' worth ever get
-                // written by `write_bootstrap_step_dumps`.
+                // Gated the same way as `FailureCaseDump` — see
+                // [`DumpBudgets`]'s doc: only `MAX_DUMPED_BOOTSTRAP_PAIRS`
+                // trajectories' worth ever get written by
+                // `write_bootstrap_step_dumps`.
                 if reason == MissReason::SearchedButNotMatched
                     && slot < 2
                     && let Some(cp) = canonical_predicted.as_ref()
@@ -1659,10 +1557,8 @@ fn study_kalman_asteroid(
                         along_track_arcsec: diag.as_ref().and_then(|d| d.along_track_arcsec),
                         cross_track_arcsec: diag.as_ref().and_then(|d| d.cross_track_arcsec),
                         nis: diag.as_ref().and_then(|d| d.nis),
-                        n_hypotheses: diag.as_ref().and_then(|d| d.n_hypotheses),
-                        map_weight_fraction: diag.as_ref().and_then(|d| d.map_weight_fraction),
                         observation: obs.clone(),
-                        hypotheses: cp.hypotheses().iter().map(Into::into).collect(),
+                        predicted_state: cp.kf().into(),
                     });
                 }
             }
@@ -1673,16 +1569,16 @@ fn study_kalman_asteroid(
                 // (a normal tracklet), each one needs *its own* epoch and
                 // observer geometry, not the first observation's. Reusing a
                 // single per-night epoch/geometry for every observation
-                // used to propagate the bank to the wrong instant and score
+                // used to propagate the filter to the wrong instant and score
                 // it against the wrong observer position — a spurious
                 // mismatch the filter absorbed as if it were real
                 // information, mostly into the poorly-observed ρ/ρ̇
                 // components (erratic Kalman-gain jumps, eventually ρ
                 // crossing zero into the ill-conditioned region and
                 // diverging outright).
-                let Some((obs_epoch, obs_r, obs_v)) = geometry_cache
+                let Some((obs_epoch, obs_observer)) = geometry_cache
                     .get(obs_dataset, context, current_obs)
-                    .map(|(r, v)| (current_obs.mjd_tt(), r, v))
+                    .map(|observer| (current_obs.mjd_tt(), observer))
                 else {
                     // No resolvable geometry for this specific exposure —
                     // skip just this observation rather than corrupt the
@@ -1699,113 +1595,95 @@ fn study_kalman_asteroid(
                 // own epoch — `branch` may have just been updated by a
                 // previous iteration of this loop (multiple true
                 // observations the same night), and even on the first
-                // iteration the bank must be predicted to `current_obs`'s
+                // iteration the filter must be predicted to `current_obs`'s
                 // own epoch, not shared across the whole night (see the
                 // visits-loop doc above).
-                let predicted_bank = branch.bank.predict_to(obs_epoch, obs_r, obs_v);
+                let (obs_r, obs_v) = (obs_observer.position, obs_observer.velocity);
+                let failure_dump_of = |predicted: Option<&PredictedFilter<'_>>| FailureCaseDump {
+                    traj_id: traj_id.to_string(),
+                    night_id: night_id.0,
+                    step,
+                    n_real_updates_so_far: branch.n_real_updates,
+                    observation: current_obs.clone(),
+                    predicted_state: predicted.map(|p| p.kf().into()),
+                    pre_predict_state: branch.filter.kf().into(),
+                    predict_epoch: obs_epoch,
+                    predict_r_obs: [obs_r.x, obs_r.y, obs_r.z],
+                    predict_v_obs: [obs_v.x, obs_v.y, obs_v.z],
+                    filter_config: serde_json::to_value(filter_config)
+                        .unwrap_or(serde_json::Value::Null),
+                    state_history: state_history.clone(),
+                };
 
-                let (result, n_gated, n_failed) = Branch::from_observation_diag(
-                    &predicted_bank,
+                let predicted_filter =
+                    match branch
+                        .filter
+                        .predict_to(&context.config, obs_epoch, &obs_observer)
+                    {
+                        Ok(predicted) => predicted,
+                        Err(_) => {
+                            stop_reason = TruncationReason::CollapsedByPropagation;
+                            if DumpBudgets::try_reserve(
+                                &dump_budgets.propagation_failures,
+                                MAX_DUMPED_CASES_PER_REASON * DUMP_BUDGET_MULTIPLIER,
+                            ) {
+                                failure_dump = Some(failure_dump_of(None));
+                            }
+                            break 'night_loop;
+                        }
+                    };
+
+                let new_branch = match Branch::from_observation(
+                    &predicted_filter,
+                    FilterModel::new(context, filter_config),
                     &branch,
                     current_obs,
                     0.,
                     step as u64,
                     step,
-                );
-                let Some(new_branch) = result else {
-                    stop_reason = TruncationReason::from_gate_fail_counts(n_gated, n_failed);
-                    let dump_budget_counter = match stop_reason {
-                        TruncationReason::CollapsedByPropagation => {
-                            Some(&dump_budgets.propagation_failures)
+                ) {
+                    Ok(new_branch) => new_branch,
+                    Err(rejection) => {
+                        stop_reason = TruncationReason::from_rejection(rejection);
+                        // Gated by a shared budget *before* building the
+                        // dump (it clones `state_history`) — see
+                        // [`DumpBudgets`]. A gated observation is a
+                        // statistical disagreement, not worth a replay case.
+                        if let Rejection::Failed = rejection
+                            && DumpBudgets::try_reserve(
+                                &dump_budgets.update_failures,
+                                MAX_DUMPED_CASES_PER_REASON * DUMP_BUDGET_MULTIPLIER,
+                            )
+                        {
+                            failure_dump = Some(failure_dump_of(Some(&predicted_filter)));
                         }
-                        TruncationReason::DegenerateState => Some(&dump_budgets.degenerate_state),
-                        _ => None,
-                    };
-                    // Gated by a shared budget *before* building the dump —
-                    // constructing `FailureCaseDump` clones the bank's full
-                    // hypothesis population (up to `cap_schedule`'s start
-                    // value, hundreds of entries) plus `state_history`; most
-                    // trajectories hitting this path will never have their
-                    // dump written to disk (`write_failure_dump_file` only
-                    // keeps `MAX_DUMPED_CASES_PER_REASON` of them), so
-                    // skipping the allocation once the budget is spent is
-                    // what keeps this bounded on a full-survey run instead
-                    // of scaling with the (potentially tens-of-thousands)
-                    // count of failing trajectories — see [`DumpBudgets`].
-                    if let Some(counter) = dump_budget_counter
-                        && DumpBudgets::try_reserve(
-                            counter,
-                            MAX_DUMPED_CASES_PER_REASON * DUMP_BUDGET_MULTIPLIER,
-                        )
-                    {
-                        failure_dump = Some(FailureCaseDump {
-                            traj_id: traj_id.to_string(),
-                            night_id: night_id.0,
-                            step,
-                            n_real_updates_so_far: branch.n_real_updates,
-                            n_gated,
-                            n_failed,
-                            observation: current_obs.clone(),
-                            hypotheses: predicted_bank
-                                .hypotheses()
-                                .iter()
-                                .map(Into::into)
-                                .collect(),
-                            pre_predict_hypotheses: branch
-                                .bank
-                                .hypotheses()
-                                .iter()
-                                .map(Into::into)
-                                .collect(),
-                            predict_epoch: obs_epoch,
-                            predict_r_obs: [obs_r.x, obs_r.y, obs_r.z],
-                            predict_v_obs: [obs_v.x, obs_v.y, obs_v.z],
-                            bank_config: serde_json::to_value(bank_config)
-                                .unwrap_or(serde_json::Value::Null),
-                            state_history: state_history.clone(),
-                        });
+                        break 'night_loop;
                     }
-                    break 'night_loop;
                 };
                 branch = new_branch;
 
-                if let Some(best) = branch.bank.best() {
-                    let s = best.kf.state;
-                    let rho_min_before = predicted_bank
-                        .hypotheses()
+                let kf = branch.filter.kf();
+                let p = kf.covariance();
+                let x = kf.state();
+                state_history.push(StateHistoryPoint {
+                    step,
+                    epoch: obs_epoch,
+                    n_real_updates: branch.n_real_updates,
+                    dt_since_last_real_update: obs_epoch - last_real_update_epoch,
+                    state: [x[0], x[1], x[2], x[3], x[4], x[5]],
+                    p_rho_au2: p[(4, 4)],
+                    p_rho_dot_au2: p[(5, 5)],
+                    nis_ema: kf.nis_ema().unwrap_or(f64::NAN),
+                    p_cross_rho_ra: p[(4, 0)],
+                    p_asymmetry: (p - p.transpose())
                         .iter()
-                        .map(|h| h.kf.state[4])
-                        .fold(f64::INFINITY, f64::min);
-                    let rho_max_before = predicted_bank
-                        .hypotheses()
-                        .iter()
-                        .map(|h| h.kf.state[4])
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    state_history.push(StateHistoryPoint {
-                        step,
-                        epoch: obs_epoch,
-                        n_real_updates: branch.n_real_updates,
-                        dt_since_last_real_update: obs_epoch - last_real_update_epoch,
-                        n_hypotheses: branch.bank.hypotheses().len(),
-                        n_hyp_before: predicted_bank.hypotheses().len(),
-                        rho_min_before,
-                        rho_max_before,
-                        state: [s[0], s[1], s[2], s[3], s[4], s[5]],
-                        p_rho_au2: best.kf.covariance[(4, 4)],
-                        p_rho_dot_au2: best.kf.covariance[(5, 5)],
-                        kalman_gain_norm: best.kf.kalman_gain.map(|k| k.norm()).unwrap_or(0.0),
-                        nis_ema: best.kf.nis_ema.unwrap_or(f64::NAN),
-                        p_cross_rho_ra: best.kf.covariance[(4, 0)],
-                        p_asymmetry: (best.kf.covariance - best.kf.covariance.transpose())
-                            .iter()
-                            .fold(0.0f64, |acc, v| acc.max(v.abs())),
-                        p_ra: best.kf.covariance[(0, 0)],
-                        p_dec: best.kf.covariance[(1, 1)],
-                        p_cross_rho_dec: best.kf.covariance[(4, 1)],
-                        p_ra_dot: best.kf.covariance[(2, 2)],
-                        p_dec_dot: best.kf.covariance[(3, 3)],
-                    });
-                }
+                        .fold(0.0f64, |acc, v| acc.max(v.abs())),
+                    p_ra: p[(0, 0)],
+                    p_dec: p[(1, 1)],
+                    p_cross_rho_dec: p[(4, 1)],
+                    p_ra_dot: p[(2, 2)],
+                    p_dec_dot: p[(3, 3)],
+                });
                 last_real_update_epoch = current_obs.mjd_tt();
                 let c = current_obs.equ_coord();
                 last_accepted = LastAccepted {
@@ -1845,79 +1723,31 @@ fn study_kalman_asteroid(
     })
 }
 
-/// How far was `obs` (a real observation) from what `predicted_bank`
-/// (already predicted to `obs`'s epoch — see callers) expected? Builds the
-/// raw `(weight, KFState)` mixture directly from `predicted_bank`'s
-/// hypotheses (no re-propagation — `predict_to` already did that) and
-/// reuses `kalman_traj`'s own predictive-NIS/search-region reduction, the
-/// same ones `kalman_full_traj_eval` uses, so the two binaries' numbers are
-/// directly comparable.
-///
 /// Outcome of [`geometry_diagnostic`] — the geometric "how far off" numbers
-/// for one (predicted mixture, true observation) pair.
+/// for one (predicted filter, true observation) pair.
 struct GeometryDiagnostic {
     nis: Option<f64>,
     separation_arcsec: Option<f64>,
     region_radius_arcsec: Option<f64>,
-    /// Component of `truth - predicted_center` along the mixture's
-    /// weighted-mean apparent-motion direction (tangent-plane, `cos(dec)`
-    /// de-projected). Positive = truth is ahead of the prediction along its
-    /// own track. `None` whenever `separation_arcsec` is (degenerate region
-    /// or zero-norm velocity, e.g. right at bootstrap).
+    /// Component of `truth - predicted_center` along the filter's predicted
+    /// apparent-motion direction (tangent-plane, `cos(dec)` de-projected).
+    /// Positive = truth is ahead of the prediction along its own track.
+    /// `None` whenever `separation_arcsec` is (degenerate region or
+    /// zero-norm velocity).
     along_track_arcsec: Option<f64>,
     /// Component of `truth - predicted_center` perpendicular to the
     /// apparent-motion direction. Large `cross_track` relative to
     /// `along_track` points at a mismodeled motion *direction* (bad
-    /// `(ρ, ρ̇)` mode, bad orbital-plane orientation); large `along_track`
+    /// `(ρ, ρ̇)`, bad orbital-plane orientation); large `along_track`
     /// relative to `cross_track` points at a mismodeled motion *rate*
     /// (process noise / propagation timing) instead.
     cross_track_arcsec: Option<f64>,
-    /// Number of surviving hypotheses in `predicted_bank` at the time of
-    /// this diagnostic — a proxy for "has the (rho, rho_dot) ambiguity
-    /// resolved yet". Used to distinguish a genuine along-track bias that
-    /// persists even once the bank is confidently converged (points at
-    /// missing two-body physics) from one concentrated in
-    /// still-unconverged banks (points at a fit-convergence issue instead).
-    n_hypotheses: Option<usize>,
-    /// Fraction of the mixture's total weight held by its single
-    /// highest-weight hypothesis (`exp(max log_weight) / sum(exp(log_weight))`)
-    /// — `1.0` means the bank has fully collapsed onto one mode, low
-    /// values mean several `(rho, rho_dot)` modes are still competitive.
-    /// See `n_hypotheses`' doc for why this matters.
-    map_weight_fraction: Option<f64>,
-}
-
-/// Weighted-mean apparent motion `(dRA/dt, dDec/dt)` (rad/day, RA rate
-/// **not** `cos(dec)`-reduced — see `KFState`'s state-vector doc) across
-/// `mixture`, plus the weighted-mean declination needed to de-project it
-/// into a tangent-plane direction.
-fn weighted_mean_motion(mixture: &[(f64, KFState<'_>)]) -> Option<(f64, f64, f64)> {
-    let total_weight: f64 = mixture.iter().map(|(w, _)| w).sum();
-    // Also rejects a NaN total (NaN is unordered, hence not `Greater`).
-    if total_weight.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-        return None;
-    }
-    let (ra_dot, dec_dot, dec) = mixture
-        .iter()
-        .fold((0.0, 0.0, 0.0), |(a, d, dec), (w, kf)| {
-            (
-                a + w * kf.state[2],
-                d + w * kf.state[3],
-                dec + w * kf.state[1],
-            )
-        });
-    Some((
-        ra_dot / total_weight,
-        dec_dot / total_weight,
-        dec / total_weight,
-    ))
 }
 
 /// Decompose `truth - center` (both in radians) into along-track/cross-track
 /// arcsec components relative to the tangent-plane motion direction
 /// `(ra_dot * cos(dec), dec_dot)`. `None` if the motion direction is
-/// degenerate (zero norm, e.g. right at bootstrap before any rate is
-/// constrained).
+/// degenerate (zero norm).
 fn along_cross_track_arcsec(
     center_ra: f64,
     center_dec: f64,
@@ -1945,52 +1775,45 @@ fn along_cross_track_arcsec(
     Some((along_rad * RAD2ARC, cross_rad * RAD2ARC))
 }
 
+/// How far was `obs` (a real observation) from what `predicted_filter`
+/// (already predicted to `obs`'s epoch — see callers) expected? The search
+/// region is the engine's own ([`PredictedFilter::search_region`]), and so is
+/// the pre-update NIS ([`PredictedFilter::normalized_innovation_squared`]).
 fn geometry_diagnostic(
-    predicted_bank: &KFBank<'_, '_>,
+    predicted_filter: &PredictedFilter<'_>,
     obs: &Observation,
+    kalman: &KalmanConfig,
+    filter_config: &LineageFilterConfig,
     advance_params: &NightAdvanceParams,
-    search_region_chi2: f64,
 ) -> GeometryDiagnostic {
-    // Normalized, not raw `exp(log_weight)`: a freshly seeded bank carries
-    // unnormalized population priors summing to ~90 (see
-    // `TopK::keep_threshold`'s doc). Feeding those raw into
-    // `compute_search_region` and `compute_predictive_nis` scales every
-    // mixture covariance by that sum, so the reported region radius,
-    // separation/radius ratio and NIS were all measuring a distribution that
-    // does not integrate to 1.
-    let mut mixture: Vec<(f64, KFState<'_>)> = predicted_bank
-        .hypotheses()
-        .iter()
-        .map(|h| (h.log_weight.exp(), h.kf.clone()))
-        .collect();
-    let total_weight: f64 = mixture.iter().map(|(w, _)| *w).sum();
-    if total_weight > 0.0 {
-        mixture.iter_mut().for_each(|(w, _)| *w /= total_weight);
-    }
+    let state = predicted_filter.kf().state();
+    let nis = predicted_filter.normalized_innovation_squared(kalman, obs);
 
-    let nis = compute_predictive_nis(&mixture, obs);
-
-    let region = compute_search_region(&mixture, advance_params, search_region_chi2);
+    let region = predicted_filter.search_region(
+        kalman,
+        filter_config,
+        advance_params.obs_noise.into(),
+        advance_params.radius_strategy,
+    );
     let separation_arcsec = region.as_ref().map(|r| {
-        let center = EquCoord::new(r.center_ra, 0., r.center_dec, 0.);
+        let center = EquCoord::new(r.center_ra(), 0., r.center_dec(), 0.);
         center.angular_separation(obs.equ_coord()).to_degrees() * 3600.0
     });
     let region_radius_arcsec = region.as_ref().map(|r| r.radius_rad.to_degrees() * 3600.0);
 
     let (along_track_arcsec, cross_track_arcsec) = region
         .as_ref()
-        .zip(weighted_mean_motion(&mixture))
-        .and_then(|(r, (ra_dot, dec_dot, mean_dec))| {
-            along_cross_track_arcsec(r.center_ra, r.center_dec, obs, ra_dot, dec_dot, mean_dec)
+        .and_then(|r| {
+            along_cross_track_arcsec(
+                r.center_ra(),
+                r.center_dec(),
+                obs,
+                state[2],
+                state[3],
+                state[1],
+            )
         })
         .map_or((None, None), |(a, c)| (Some(a), Some(c)));
-
-    let n_hypotheses = Some(mixture.len());
-    let map_weight_fraction = {
-        let total_weight: f64 = mixture.iter().map(|(w, _)| w).sum();
-        let max_weight = mixture.iter().map(|(w, _)| *w).fold(0.0, f64::max);
-        (total_weight > 0.0).then_some(max_weight / total_weight)
-    };
 
     GeometryDiagnostic {
         nis,
@@ -1998,9 +1821,14 @@ fn geometry_diagnostic(
         region_radius_arcsec,
         along_track_arcsec,
         cross_track_arcsec,
-        n_hypotheses,
-        map_weight_fraction,
     }
+}
+
+/// Whether the filter had consumed enough real updates, when `o` was
+/// classified, for its motion estimate to be trusted — the same threshold as
+/// the confident-only candidate filters.
+fn is_confident_outcome(o: &ObsOutcome) -> bool {
+    o.n_real_updates_so_far >= CONFIDENT_MIN_REAL_UPDATES
 }
 
 /// How many of `observations_to_process[idx..]` share `night_id` — a short
@@ -2020,26 +1848,21 @@ fn count_same_night(
     n
 }
 
-// ── Trajectory materialization ──────────────────────────────────────────
+// ── Night materialization ───────────────────────────────────────────────
 
-/// Fetch the observations of `night_id` from `obs_dataset` as a contiguous
-/// slice, cloning only if the underlying storage has them split across
-/// non-adjacent memory.
-pub fn materialize_contiguous_night<'o>(
+/// The observations of `night_id` as a contiguous slice, cloned only when
+/// the dataset stores them split across non-adjacent memory; `None` when
+/// `obs_dataset` has no such night.
+fn materialize_contiguous_night<'o>(
     obs_dataset: &'o ObsDataset,
     night_id: &NightId,
-) -> Result<Cow<'o, [Observation]>, EngineError> {
-    match obs_dataset.materialize_night(night_id).ok_or_else(|| {
-        EngineError::FinkFat(FinkFatError::Message(format!(
-            "failed to materialize night with id: {}",
-            night_id
-        )))
-    })? {
-        MemLayoutObservations::Contiguous(slice) => Ok(Cow::Borrowed(slice)),
+) -> Option<Cow<'o, [Observation]>> {
+    Some(match obs_dataset.materialize_night(night_id)? {
+        MemLayoutObservations::Contiguous(slice) => Cow::Borrowed(slice),
         MemLayoutObservations::Split(vec_obs) => {
-            Ok(Cow::Owned(vec_obs.iter().map(|o| (*o).clone()).collect()))
+            Cow::Owned(vec_obs.iter().map(|o| (*o).clone()).collect())
         }
-    }
+    })
 }
 
 // ── Reporting ─────────────────────────────────────────────────────────────
@@ -2059,10 +1882,10 @@ fn print_mot_run_counters(counters: &MotCounters, n_trackable: usize) {
         counters.n_materialize_failed
     );
     println!(
-        "  Bootstrap failed / no processable obs  : {}",
+        "  Seed arc failed / no processable obs   : {}",
         counters.n_no_result
     );
-    println!("  Trackable by the Kalman bank           : {n_trackable}");
+    println!("  Trackable by a lineage filter          : {n_trackable}");
 }
 
 fn print_metric_row(name: &str, stats: &MetricStats) {
@@ -2130,15 +1953,15 @@ fn print_truncation_reason_histogram(stats: &[TrajStat]) {
     }
 }
 
-/// Number of leading steps-since-bootstrap tracked individually by
+/// Number of leading steps after the seed arc tracked individually by
 /// [`print_miss_reason_by_step`] before folding the rest into one overflow
-/// bucket — mirrors `trajectory_processing::NIS_STEP_BUCKET_DEPTH`.
+/// bucket.
 const MISS_REASON_STEP_BUCKET_DEPTH: usize = 30;
 
-/// Print [`MissReason`] counts bucketed by "steps since the bootstrap pair"
+/// Print [`MissReason`] counts bucketed by "steps since the seed arc"
 /// (0-based position within `observations_to_process`) — answers "is the
-/// loss concentrated right after bootstrap (bank still a wide, unconverged
-/// grid mixture) or spread evenly across the whole arc?".
+/// loss concentrated right after the seeding hands over (filter still
+/// loosely constrained) or spread evenly across the whole arc?".
 fn print_miss_reason_by_step(stats: &[TrajStat]) {
     let mut buckets = vec![[0u64; 5]; MISS_REASON_STEP_BUCKET_DEPTH + 1];
 
@@ -2150,7 +1973,7 @@ fn print_miss_reason_by_step(stats: &[TrajStat]) {
 
     let sep = "=".repeat(90);
     println!("\n{sep}");
-    println!("[Global] Miss reasons by steps-since-bootstrap");
+    println!("[Global] Miss reasons by steps since the seed arc");
     println!("{sep}");
     println!(
         "  {:>6}  {:>10}  {:>8}  {:>10}  {:>10}  {:>8}  {:>10}",
@@ -2201,6 +2024,61 @@ fn print_miss_reason_by_step(stats: &[TrajStat]) {
 ///
 /// This is the geometric "how far off" complement to
 /// [`print_miss_reason_histogram`]'s "how often".
+/// Print the distribution of the predictive NIS of every true observation
+/// a prediction was computed for (found or gated out), against the χ²(2)
+/// it follows when the filter's `S` is consistent: overall and by how many
+/// real updates the branch had consumed. A NIS well below χ²(2) means `S`
+/// is overestimated; well above, underestimated. Run with a wide
+/// `gate_chi2` so the distribution is not truncated by the gate.
+fn print_nis_calibration(stats: &[TrajStat]) {
+    let sep = "=".repeat(90);
+    println!("\n{sep}");
+    println!("[Global] NIS calibration of the true observations (χ²(2) if S is consistent)");
+    println!("{sep}");
+    println!(
+        "  {:<22} {:>9} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
+        "", "n", "mean", "median", "p90", "p99", ">5.99", ">9.21"
+    );
+    println!(
+        "  {:<22} {:>9} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.2}% {:>7.2}%",
+        "χ²(2) reference", "", 2.0, 1.386, 4.605, 9.210, 5.0, 1.0
+    );
+    let bins: [(&str, usize, usize); 4] = [
+        ("all", 0, usize::MAX),
+        ("updates < 6", 0, 6),
+        ("updates 6–19", 6, 20),
+        ("updates ≥ 20", 20, usize::MAX),
+    ];
+    for (label, lo, hi) in bins {
+        let mut nis: Vec<f64> = stats
+            .iter()
+            .flat_map(|s| s.outcomes.iter())
+            .filter(|o| (lo..hi).contains(&o.n_real_updates_so_far))
+            .filter_map(|o| o.nis)
+            .filter(|v| v.is_finite())
+            .collect();
+        if nis.is_empty() {
+            continue;
+        }
+        nis.sort_by(f64::total_cmp);
+        let n = nis.len();
+        let quantile = |q: f64| nis[((q * (n - 1) as f64).round() as usize).min(n - 1)];
+        let mean = nis.iter().sum::<f64>() / n as f64;
+        let above = |t: f64| 100.0 * nis.iter().filter(|&&v| v > t).count() as f64 / n as f64;
+        println!(
+            "  {:<22} {:>9} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.2}% {:>7.2}%",
+            label,
+            n,
+            mean,
+            quantile(0.5),
+            quantile(0.9),
+            quantile(0.99),
+            above(5.991),
+            above(9.210)
+        );
+    }
+}
+
 fn print_geometry_diagnostics_by_reason(stats: &[TrajStat]) {
     let sep = "=".repeat(90);
     println!("\n{sep}");
@@ -2309,26 +2187,10 @@ fn print_geometry_diagnostics_by_reason(stats: &[TrajStat]) {
                 &metric_stats(&cross_track, |v| *v),
             );
         }
-        let n_hyp: Vec<f64> = outcomes
-            .iter()
-            .filter_map(|o| o.n_hypotheses)
-            .map(|n| n as f64)
-            .collect();
-        let map_weight: Vec<f64> = outcomes
-            .iter()
-            .filter_map(|o| o.map_weight_fraction)
-            .collect();
-        // High confidence = bank essentially collapsed onto one mode
-        // (few surviving hypotheses AND that MAP hypothesis dominates the
-        // weight) — see `n_hypotheses`'/`map_weight_fraction`'s doc on
-        // `ObsOutcome` for why this discriminates "missing physics" from
-        // "fit not converged yet".
-        let is_confident = |o: &ObsOutcome| {
-            matches!(
-                (o.n_hypotheses, o.map_weight_fraction),
-                (Some(n), Some(w)) if n <= 3 && w > 0.9
-            )
-        };
+        // Confident = the filter has consumed enough real updates for its
+        // motion to be trusted — separates "missing physics" (a bias that
+        // persists once converged) from "fit not converged yet".
+        let is_confident = is_confident_outcome;
         let along_track_confident: Vec<f64> = outcomes
             .iter()
             .filter(|o| is_confident(o))
@@ -2346,27 +2208,17 @@ fn print_geometry_diagnostics_by_reason(stats: &[TrajStat]) {
                 &metric_stats(&along_over_cross, |v| *v),
             );
         }
-        if !n_hyp.is_empty() {
-            print_metric_row(
-                "Surviving hypotheses (bank size)",
-                &metric_stats(&n_hyp, |v| *v),
-            );
-        }
-        if !map_weight.is_empty() {
-            print_metric_row(
-                "MAP hypothesis weight fraction",
-                &metric_stats(&map_weight, |v| *v),
-            );
-        }
         if !along_track_confident.is_empty() {
             print_metric_row(
-                "  Along-track (\"), confident bank (<=3 hyp, MAP>90%)",
+                &format!(
+                    "  Along-track (\"), confident filter (>={CONFIDENT_MIN_REAL_UPDATES} updates)"
+                ),
                 &metric_stats(&along_track_confident, |v| *v),
             );
         }
         if !along_track_unconverged.is_empty() {
             print_metric_row(
-                "  Along-track (\"), unconverged bank",
+                "  Along-track (\"), unconverged filter",
                 &metric_stats(&along_track_unconverged, |v| *v),
             );
         }
@@ -2604,13 +2456,8 @@ fn print_short_dt_not_matched_diagnostics(
         );
     }
 
-    println!("\n  -- By bank confidence --");
-    let is_confident = |o: &ObsOutcome| {
-        matches!(
-            (o.n_hypotheses, o.map_weight_fraction),
-            (Some(n), Some(w)) if n <= 3 && w > 0.9
-        )
-    };
+    println!("\n  -- By filter confidence --");
+    let is_confident = is_confident_outcome;
     let confident: Vec<f64> = rows
         .iter()
         .filter(|r| is_confident(r.outcome))
@@ -2659,17 +2506,11 @@ fn print_short_dt_not_matched_diagnostics(
     println!("{sep}");
 }
 
-/// Deep-dive on `SearchedButNotMatched` cases at the very first
-/// (`n_real_updates_so_far == 0`, "step 1") and second
-/// (`== 1`, "step 2") real update after the bootstrap pair — after fixing
-/// the per-visit epoch bug (see `study_kalman_asteroid`'s doc), these two
-/// steps dominate the residual `not_matched%` (27.3%/12.8% respectively,
-/// vs ≤3% from step 3 onward). Distinguishes:
-/// - inherent (ρ, ρ̇) ambiguity right after a 2-point bootstrap (expected,
-///   not a bug) from
-/// - a still-undiagnosed systematic effect (if along-track stays
-///   dominant and/or bank confidence stays high despite the bank being
-///   this fresh, that would be surprising and worth a fresh look).
+/// Deep-dive on `SearchedButNotMatched` cases at the first ("step 1") and
+/// second ("step 2") observation after the seed arc — where the tracking
+/// takes over from the seeding's Gauss orbit. Distinguishes a residual
+/// error of the seed orbit (along-track dominated, fading after a few
+/// updates) from a systematic effect that persists.
 fn print_bootstrap_residual_diagnostics(
     stats: &[TrajStat],
     traj_population: &AHashMap<TrajId, Population>,
@@ -2680,13 +2521,12 @@ fn print_bootstrap_residual_diagnostics(
         /// Position within the trajectory's own `outcomes` (0-based —
         /// `step` label `i+1`, same convention as
         /// `print_miss_reason_by_step`). **Not** the same thing as
-        /// `outcome.n_real_updates_so_far`: `Branch::seed` counts the
-        /// bootstrap pair itself as 1 real update, so the first
-        /// post-bootstrap observation (`i == 0`) already has
-        /// `n_real_updates_so_far == 1` — and that field only advances on
-        /// an actual "Found", so a missed step 1 leaves step 2 at the same
-        /// count. Position in the sequence is the only reliable way to
-        /// isolate "the Nth post-bootstrap observation".
+        /// `outcome.n_real_updates_so_far`: `Branch::from_seed_orbit`
+        /// counts the seed arc's detections as real updates, and that field
+        /// only advances on an actual "Found", so a missed step 1 leaves
+        /// step 2 at the same count. Position in the sequence is the only
+        /// reliable way to isolate "the Nth observation after the seed
+        /// arc".
         step_index: usize,
     }
 
@@ -2747,13 +2587,8 @@ fn print_bootstrap_residual_diagnostics(
             );
         }
 
-        println!("\n    -- By bank confidence --");
-        let is_confident = |o: &ObsOutcome| {
-            matches!(
-                (o.n_hypotheses, o.map_weight_fraction),
-                (Some(n), Some(w)) if n <= 3 && w > 0.9
-            )
-        };
+        println!("\n    -- By filter confidence --");
+        let is_confident = is_confident_outcome;
         let confident: Vec<f64> = rows
             .iter()
             .filter(|r| is_confident(r.outcome))
@@ -2779,32 +2614,6 @@ fn print_bootstrap_residual_diagnostics(
             );
         }
 
-        let n_hyp: Vec<f64> = rows
-            .iter()
-            .filter_map(|r| r.outcome.n_hypotheses)
-            .map(|n| n as f64)
-            .collect();
-        if !n_hyp.is_empty() {
-            print_metric_row(
-                "    Surviving hypotheses (bank size)",
-                &metric_stats(&n_hyp, |v| *v),
-            );
-        }
-        // Continuous weight concentration, distinct from the binary
-        // "confident" split above (<=3 hyp AND MAP>90%, which can stay
-        // flat step-to-step even while the underlying weights are
-        // visibly sharpening) — see this function's doc for why this
-        // matters for telling a weighting effect from a pruning effect.
-        let map_weight: Vec<f64> = rows
-            .iter()
-            .filter_map(|r| r.outcome.map_weight_fraction)
-            .collect();
-        if !map_weight.is_empty() {
-            print_metric_row(
-                "    MAP hypothesis weight fraction",
-                &metric_stats(&map_weight, |v| *v),
-            );
-        }
         let dt: Vec<f64> = rows
             .iter()
             .map(|r| r.outcome.dt_since_last_real_update)
@@ -2872,12 +2681,12 @@ fn print_bootstrap_residual_diagnostics(
     let step2: Vec<&Row> = all_rows.iter().filter(|r| r.step_index == 1).collect();
 
     print_breakdown(
-        "step 1 (first post-bootstrap observation)",
+        "step 1 (first observation after the seed arc)",
         &step1,
         traj_population,
     );
     print_breakdown(
-        "step 2 (second post-bootstrap observation)",
+        "step 2 (second observation after the seed arc)",
         &step2,
         traj_population,
     );
@@ -3187,11 +2996,13 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    let obs_dataset = load_data(&cli.alerts, cli.override_obs_error_arcsec);
-
-    let engine_config = fink_fat_io::config::load_engine_config(&cli.config)?;
+    let fink_fat_eval::cli::EvalInputs {
+        engine_config,
+        dataset: obs_dataset,
+    } = cli.load_inputs()?;
     let kalman_ctx =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
+    let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
 
     println!(
         "Scanning the dataset and running the MOT candidate-contamination study on every trackable trajectory…"
@@ -3201,7 +3012,8 @@ fn main() -> Result<()> {
         &obs_dataset,
         &engine_config,
         &kalman_ctx,
-        &engine_config.kfbank_config,
+        &engine_config.lineage_filter,
+        &seeding_context,
     );
 
     print_mot_run_counters(&counters, stats.len());
@@ -3217,6 +3029,7 @@ fn main() -> Result<()> {
     write_failure_dumps(&stats);
     print_miss_reason_by_step(&stats);
     print_geometry_diagnostics_by_reason(&stats);
+    print_nis_calibration(&stats);
 
     let traj_population = match &cli.ground_truth {
         Some(gt_path) => fink_fat_eval::population::load_traj_populations(gt_path)?,

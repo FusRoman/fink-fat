@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use photom::NightId;
 
-use fink_fat_engine::topocentric_kf::branching::AppliedCommand;
+use fink_fat_engine::tracking::AppliedCommand;
 
 use crate::{
     clock::CloseTrigger,

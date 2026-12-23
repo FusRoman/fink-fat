@@ -1,7 +1,7 @@
 //! Non-regression guard for the per-night tracking pipeline
 //! ([`BranchCollection::advance_one_night`]).
 //!
-//! Runs the engine night by night over the first `N_NIGHTS` nights of the
+//! Runs the engine night by night over `N_NIGHTS` nights (from `FIRST_NIGHT`) of the
 //! `tests/data` fixture and reduces the collection after every night to an
 //! **id-agnostic fingerprint** line: branch / archive / consumed-then-pruned
 //! counts plus order-independent hashes of their content. The lines are
@@ -17,7 +17,7 @@
 //! `ancestor_at_scan_horizon`) is therefore zeroed before hashing, and
 //! per-item hashes are sorted before being combined, so neither id values nor
 //! branch order influence the fingerprint. Everything else — Kalman states,
-//! hypothesis weights, LLRs, track ids, step counters, designations — is
+//! magnitude estimates, LLRs, track ids, step counters, designations — is
 //! hashed bit for bit.
 //!
 //! # Blessing the golden
@@ -50,12 +50,12 @@ use std::path::Path;
 use camino::Utf8PathBuf;
 use common::{
     BLESS_ENV, CONFIG_PATH, GOLDEN_PATH, RESUME_AFTER, check_against_golden, load_fixture,
-    night_fingerprint, night_observations, observation_input,
+    night_fingerprint, night_observations, observation_input, seeding_context,
 };
 use fink_fat_engine::{
     engine_config::EngineConfig,
     error::EngineError,
-    topocentric_kf::branching::{
+    tracking::{
         BranchCollection, IdCounters, NightSession, SNAPSHOT_FILENAME,
         visit::group_observations_into_visits,
     },
@@ -64,20 +64,22 @@ use fink_fat_io::snapshot;
 use fink_fat_stream::LiveNight;
 use photom::{NightId, observation_dataset::ObsDataset};
 
-/// Advance `collection` through `night_id`, as `fink-fat track` does.
+/// Advance `collection` through `night_id`, as `fink-fat track` does (the
+/// seeding context is rebuilt from `config` each night: it is deterministic).
 fn advance<'a>(
-    collection: BranchCollection<'a, 'a>,
+    collection: BranchCollection,
     obs_dataset: &ObsDataset,
     night_id: NightId,
     config: &'a EngineConfig,
     ctx: &'a fink_fat_engine::engine_config::kalman_context::KalmanContext,
-) -> Result<BranchCollection<'a, 'a>, EngineError> {
+) -> Result<BranchCollection, EngineError> {
     let step = collection.current_step;
     collection.advance_one_night(
         &night_observations(obs_dataset, night_id),
         obs_dataset,
         config,
         ctx,
+        &seeding_context(config),
         step,
         Some(night_id),
     )
@@ -174,7 +176,7 @@ fn resume_from_snapshot_matches_golden_fingerprint() {
     let saved_step = collection.current_step;
     let saved_branches = collection.branches.len();
     drop(collection);
-    let mut collection = snapshot::load(&snapshot_path, &ctx, &config).expect("load snapshot");
+    let mut collection = snapshot::load(&snapshot_path).expect("load snapshot");
     assert_eq!(collection.ids, saved_ids);
     assert_eq!(collection.last_closed_night_id, saved_last_closed);
     assert_eq!(collection.current_step, saved_step);
@@ -218,6 +220,7 @@ fn streamed_visits_match_golden_fingerprint() {
         .expect("load engine config");
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
     let error_model = *obs_dataset
         .get_error_model()
         .expect("the fixture dataset carries an error model");
@@ -227,7 +230,7 @@ fn streamed_visits_match_golden_fingerprint() {
     let mut collection = BranchCollection::empty();
     for &night_id in &night_ids {
         let night_obs = night_observations(&obs_dataset, night_id);
-        let mut live = LiveNight::begin(collection, night_id, error_model, &ctx, &config)
+        let mut live = LiveNight::begin(collection, night_id, error_model, &ctx, &seeding, &config)
             .expect("each fixture night is new");
         for visit in group_observations_into_visits(&night_obs, tolerance) {
             let inputs = visit

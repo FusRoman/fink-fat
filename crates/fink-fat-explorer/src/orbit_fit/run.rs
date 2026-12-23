@@ -173,7 +173,7 @@ async fn run_fit_job(
 /// `fink_fat_ranked_llr(cumulative_llr)` (`NaN`/`Infinity` treated as
 /// neutral, 0, rather than as the largest possible value), lowest
 /// `branch_id` on a tie: the engine's best-branch rule
-/// (`fink_fat_engine::topocentric_kf::branching::best_branch`). The single point of resolution for "which branch does this
+/// (`fink_fat_engine::tracking::best_branch`). The single point of resolution for "which branch does this
 /// lineage currently point at": shared by `fetch_kalman_orbit`'s "current
 /// Kalman orbit" comparison in `latest::get_latest_orbit_fit_result` and by
 /// `lineage_page::observations_table::get_lineage_observations`, which the
@@ -198,16 +198,16 @@ pub(crate) async fn resolve_best_branch_id(
     Ok(row.map(|(branch_id,)| branch_id))
 }
 
-/// A branch's best-hypothesis attributable state, converted to Keplerian
+/// A branch's Kalman filter attributable state, converted to Keplerian
 /// orbital elements — used both as the fit's starting point (when
 /// `SeedStrategy::KalmanOrbit`) and as the "vs Kalman" comparison baseline.
-/// Mirrors `src/converter/family.rs::classify_from_attributable_state`.
+/// Mirrors `fink_fat_sql::family::classify_from_attributable_state`.
 ///
 /// Takes an explicit `branch_id` rather than resolving one itself — see
 /// [`resolve_best_branch_id`] for callers that don't already have one.
 #[cfg(feature = "server")]
 pub(crate) async fn fetch_kalman_orbit(branch_id: i64) -> Result<outfit::OrbitalElements, String> {
-    use fink_fat_engine::topocentric_kf::conversion::attributable_to_cartesian;
+    use fink_fat_engine::kalman::attributable::attributable_to_cartesian;
     use nalgebra::{Vector3, Vector6};
 
     #[derive(sqlx::FromRow)]
@@ -231,18 +231,15 @@ pub(crate) async fn fetch_kalman_orbit(branch_id: i64) -> Result<outfit::Orbital
     let row: Option<Row> = sqlx::query_as(
         "SELECT ks.ra, ks.dec, ks.ra_dot, ks.dec_dot, ks.rho, ks.rho_dot, ks.epoch,
                 ks.r_obs_x, ks.r_obs_y, ks.r_obs_z, ks.v_obs_x, ks.v_obs_y, ks.v_obs_z
-         FROM hypotheses h
-         JOIN kf_state ks ON ks.hypothesis_id = h.hypothesis_id
-         WHERE h.branch_id = $1
-         ORDER BY h.log_weight DESC
-         LIMIT 1",
+         FROM kf_state ks
+         WHERE ks.branch_id = $1",
     )
     .bind(branch_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| e.to_string())?;
 
-    let row = row.ok_or_else(|| format!("branch {branch_id} has no hypotheses"))?;
+    let row = row.ok_or_else(|| format!("branch {branch_id} has no Kalman state"))?;
 
     let state = Vector6::new(
         row.ra,
@@ -417,7 +414,7 @@ async fn run_fit(
 ) -> Result<super::OrbitFitResult, String> {
     use crate::fit_pipeline::dataset;
     use crate::fit_pipeline::fit::{self, Diagnostics, FitMethod};
-    use crate::fit_pipeline::params::{build_dc_config, build_iod_params, to_error_model};
+    use crate::fit_pipeline::params::{build_dc_config, build_gauss, to_error_model};
     use crate::fit_pipeline::store::{self, OrbitFitRow};
 
     push_log(job_id, "Fetching the selected observations...").await;
@@ -452,10 +449,10 @@ async fn run_fit(
         ));
     }
 
-    push_log(job_id, "Building the observer geometry cache...").await;
+    push_log(job_id, "Building the observer geometry...").await;
     let kalman_context = crate::get_kalman_context().await;
     let ephem = kalman_context.get_ephem();
-    let cache = dataset::build_cache(&corrected, &ephem.jpl, &ephem.ut1_provider)?;
+    let geometry = dataset::build_geometry(&corrected, &ephem.jpl, &ephem.ut1_provider)?;
 
     push_log(
         job_id,
@@ -463,7 +460,7 @@ async fn run_fit(
     )
     .await;
     // Kept as a `Result`: under `SeedlessGaussIod` this orbit only feeds the
-    // informational "vs Kalman" delta, so a branch without a Kalman hypothesis
+    // informational "vs Kalman" delta, so a branch without a Kalman state
     // shouldn't fail the fit. Only the seed branch below, where it *is* the
     // starting orbit, propagates the failure.
     let kalman_orbit = fetch_kalman_orbit(branch_id).await;
@@ -484,7 +481,7 @@ async fn run_fit(
             let seed = fit::to_equinoctial(kalman_orbit?)?;
             let jpl: &'static outfit::JPLEphem = &ephem.jpl;
             tokio::task::spawn_blocking(move || {
-                fit::fit_from_seed(&observations, &cache, jpl, &dc_config, &seed)
+                fit::fit_from_seed(&observations, &geometry, jpl, &dc_config, &seed)
             })
             .await
             .map_err(|e| e.to_string())??
@@ -497,14 +494,14 @@ async fn run_fit(
                  an N-body propagator)...",
             )
             .await;
-            let iod_params = build_iod_params(params)?;
+            let gauss = build_gauss(params)?;
             let jpl: &'static outfit::JPLEphem = &ephem.jpl;
             tokio::task::spawn_blocking(move || {
                 fit::fit_seedless(
                     &observations,
-                    &cache,
+                    &geometry,
                     jpl,
-                    &iod_params,
+                    &gauss,
                     &dc_config,
                     branch_id,
                     Diagnostics::Full,

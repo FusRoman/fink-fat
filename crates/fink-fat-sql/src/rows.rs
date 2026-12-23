@@ -2,12 +2,12 @@
 //! for `lineage_status` ([`crate::lifecycle`]).
 //!
 //! Plain data only — no I/O, no Postgres types. One struct per table, built
-//! by [`crate::build`] from a [`fink_fat_engine::topocentric_kf::branching::BranchCollection`]
+//! by [`crate::build`] from a [`fink_fat_engine::tracking::BranchCollection`]
 //! (or, for [`ObservationRow`], by the caller from its alerts) and consumed
 //! by [`crate::copy`]'s `COPY ... FROM STDIN BINARY` writers.
 
 use fink_fat_ades::survey::Survey;
-use fink_fat_engine::topocentric_kf::single_kalman::KFStateSnapshot;
+use fink_fat_engine::kalman::KalmanFilterSnapshot;
 
 /// Columns shared by the `kf_state` and `archived_trajectories` tables,
 /// mirroring the `fink-fat` binary's `converter::parquet::KfStateColumns` but as a per-row
@@ -44,8 +44,6 @@ pub struct KfStateFields {
     pub v_obs_z: f64,
     /// Previous universal-anomaly estimate used for propagation, if any.
     pub universal_anomaly: Option<f64>,
-    /// 6×2 Kalman gain of the last update, flattened (12 values); `None` before any update.
-    pub kalman_gain: Option<Vec<f64>>,
     /// Exponential moving average of the NIS driving fading-memory inflation; `None` before any update.
     pub nis_ema: Option<f64>,
 }
@@ -55,15 +53,15 @@ impl KfStateFields {
     ///
     /// # Arguments
     ///
-    /// * `kf` — the snapshot to convert, as held by a branch's best
-    ///   hypothesis or by an archived trajectory's final state.
+    /// * `kf` — the snapshot to convert: a branch's filter state, or an
+    ///   archived trajectory's final state.
     ///
     /// # Returns
     ///
     /// The equivalent [`KfStateFields`], a plain field-for-field copy (no
     /// unit conversion or validation — `kf`'s fields are already in the
     /// representation the `kf_state`/`archived_trajectories` columns expect).
-    pub fn from_snapshot(kf: &KFStateSnapshot) -> Self {
+    pub fn from_snapshot(kf: &KalmanFilterSnapshot) -> Self {
         Self {
             ra: kf.state[0],
             dec: kf.state[1],
@@ -80,7 +78,6 @@ impl KfStateFields {
             v_obs_y: kf.v_obs[1],
             v_obs_z: kf.v_obs[2],
             universal_anomaly: kf.universal_anomaly,
-            kalman_gain: kf.kalman_gain.map(|g| g.to_vec()),
             nis_ema: kf.nis_ema,
         }
     }
@@ -120,30 +117,6 @@ pub struct BranchRow {
     pub well_sampled_nights: i64,
 }
 
-/// One row of the `branch_best_state` table: which `kf_state` row holds a
-/// branch's best hypothesis. The columns copied from it are resolved at
-/// `COPY` time (see `copy::copy_branch_best_state`), so the state is never
-/// duplicated in memory.
-pub struct BranchBestStateRow {
-    /// Branch whose best hypothesis this row points to.
-    pub branch_id: i64,
-    /// Index of the best hypothesis' row in the `kf_state` row vector built
-    /// alongside this one.
-    pub kf_state_index: usize,
-}
-
-/// One row of the `kf_bank` table.
-pub struct KfBankRow {
-    /// Primary key, references `branches(branch_id)`.
-    pub branch_id: i64,
-    /// Number of steps the branch's Kalman bank has run.
-    pub n_steps: i64,
-    /// Running absolute-magnitude estimate H, if any.
-    pub absolute_magnitude_estimate: Option<f64>,
-    /// Number of samples behind that estimate.
-    pub absolute_magnitude_sample_count: i32,
-}
-
 /// One row of the `branch_observations` join table.
 pub struct BranchObservationRow {
     /// References `branches(branch_id)`.
@@ -154,25 +127,18 @@ pub struct BranchObservationRow {
     pub obs_id: i64,
 }
 
-/// One row of the `hypotheses` table.
-pub struct HypothesisRow {
-    /// Primary key, allocated sequentially across every branch of one load.
-    pub hypothesis_id: i64,
-    /// References `branches(branch_id)`.
-    pub branch_id: i64,
-    /// Hypothesis id inside its branch's bank.
-    pub local_hyp_id: i64,
-    /// Log mixture weight of the hypothesis.
-    pub log_weight: f64,
-    /// Recent per-update log-likelihoods.
-    pub recent_log_liks: Vec<f64>,
-}
-
-/// One row of the `kf_state` table.
+/// One row of the `kf_state` table: a branch's Kalman filter.
 pub struct KfStateRow {
-    /// Primary key, references `hypotheses(hypothesis_id)`.
-    pub hypothesis_id: i64,
-    /// The hypothesis' Kalman state.
+    /// Primary key, references `branches(branch_id)`.
+    pub branch_id: i64,
+    /// Kalman updates the filter consumed: every detection of the track but
+    /// the first, which only anchors its starting state.
+    pub n_steps: i64,
+    /// Running absolute-magnitude estimate H, if any.
+    pub absolute_magnitude_estimate: Option<f64>,
+    /// Number of samples behind that estimate.
+    pub absolute_magnitude_sample_count: i32,
+    /// The filter's state.
     pub fields: KfStateFields,
 }
 
@@ -196,7 +162,7 @@ pub struct ArchivedRow {
     pub absolute_magnitude_estimate: Option<f64>,
     /// Number of samples behind that estimate.
     pub absolute_magnitude_sample_count: i32,
-    /// MAP Kalman state at archiving time.
+    /// Kalman filter state at archiving time.
     pub kf_state: KfStateFields,
 }
 
@@ -253,12 +219,12 @@ pub struct LineageStatusRow {
     /// `active` or `trashed`.
     pub status: String,
     /// `seed`, `young` or `protected`
-    /// ([`LineageClass::as_column`](fink_fat_engine::topocentric_kf::branching::LineageClass::as_column)).
+    /// ([`LineageClass::as_column`](fink_fat_engine::tracking::LineageClass::as_column)).
     pub class: String,
     /// Night the lineage went to the trash; `None` when active or unnamed.
     pub trashed_at_night: Option<i64>,
     /// Why it went to the trash
-    /// ([`StaleReason::as_str`](fink_fat_engine::topocentric_kf::branching::StaleReason::as_str));
+    /// ([`StaleReason::as_str`](fink_fat_engine::tracking::StaleReason::as_str));
     /// `None` when active.
     pub trash_reason: Option<String>,
     /// Whether an admin ever reactivated it.

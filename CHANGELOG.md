@@ -7,6 +7,310 @@ and uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+#### Orbit fitting (`fink-fat-orbit`, new crate)
+- Orbit fitting shared by the engine and the explorer, on observations from
+  any number of datasets: astrometric error preparation (error-model floor,
+  then batch correction), observer geometry kept over a window of nights,
+  Gauss initial orbit determination, differential correction, and Gauss then
+  correction with a fallback on the Gauss orbit.
+
+#### Seeding (`fink-fat-engine`)
+- Intra-night linking (`seeding::intra_night`): a chronological sweep one
+  exposure at a time, links shared by linear assignment, a second pass for
+  fast movers ranked by a link likelihood ratio, full tracklets of every
+  detection. Configured by the new `seeding.intra_night` section.
+- Link-prior file: the likelihood tables of the intra-night linking, versioned,
+  read at start-up (`seeding.intra_night.prior_file`, `fink_fat_io::link_prior`)
+  and made from a simulation by the new `fink-fat-eval` binary
+  `link_prior_calibrate`.
+- Tracklet store (`seeding::store`): the seeding's window of recent nights
+  of tracklets, with their sky index, their link state and the links waiting
+  to become three-night chains. It is the seeding's only persistent state
+  (`seeding::SeedingState`, carried by `BranchCollection`).
+- Inter-night search (`seeding::inter_night`): each tracklet of the window
+  is searched against the night being closed, band of distances by band:
+  candidates selected by a disk or by a tube around the image of the band,
+  the band's closest approach from a third-order Lagrange model (no
+  propagation), then a two-body fit through the four tracklet ends, kept on
+  its normalized χ. A first pass searches 1–100 au; a causal second pass
+  searches 0.05–1 au for the seeds the first one has not linked. Configured
+  by the new `seeding.inter_night` section.
+- Orbit determination of the chains (`seeding::iod`): each chain of three
+  nights completed tonight gets a Gauss orbit (`fink-fat-orbit`, Rubin error
+  model by default); orbits with a normalized RMS above 1 are dropped, and a
+  tracklet shared by two chains goes to the one of lower RMS. Configured by
+  the new `seeding.iod` section.
+- Lineage filter (`topocentric_kf::lineage_filter::LineageFilter`): one
+  topocentric Kalman filter per branch, with its association history and
+  its absolute-magnitude estimate; its events go to the new log target
+  `lineage_filter`. `lineage_filter::from_orbit::filter_from_orbit` starts
+  it from an orbit: at the first detection of the chain, with a loose
+  diagonal prior (`seeding.iod.lineage_prior`), updated by every other
+  detection of the chain through the tracking's own predict and update.
+- `tests/reconstruction.rs`: new baseline for the three-night seeding
+  (4330/4414 observations in the best branches, 4377 with the grid
+  seeding, purity still 100%): the gap is seeding latency at the start of
+  the arcs and short or single-detection nights. The test now prints, for
+  each incomplete trajectory, its missing observations night by night and
+  whether another branch, an archived lineage or nothing holds them.
+- `tests/sql_convert.rs`: the ZTF case tracks the shared 20-night fixture
+  window instead of one night, since one night no longer starts a lineage;
+  the one-night LSST case checks the survey parsing of `observations` only.
+- `tests/storage_crash_safety.rs`: the two `track` runs of the torn-archive
+  test start at the shared fixture window (`FIRST_NIGHT`), the second one
+  running to the fixture's end, and set
+  `advance_params.hard_stale_nights` through the environment: the
+  fixture's well-scored lineages are otherwise never archived before its
+  end.
+- Tests that need archived trajectories (`storage_crash_safety`,
+  `stream_resume`, the V3 migration test of `stream_sql`) share
+  `common::HARD_STALE_NIGHTS` (3), through
+  `common::stream::archiving_engine_config` for the stream tests.
+- Tests that need branches after a few nights (`stream_sql`'s delta repair,
+  empty delta and convert-then-delta tests, `sync_readers`' open reader
+  test) run at least up to the night the first lineages start
+  (`common::NIGHTS_TO_FIRST_LINEAGES`): two or three nights no longer start
+  any.
+- `seeding::iod::fit_arc`: the Gauss fit of one arc as the seeding fits a
+  chain (error model, batch correction, RMS cut), for the evaluation tools.
+- `SeedingState::close_night` and `SeedingContext`: the seeding of one night
+  in one call (intra-night linking, inter-night search, orbit determination,
+  window eviction), and its read-only context built once at start-up.
+  `fink_fat_io::seeding::context` builds the context from the configuration
+  and the link-prior file it names.
+- `tests/seeding_discovery.rs`: three nights of a synthetic object give its
+  orbit, and one lineage, on the night that completes the chain; on a later
+  night, the lineage filter predicts, searches, gates and extends the
+  lineage, and its snapshot gives it back.
+- `lineage_filter::from_arc::filter_from_first_nights`: the filter of an
+  already-known arc, started from the Gauss orbit of its first three nights
+  as the night loop starts it. Used by `fink-fat-eval`'s `mot_analysis` and
+  the explorer's replay. `IodConfig::build_error_model` builds the seeding's
+  error model from its configuration.
+- `LineageFilter::normalized_innovation_squared`: the $d^2$ the gate tests,
+  before any update.
+
+### Changed
+
+- **One measurement model for the Kalman filter** (`fink-fat-engine`):
+  - The innovation covariance is `S = H P Hᵀ + R_eff`, with
+    `R_eff = R + σ_model²·I`. `R` holds the alert's own errors and
+    `σ_model` is the new key `kalman.model_noise` (an angle, default 0). It
+    replaces an implicit floor on `det(S)` (1e-20 rad⁴, an effective σ of
+    2–6″) that acted as an undeclared model noise. The regularization of
+    `S` is now purely relative.
+  - Each detection is gated once, on its own innovation, in the candidate
+    search. The same innovation serves the likelihood of the cascade and
+    the LLR, and the Kalman update (`PredictedFilter::branch_with_innovation`,
+    `Branch::from_update`). Previously the gate and the ranking used a
+    search covariance built from the nominal `obs_noise`, while the update
+    gated again on a different `S`. The search region (`obs_noise`) now only
+    sets the cone, regularized like `S` and including `σ_model`.
+  - The angular variance floor of `P` (`min_angular_variance_ratio`) keeps
+    following the alert's own `R`.
+  - The light time is computed by one fixed point (`kalman::light_time`),
+    shared by the prediction and the initialization from an orbit.
+  - Calibration: `mot_analysis` (fink-fat-eval) now reports the NIS of the
+    true associations against χ²(2). On the simulated LSST alerts it follows
+    χ²(2) with `model_noise = 0` and `q0 = 1e-13`. The reference
+    configurations now use these values and gate at the 99.999 % χ²(2)
+    quantile (`gate_chi2: 23.03`, was 100). On the smoke bench (10 % of the
+    objects, 83 nights), versus the previous model: 79 % fewer foreign
+    detections, 77 % fewer permuted lineages, purity 99.06 → 99.80 %, and
+    the share of observable objects tracked unchanged (84.86 → 84.88 %).
+  - API: `KalmanFilter::innovation`, `PredictedFilter::search_region`,
+    `predictive_likelihood` and `find_candidates` take the `KalmanConfig`;
+    `CandidateMatch` carries its `Innovation`.
+- **`fink-fat-eval` reads the alerts like the stream**: the binaries take
+  `--stream-config` (a replay source) and `--truth` (`diaSourceId`,
+  `ObjID`) instead of `--alerts` and `--config`. The alerts are read and
+  converted by `fink-fat-stream` and `photom::io::lsst_alert`, and the truth
+  gives the trajectory of each alert.
+- **Engine modules reorganized** (`fink-fat-engine`): `topocentric_kf` is
+  split into `kalman`, `ephemeris` and `tracking`.
+  - `kalman` is the topocentric Kalman filter on its own: `KalmanFilter`
+    (formerly `KFState`) owns its state and borrows nothing. The tuning
+    (`KalmanConfig`) and the observer's state (`kalman::Observer`) are passed
+    to `predict` and `update`, so the filter can follow one asteroid outside
+    the engine. The innovation (`Innovation`: residual, `S`, `d²`) is
+    computed once and serves both the gate and the update.
+  - `tracking` is the multi-hypothesis tracking, laid out in the order the
+    data flows: `visit`, `prefilter`, `association` (one lineage × one
+    visit: region, candidates, cascade, score), `session` (the visit loop
+    and the close), `pruning`, `discovery`.
+  - `Branch`, `LineageFilter`, `BranchCollection` and `NightSession` no
+    longer carry lifetimes. The snapshot loads without a `KalmanContext`
+    (`fink_fat_io::snapshot::load(path)`), and its layout is unchanged
+    (`SNAPSHOT_VERSION` 7).
+  - The visit's observer comes through the `VisitEphemeris` trait
+    (`SiteEphemeris` in production), so the visit loop runs offline in
+    tests.
+  - Removed: the whole-collection pruning passes (`cap_top_b_per_lineage`,
+    `apply_n_scan_pruning`, `purge_stale_lineages`), which only the tests
+    used; the per-lineage passes are unchanged.
+- **Per-lineage storage during a night** (`NightSession`): the live branches
+  are held lineage by lineage (`tracking::session::slots`). A visit rewrites
+  only the lineages that branched instead of moving and regrouping the whole
+  live set, and the end-of-night N-scan and stale purge run lineage by
+  lineage, in parallel. Each branch's pre-filter path is stored with it.
+- **Pre-filter predicted, not extrapolated** (`branching::prefilter`, new):
+  the night is cut into windows of `advance_params.prefilter_window_days`
+  (default 1 h). When a window opens, each branch's filter is predicted
+  (two-body, covariance included) at its end, and its sky position between
+  that knot and the previous one follows a cubic Hermite curve. The test
+  reaches the branch's whole search region instead of a fixed block of
+  cells. It replaces a straight-line extrapolation from the filter's last
+  update, which lost observations a median of 45 arcsec away after a median
+  of 22.8 days without an update. More observations are linked: the results
+  change.
+- **Pre-filter index**: a visit no longer runs the pre-filter on every live
+  lineage. A `NightLineageIndex` maps each HEALPix cell to the lineages
+  whose path may reach it during the window; it returns every lineage the
+  test could let through, so the index alone changes no result, and the
+  night's time no longer grows with the dormant lineages. A lineage whose
+  search region exceeds `advance_params.prefilter_wide_radius_rad` (default
+  1°) is tested at every visit. `VisitOutcome::n_lineages_tested` and a
+  per-night `Pre-filter summary` log line report it.
+- **Pruning rules for one lineage** (`branching::pruning`):
+  `cap_one_lineage`, `n_scan_one_lineage` and `purge_one_lineage`, shared by
+  the whole-collection passes. The cap and N-scan rules are generic over the
+  new `PrunableBranch` trait, so they are tested on plain values.
+- **API**: `NightSession::branches()` is replaced by
+  `NightSession::n_branches()` and `NightSession::n_lineages()`.
+  `orchestrate::PrefilterAnchor` and `orchestrate::compute_prefilter_anchors`
+  are removed; `orchestrate::lineage_might_be_in_visit` takes a
+  `prefilter::PrefilterPath`, built by `orchestrate::prefilter_path` from
+  knots given by `orchestrate::stored_knot` and `orchestrate::predicted_knot`.
+  `orchestrate::resolve_observer_state` is public. New
+  `HealpixBinner::cone_cells_into` and `HealpixBinner::local_cell_radius`.
+- **HEALPix cone searches** (`HealpixBinner`): a cone whose edge crosses
+  the latitude where HEALPix cells are square (~22.9°) is recentered on it
+  and widened by the shift before reaching cdshealpix, whose 0.7.3 release
+  rejects such a cone in debug builds. The cells returned still cover the
+  requested cone.
+- **Discovery of new lineages**: the leftovers of a night go through the new
+  seeding; a lineage starts only from a three-night chain with a good orbit,
+  no longer from every intra-night pair with a grid of `(ρ, ρ̇)` hypotheses.
+  With no night id, a night seeds nothing (a warning is logged).
+- **API**: `BranchCollection::advance_one_night` and `NightSession::close`
+  take the `SeedingContext`; `close` no longer takes the dataset and the
+  HEALPix binner. `fink_fat_stream::LiveNight::begin` and `Driver::new` take
+  the `SeedingContext` too.
+- **One Kalman filter per branch**: `Branch` carries a `LineageFilter`
+  (`branch.filter`) instead of a `KFBank` (`branch.bank`). The MHT itself
+  (per-visit branching, null branch, LLR, top-B, N-scan, purge) is
+  unchanged. The LLR's $L(z)$ is the filter's predictive likelihood, and
+  the search region is the ellipse of its predicted Gaussian.
+- **Gate**: the `gate_chi2` gate now applies to every extension. The bank
+  protected its `min_hypotheses` best hypotheses from it, so a lineage of
+  one hypothesis was never gated out.
+- **Configuration**: the `kfbank_config` section becomes `lineage_filter`
+  (`LineageFilterConfig`), with its three keys `gate_chi2`,
+  `search_region_chi2` and `slope_parameter_g`. A configuration that still
+  has `kfbank_config` is refused (unknown key). Environment overrides follow
+  (`FINK_FAT__LINEAGE_FILTER__GATE_CHI2`).
+- **Search region** (`topocentric_kf::search_region`, formerly
+  `kalman_bank::ellipse_region_finder`): one Gaussian, `SearchRegion`
+  holding its `SkyGaussian` prediction and the cone radius.
+  `RadiusStrategy` keeps `Covariance` (formerly `MixtureCovariance`) and
+  `Clamped`; the log target `ellipse_region` becomes `search_region`.
+- **Sky index** (`sky_index`, formerly `spacetime_bucket`): the HEALPix index
+  of a visit's alerts, without its time dimension; the log target
+  `spacetime_bucket` becomes `sky_index`.
+- **API**: `find_candidates_for_bank` becomes `find_candidates`;
+  `BankCandidates` and `BankSearchResult` become `LineageCandidates` and
+  `LineageSearchResult`. `KFState::sky_covariance` and
+  `KFState::to_equ_coord` can no longer fail. `TrajectoryRows::build` and
+  `build_for` (`fink-fat-sql`) can no longer fail.
+  `Branch::from_seed_orbit` takes the started filter;
+  `Branch::from_observation` returns the filter's `Rejection` on failure.
+  `GateRecord` loses its hypothesis counts.
+- **Database: migration V7** (`V7__single_kalman_state.sql`): `kf_state` is
+  keyed by `branch_id`, one row per branch, and absorbs the update count and
+  absolute-magnitude estimate of `kf_bank`; `hypotheses`, `kf_bank` and
+  `branch_best_state` are dropped, and so is the `kalman_gain` column of
+  `kf_state` and `archived_trajectories`. Existing rows are carried over
+  (each branch keeps its best hypothesis). The trajectory tables are now
+  `branches`, `branch_observations` and `kf_state`. The parquet export of
+  `fink-fat convert` follows the same layout.
+
+- **Snapshot format 7**: the snapshot holds the seeding state and the
+  branches' single filters, without the Kalman gain of the last update. An
+  older snapshot is refused with a message; the run starts again from an
+  empty storage. The archive log (`archived_trajectories.rkyvlog`) has no
+  format header: one written by an older version cannot be read and must
+  be removed with the snapshot. `BranchCollection::from_snapshot` returns a `Result`
+  (`SnapshotError::Seeding` for an inconsistent seeding state).
+
+- Outfit 6 and photom 1.2 (photom 1.3 for `model_errors_applied`, from a
+  local checkout until it is published).
+
+#### Explorer (`fink-fat-explorer`)
+- The lineage page's Kalman replay runs the lineage filter: started from the
+  Gauss orbit of the lineage's first three nights, as the seeding does, then
+  predicted, scored and updated with the engine's own calls. Its χ² is the
+  NIS before the update (the gate's statistic), the separation plot shows
+  the search-region radius, and the ρ / ρ̇ plots draw one curve inside its
+  ±1σ band. The Hypotheses tab and the navbar's hypothesis counter are gone.
+- Lineage fits go through `fink-fat-orbit`. The single-lineage fit no longer
+  runs a second correction to recover its residuals: the correction returns
+  them. Outfit 6's Gauss parameters replace `IODParams`; the form is
+  unchanged.
+
+### Removed
+
+- **Configuration**: the `pairs` and `triplets` sections. A configuration
+  that still has them is refused (unknown key); the intra-night thresholds
+  are now in `seeding.intra_night`.
+- The pair seeding: `seeding::pairs`, `seeding::triplets`,
+  `seeding::tracklet_linker`, `kalman_bank::from_seeds`, and the
+  `SeedingEvent` and `BankBuildEvent` log events.
+- `fink-fat-eval`: the `seed_to_bank_analysis` binary and the
+  `seed_bank_report` module (a bank per intra-night pair no longer exists).
+  Its ground-truth lookup moves to `obs_truth`, its chart primitives to
+  `charts`. The never-touched diagnosis of `tracking_analysis` replays the
+  new intra-night linking.
+- `fink-fat-eval`: `mot_analysis` starts each studied lineage from the
+  Gauss orbit of its first three nights (`from_arc`), no longer from a grid
+  bank on its first pair; its hypothesis counts are gone from its dumps,
+  whose `bank_config` field becomes `filter_config`.
+  `tracking_analysis` drops the metrics of the mixture (effective sample
+  size, hypotheses per branch, excessive-radius hypotheses) and the
+  `bank_population` module; the error-box metrics are now
+  `error_box_radius_arcsec` and `predicted_error_box_radius_arcsec`, the
+  contamination origin is split by staleness instead of bank width, and the
+  gate selectivity loses its split by bank width.
+  `candidate_filters::FilterContext` takes the lineage filter; a filter is
+  confident after `CONFIDENT_MIN_REAL_UPDATES` (5) real updates.
+- `Branch::seed`, `Branch::from_observation_diag` and, in `fink-fat-sql`,
+  `best_hypothesis_index`.
+- **The Kalman filter bank** (`topocentric_kf::kalman_bank`: `KFBank`,
+  hypotheses, admissible-region seed grid, top-k selection, mixture search
+  region), the pair initialisation (`pairs_state`, `single_kalman::init`,
+  `init_kf_state`) and their log targets `bank`, `seed_grid` and `init`.
+- **Configuration**: the `seeding_grid_config`, `merge_params` and
+  `time_binner_width` keys, and `advance_params.top_k`,
+  `advance_params.max_search_cones` and `advance_params.cone_half_arcsec`.
+  A configuration that still has them is refused (unknown key).
+- The multi-cone search (`find_candidates_multi_region`), the fragment
+  linkage that was never called by the night loop (`branching::merge`), and
+  the time binners of the alert index.
+- `FinkFatError`, the error variants no code constructed, and
+  `KFState.kalman_gain`.
+- `fink-fat-sql`: `KfBankRow`, `HypothesisRow`, `BranchBestStateRow`,
+  `hypothesis_id` and `SqlError::HypothesisIdOverflow`.
+- `fink-fat-eval`: the bank tools `kalman_full_traj_eval`,
+  `kalman_single_traj_eval`, `kf_calibrate` and `helio_kf_update`, their
+  modules (`kalman_traj`, `kalman_traj_plots`, `kf_calibration`,
+  `trajectory_processing`, `reporting`, `parquet_export`,
+  `ground_truth_state`) and their options `--steps-parquet-out` and
+  `--summary-parquet-out`; the fragment-linkage
+  shadow study of `tracking_analysis`; `seed_arc`, moved to the engine
+  (`lineage_filter::from_arc`). Its shared helpers move to
+  `geometry_cache` and `stats`.
+
 ## [1.2.0] - 2026-12-08
 
 Version 1.2 prepares the public opening of Fink-FAT. LSST alerts now carry

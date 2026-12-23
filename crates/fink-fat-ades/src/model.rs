@@ -30,7 +30,7 @@ impl TrkSub {
 ///
 /// This direction matters: fink-fat's own `lineage_designation` format is
 /// `"FF" + <4-digit year> + <12-char base-26 hash of the seeding track>`
-/// (`fink-fat-engine::topocentric_kf::branching::branch_id::lineage_designation`).
+/// (`fink-fat-engine::tracking::branch_id::lineage_designation`).
 /// Every lineage discovered in the same year shares the same 6-character
 /// `"FF2025"` prefix, so keeping the leading 8 characters would keep that
 /// shared prefix plus only the first 2 of the 12 hash characters — 26² ≈ 676

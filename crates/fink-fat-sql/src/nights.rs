@@ -10,9 +10,9 @@
 //! pending list — changes nothing. These tables are history: no sync, reset
 //! or `convert` deletes from them.
 //!
-//! [`BranchCollection::pending_night_reports`]: fink_fat_engine::topocentric_kf::branching::BranchCollection::pending_night_reports
+//! [`BranchCollection::pending_night_reports`]: fink_fat_engine::tracking::BranchCollection::pending_night_reports
 
-use fink_fat_engine::topocentric_kf::branching::NightReport;
+use fink_fat_engine::tracking::NightReport;
 use postgres::GenericClient;
 
 use crate::{
@@ -135,7 +135,7 @@ pub fn write_night_rows(client: &mut impl GenericClient, rows: &NightRows) -> Re
 
 #[cfg(test)]
 mod tests {
-    use fink_fat_engine::topocentric_kf::branching::{AlertCounts, BranchId, LineageNightUpdate};
+    use fink_fat_engine::tracking::{AlertCounts, BranchId, LineageNightUpdate};
 
     use super::*;
 

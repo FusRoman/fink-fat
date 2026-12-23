@@ -25,7 +25,7 @@
 //! engine's [`best_branch`] module, applied by the SQL function the `V5`
 //! migration creates.
 //!
-//! [`best_branch`]: fink_fat_engine::topocentric_kf::branching::best_branch
+//! [`best_branch`]: fink_fat_engine::tracking::best_branch
 
 use postgres::GenericClient;
 

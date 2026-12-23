@@ -68,7 +68,7 @@ mod common;
 use std::collections::HashSet;
 
 use common::{
-    database_url, load_fixture, night_observations,
+    NIGHTS_TO_FIRST_LINEAGES, database_url, load_fixture, night_observations, seeding_context,
     sql::{
         TRAJECTORY_TABLES, UNREACHABLE_DATABASE_URL, advance, assert_tables_match_convert,
         build_rows, connect, count, database, digest, file_len, final_collection, fink_fat_db,
@@ -76,11 +76,14 @@ use common::{
         observation_rows, open_sink, publish_observations, recorded_run, replay, reset_database,
         run_position, sync, sync_record_of, sync_state_record, table_digests, trajectory_digests,
     },
-    stream::{DIA_OBJECT_ID_OFFSET, engine_config, storage_dir, synthetic_alerts},
+    stream::{
+        DIA_OBJECT_ID_OFFSET, archiving_engine_config, engine_config, storage_dir, synthetic_alerts,
+    },
 };
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{Branch, BranchCollection, RunId},
+    seeding::SeedingContext,
+    tracking::{Branch, BranchCollection, RunId},
 };
 use fink_fat_sql::{
     SqlError, Survey,
@@ -115,6 +118,7 @@ fn sink_driver<'a>(
     batch_size: usize,
     database: fink_fat_stream::DatabaseConfig,
     ctx: &'a KalmanContext,
+    seeding: &'a SeedingContext,
     config: &'a EngineConfig,
 ) -> Driver<'a, 'a, ReplaySource> {
     let driver_config = DriverConfig {
@@ -125,6 +129,7 @@ fn sink_driver<'a>(
         ReplaySource::from_records(alerts, batch_size),
         driver_config,
         ctx,
+        seeding,
         config,
     )
     .expect("start driver")
@@ -176,7 +181,7 @@ fn sync_nights<'a>(
     night_ids: &[NightId],
     config: &'a EngineConfig,
     ctx: &'a KalmanContext,
-) -> BranchCollection<'a, 'a> {
+) -> BranchCollection {
     let mut collection = new_run();
     for &night_id in night_ids {
         collection = advance(collection, obs_dataset, night_id, config, ctx);
@@ -204,7 +209,7 @@ fn one_night_ahead<'a>(
     night_ids: &[NightId],
     config: &'a EngineConfig,
     ctx: &'a KalmanContext,
-) -> (BranchCollection<'a, 'a>, NightId) {
+) -> (BranchCollection, NightId) {
     let mut collection = new_run();
     for &night_id in night_ids {
         collection = advance(collection, obs_dataset, night_id, config, ctx);
@@ -231,7 +236,7 @@ fn one_night_ahead<'a>(
 /// mistake, a partial restore. Its id.
 fn delete_a_referenced_observation(
     client: &mut Client,
-    branches: &[&Branch<'_, '_>],
+    branches: &[&Branch],
     night_id: NightId,
 ) -> i64 {
     let ids = referenced_obs_ids(branches);
@@ -287,17 +292,15 @@ fn a_replay_publishes_what_convert_would_load() {
     );
     assert_eq!(file_len(&StreamPaths::under(&config).sql_outbox), 0);
 
-    let ctx = kalman_context(&config);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     let last_synced = last_synced_night(&mut client);
     assert_eq!(
         last_synced,
         collection.last_closed_night_id.map(|n| i64::from(n.0))
     );
     for (table, constraint) in [
-        ("kf_bank", "kf_bank_branch_id_fkey"),
         ("branch_observations", "branch_observations_obs_id_fkey"),
-        ("kf_state", "kf_state_hypothesis_id_fkey"),
+        ("kf_state", "kf_state_branch_id_fkey"),
     ] {
         assert_eq!(
             count(
@@ -316,10 +319,9 @@ fn a_replay_publishes_what_convert_would_load() {
             &mut client,
             "SELECT count(*) FROM pg_indexes WHERE schemaname = 'public' AND indexname IN \
              ('idx_branches_lineage_designation', 'idx_branches_lineage_id', \
-              'idx_hypotheses_branch_log_weight', 'idx_branch_observations_obs_id', \
-              'idx_observations_object_id')"
+              'idx_branch_observations_obs_id', 'idx_observations_object_id')"
         ),
-        5
+        4
     );
 
     // The same state loaded by `convert` must give the same tables.
@@ -432,23 +434,21 @@ fn a_delta_repairs_diverging_tables() {
     reset_database(&mut client);
     let mut sink = open_sink(&config);
 
-    let collection = sync_nights(&mut sink, &obs_dataset, &night_ids[..3], &config, &ctx);
+    // Up to the night the first lineages start.
+    let nights = &night_ids[..=NIGHTS_TO_FIRST_LINEAGES];
+    let collection = sync_nights(&mut sink, &obs_dataset, nights, &config, &ctx);
     let reference = trajectory_digests(&mut client);
     let [missing, moved, ..] = collection.branches.as_slice() else {
         panic!("the fixture must leave at least two branches");
     };
     let (missing, moved) = (missing.branch_id as i64, moved.branch_id as i64);
 
-    // Diverge: one branch gone from the 6 tables, one anchor changed, one
+    // Diverge: one branch gone from the 3 tables, one anchor changed, one
     // branch the engine does not have.
     let mut transaction = client.transaction().expect("transaction");
     for statement in [
-        "DELETE FROM branch_best_state WHERE branch_id = $1",
-        "DELETE FROM kf_state WHERE hypothesis_id IN \
-             (SELECT hypothesis_id FROM hypotheses WHERE branch_id = $1)",
-        "DELETE FROM hypotheses WHERE branch_id = $1",
+        "DELETE FROM kf_state WHERE branch_id = $1",
         "DELETE FROM branch_observations WHERE branch_id = $1",
-        "DELETE FROM kf_bank WHERE branch_id = $1",
         "DELETE FROM branches WHERE branch_id = $1",
     ] {
         transaction.execute(statement, &[&missing]).expect("delete");
@@ -515,7 +515,13 @@ fn an_empty_delta_only_advances_the_record() {
     reset_database(&mut client);
     let mut sink = open_sink(&config);
 
-    let collection = sync_nights(&mut sink, &obs_dataset, &night_ids[..3], &config, &ctx);
+    // Up to the night the first lineages start, so there are rows to keep.
+    let nights = &night_ids[..=NIGHTS_TO_FIRST_LINEAGES];
+    let collection = sync_nights(&mut sink, &obs_dataset, nights, &config, &ctx);
+    assert!(
+        !collection.branches.is_empty(),
+        "the fixture must leave branches"
+    );
     let tables = trajectory_digests(&mut client);
     let before = sync_state_record(&mut client);
 
@@ -561,9 +567,9 @@ fn a_converted_older_snapshot_is_caught_up_by_a_delta() {
     let mut sink = open_sink(&config);
 
     // The engine runs a few nights without syncing; `convert` loads its
-    // state after the second.
+    // state once the first lineages exist.
     let mut older = new_run();
-    for &night_id in &night_ids[..2] {
+    for &night_id in &night_ids[..=NIGHTS_TO_FIRST_LINEAGES] {
         older = advance(older, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
     }
@@ -578,8 +584,16 @@ fn a_converted_older_snapshot_is_caught_up_by_a_delta() {
     assert_eq!(converted.last_synced_night, None);
     assert_eq!(converted.run, Some(run_position(&older)));
 
+    assert!(
+        !older.branches.is_empty(),
+        "the converted state must hold branches"
+    );
+
+    // Then up to the window's 11th night, where branches extended, pruned or
+    // merged since the convert replace some of its own: the delta creates
+    // and removes.
     let mut newer = older.clone();
-    for &night_id in &night_ids[2..5] {
+    for &night_id in &night_ids[NIGHTS_TO_FIRST_LINEAGES + 1..11] {
         newer = advance(newer, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
     }
@@ -900,8 +914,7 @@ fn a_restarted_tracker_is_refused_until_it_adopts_the_database() {
     assert_eq!(adopted.n_nights_synced, 1);
     assert_eq!(adopted.n_sync_failures, 0);
 
-    let ctx = kalman_context(&second_config);
-    let collection = final_collection(&ctx, &second_config);
+    let collection = final_collection(&second_config);
     let second_run = run_position(&collection);
     assert_ne!(second_run.run_id, first_run.run_id);
     let state = sync_state_record(&mut client);
@@ -996,8 +1009,7 @@ fn a_database_outage_is_caught_up_at_restart() {
     assert_eq!(up.n_observations_inserted, alerts.len() as u64);
     assert_eq!(file_len(&outbox), 0);
 
-    let ctx = kalman_context(&config);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     assert_eq!(
         count(&mut client, "SELECT count(*) FROM observations"),
         alerts.len() as i64
@@ -1026,6 +1038,105 @@ fn migrate_to(client: &mut Client, version: i32) {
         .set_target(refinery::Target::Version(version))
         .run(client)
         .expect("migrate to an older version");
+}
+
+/// `archived_trajectories` without the `kalman_gain` column V7 drops, as a
+/// subquery [`digest`] accepts: the digest of rows written before V7 then
+/// matches that of the same rows after it.
+fn archived_trajectories_without_kalman_gain(client: &mut Client) -> String {
+    let columns: Vec<String> = client
+        .query(
+            "SELECT quote_ident(column_name::text) FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = 'archived_trajectories' \
+               AND column_name <> 'kalman_gain' \
+             ORDER BY ordinal_position",
+            &[],
+        )
+        .expect("columns of archived_trajectories")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    format!("(SELECT {} FROM archived_trajectories)", columns.join(", "))
+}
+
+/// One branch as a V6 database held it: its bank summary, two hypotheses
+/// and their states. The second hypothesis has the larger `log_weight`.
+const V6_BRANCH_WITH_TWO_HYPOTHESES: &str = "\
+    INSERT INTO branches (branch_id, lineage_id, parent_branch_id, \
+        ancestor_at_scan_horizon, ancestor_creation_step, last_real_update_step, \
+        n_real_updates, cumulative_llr, lineage_designation, designation, \
+        arc_length_days, n_nights, median_inter_night_dt_days, n_observations, \
+        well_sampled_nights) \
+    VALUES (1, 1, 0, 0, 0, 0, 3, 0.0, 'L1', 'B1', 2.0, 2, 2.0, 4, 2); \
+    INSERT INTO kf_bank (branch_id, n_steps, absolute_magnitude_estimate, \
+        absolute_magnitude_sample_count) VALUES (1, 3, 15.5, 2); \
+    INSERT INTO hypotheses (hypothesis_id, branch_id, local_hyp_id, log_weight, \
+        recent_log_liks) VALUES (10, 1, 0, -2.0, '{}'), (11, 1, 1, -0.5, '{}'); \
+    INSERT INTO kf_state (hypothesis_id, ra, dec, ra_dot, dec_dot, rho, rho_dot, \
+        covariance, epoch, r_obs_x, r_obs_y, r_obs_z, v_obs_x, v_obs_y, v_obs_z, \
+        universal_anomaly, kalman_gain, nis_ema, dynamic_family, semi_major_axis, \
+        eccentricity) \
+    VALUES (10, 0.1, 0.0, 0.0, 0.0, 1.0, 0.0, '{1, 0}', 60000.0, 1.0, 0.0, 0.0, \
+            0.0, 0.017, 0.0, NULL, NULL, NULL, 'Unknown', 0.0, 0.0), \
+           (11, 0.2, 0.0, 0.0, 0.0, 2.0, 0.0, '{1, 0}', 60000.0, 1.0, 0.0, 0.0, \
+            0.0, 0.017, 0.0, NULL, '{0}', 1.0, 'MB>Inner', 2.5, 0.1);";
+
+/// V7 keeps, for each branch, the state of its best hypothesis (largest
+/// `log_weight`) with its bank summary, and drops the bank tables and the
+/// Kalman gain.
+#[test]
+fn v7_keeps_the_best_hypothesis_of_each_branch() {
+    let _database = lock_database();
+    let mut client = connect();
+    reset_database(&mut client);
+    migrate_to(&mut client, 6);
+    client
+        .batch_execute(V6_BRANCH_WITH_TWO_HYPOTHESES)
+        .expect("a V6 branch with two hypotheses");
+
+    fink_fat_sql::schema::migrate(&mut client).expect("migrate to the latest version");
+
+    let rows = client
+        .query(
+            "SELECT branch_id, n_steps, absolute_magnitude_estimate, \
+                    absolute_magnitude_sample_count, ra, rho, nis_ema, dynamic_family \
+             FROM kf_state",
+            &[],
+        )
+        .expect("kf_state");
+    assert_eq!(rows.len(), 1, "one state per branch");
+    let row = &rows[0];
+    assert_eq!(row.get::<_, i64>(0), 1);
+    assert_eq!(row.get::<_, i64>(1), 3, "n_steps from kf_bank");
+    assert_eq!(row.get::<_, Option<f64>>(2), Some(15.5));
+    assert_eq!(row.get::<_, i32>(3), 2);
+    assert_eq!(
+        row.get::<_, f64>(4),
+        0.2,
+        "the state of the larger log_weight"
+    );
+    assert_eq!(row.get::<_, f64>(5), 2.0);
+    assert_eq!(row.get::<_, Option<f64>>(6), Some(1.0));
+    assert_eq!(row.get::<_, String>(7), "MB>Inner");
+
+    assert_eq!(
+        count(
+            &mut client,
+            "SELECT count(*) FROM pg_class WHERE relname IN \
+             ('hypotheses', 'kf_bank', 'branch_best_state', 'kf_state_v6')"
+        ),
+        0,
+        "the bank tables are gone"
+    );
+    assert_eq!(
+        count(
+            &mut client,
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_schema = 'public' AND column_name = 'kalman_gain'"
+        ),
+        0,
+        "no table keeps the Kalman gain"
+    );
 }
 
 /// Create the trajectory tables as fink-fat did before V3, in `public` and
@@ -1070,15 +1181,15 @@ fn the_v3_migration_upgrades_a_v2_database_with_data() {
     let _database = lock_database();
     let (tmp, obs_dataset, _) = load_fixture();
     let alerts = synthetic_alerts(&obs_dataset);
-    let config = engine_config(&storage_dir(&tmp, "upgrade"));
-    let ctx = kalman_context(&config);
+    // Archiving: the kept archive rows are part of what is upgraded.
+    let config = archiving_engine_config(&storage_dir(&tmp, "upgrade"));
     let mut client = connect();
 
     // The data a V2 deployment would hold: the rows a run publishes.
     reset_database(&mut client);
     replay(alerts, database(&database_url()), &config);
     let observations = observation_rows(&mut client);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     let archived = build_archived_rows(&collection.archived);
     assert!(!archived.is_empty(), "the fixture archives trajectories");
 
@@ -1096,9 +1207,10 @@ fn the_v3_migration_upgrades_a_v2_database_with_data() {
         .expect("a V2 sync record");
     transaction.commit().expect("commit");
     create_pre_v3_trajectory_tables(&mut client, observations[0].id);
+    let archived_before = archived_trajectories_without_kalman_gain(&mut client);
     let kept = [
         digest(&mut client, "observations"),
-        digest(&mut client, "archived_trajectories"),
+        digest(&mut client, &archived_before),
     ];
 
     // The stream restarts on the upgraded binary: migration, then a sync.
@@ -1278,7 +1390,15 @@ fn an_interrupted_replay_publishes_the_same_identifiers() {
     reset_database(&mut client);
     let config = engine_config(&storage_dir(&tmp, "interrupted"));
     let ctx = kalman_context(&config);
-    let mut first = sink_driver(alerts.clone(), 1, database(&database_url()), &ctx, &config);
+    let seeding = seeding_context(&config);
+    let mut first = sink_driver(
+        alerts.clone(),
+        1,
+        database(&database_url()),
+        &ctx,
+        &seeding,
+        &config,
+    );
     // Stop inside a night, after a few closed ones, at an arbitrary alert.
     let stop_here = |driver: &Driver<'_, '_, ReplaySource>| {
         let stats = driver.stats();
@@ -1291,9 +1411,16 @@ fn an_interrupted_replay_publishes_the_same_identifiers() {
         );
     }
     drop(first);
-    sink_driver(alerts, 1, database(&database_url()), &ctx, &config)
-        .run()
-        .expect("resumed run");
+    sink_driver(
+        alerts,
+        1,
+        database(&database_url()),
+        &ctx,
+        &seeding,
+        &config,
+    )
+    .run()
+    .expect("resumed run");
 
     assert_eq!(digest(&mut client, "observations"), reference);
     assert_identifiers_published(&observation_rows(&mut client));

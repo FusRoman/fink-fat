@@ -11,16 +11,13 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "server")]
-use outfit::constants::FitOrbitResult;
+use fink_fat_orbit::{GaussFit, ObserverGeometry, OrbitFit};
 #[cfg(feature = "server")]
 use outfit::differential_orbit_correction::{
-    differential_correction, run_differential_correction, DifferentialCorrectionConfig,
-    DifferentialCorrectionOutput, ObsFitData, ObsSelection,
+    DifferentialCorrectionConfig, DifferentialCorrectionOutput, ObsSelection,
 };
 #[cfg(feature = "server")]
 use photom::observation_dataset::observation::Observation;
-#[cfg(feature = "server")]
-use rand::{rngs::SmallRng, SeedableRng};
 
 #[cfg(feature = "server")]
 use super::params::FIT_RNG_SEED;
@@ -114,39 +111,28 @@ impl FitProduct {
         is_converged(self.fit_method, self.normalised_rms)
     }
 
-    /// Builds a product from `outfit`'s own fit result, without
-    /// per-observation diagnostics.
-    ///
-    /// Covers both outcomes of [`differential_correction`]: a converged
-    /// correction, and the Gauss fallback it returns when the correction
-    /// diverged.
+    /// Builds a product from a Gauss orbit alone: the correction failed and
+    /// the orbit is the preliminary estimate ([`FitMethod::IodOnly`]).
     ///
     /// # Arguments
     ///
-    /// - `fit` — what `outfit` returned.
-    /// - `n_observations` — how many observations were submitted; the
-    ///   post-rejection count is unknown here, so all of them are reported as
-    ///   used.
+    /// - `gauss` — the Gauss orbit and its RMS.
+    /// - `n_observations` — how many observations were submitted, all
+    ///   reported as used (Gauss rejects none).
     ///
     /// # Errors
     ///
     /// An orbit that converts to neither equinoctial nor Keplerian elements —
     /// a degenerate solution the caller should count as a failed fit rather
     /// than store with empty elements.
-    pub fn from_fit_result(fit: &FitOrbitResult, n_observations: usize) -> Result<Self, String> {
-        let fit_method = match fit {
-            FitOrbitResult::DifferentialCorrection(_) => FitMethod::DifferentialCorrection,
-            FitOrbitResult::IODGauss(_) => FitMethod::IodOnly,
-        };
-        let orbit = fit.orbital_elements();
-        let (elements, covariance) = equinoctial_with_covariance(orbit)?;
-
+    pub fn from_gauss(gauss: &GaussFit, n_observations: usize) -> Result<Self, String> {
+        let (elements, covariance) = equinoctial_with_covariance(&gauss.orbit)?;
         Ok(Self {
-            fit_method,
+            fit_method: FitMethod::IodOnly,
             elements,
-            keplerian: keplerian_view(orbit)?,
+            keplerian: keplerian_view(&gauss.orbit)?,
             covariance,
-            normalised_rms: fit.orbit_quality(),
+            normalised_rms: gauss.normalized_rms,
             total_newton_iterations: 0,
             num_measurements: n_observations * 2,
             n_observations_used: n_observations,
@@ -163,16 +149,13 @@ impl FitProduct {
     /// - `dc_output` — the correction's output.
     /// - `observations` — the observations it was handed, in the same order,
     ///   so each residual can be attributed to its observation.
-    /// - `normalised_rms` — the RMS to report. Passed in rather than read off
-    ///   `dc_output` because [`fit_seedless`]'s diagnostics pass re-derives the
-    ///   correction from its own solution, and the headline number must stay
-    ///   the one the fit itself produced — that is what makes a single-lineage
-    ///   fit comparable to the bulk row for the same branch.
+    /// - `diagnostics` — whether to keep the per-observation residuals.
     pub fn from_dc_output(
         dc_output: DifferentialCorrectionOutput,
         observations: &[Observation],
-        normalised_rms: f64,
+        diagnostics: Diagnostics,
     ) -> Result<Self, String> {
+        let normalised_rms = dc_output.normalised_rms;
         let residuals: Vec<ObsResidual> = observations
             .iter()
             .zip(dc_output.final_obs_fit_data.iter())
@@ -188,6 +171,7 @@ impl FitProduct {
                     ObsSelectionView::Rejected
                 },
             })
+            .filter(|_| diagnostics == Diagnostics::Full)
             .collect();
 
         let n_observations_used = dc_output
@@ -219,110 +203,76 @@ impl FitProduct {
     }
 }
 
-/// Whether a fit should also produce per-observation diagnostics.
+/// Whether a fit keeps its per-observation residuals.
 #[cfg(feature = "server")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Diagnostics {
-    /// Re-derive the correction from its own solution to recover residuals,
-    /// outlier selection and iteration counts. Converging from the optimum
-    /// takes one or two iterations, so this roughly doubles a single fit —
-    /// affordable for one branch, not for a whole bulk run.
+    /// Keep the residuals and outlier selection of every observation (what
+    /// the single-lineage page plots).
     Full,
-    /// Orbit and RMS only.
+    /// Orbit and RMS only: the bulk fit does not store per-observation rows
+    /// for every eligible branch.
     Skip,
 }
 
-/// The deterministic RNG a branch's Gauss IOD draws its Monte-Carlo noise
-/// realizations from.
+/// The seed of the Monte-Carlo generator of a branch's Gauss IOD.
 ///
 /// Fitting the same branch twice only gives the same orbit because both runs
-/// start from this exact stream — and a single-lineage fit only reproduces the
+/// draw from this exact stream — and a single-lineage fit only reproduces the
 /// bulk row for that branch because both call this same function. See
 /// [`FIT_RNG_SEED`].
 #[cfg(feature = "server")]
-pub fn branch_rng(branch_id: i64) -> SmallRng {
-    SmallRng::seed_from_u64(FIT_RNG_SEED ^ super::dataset::traj_id(branch_id).stable_hash())
+pub fn branch_seed(branch_id: i64) -> u64 {
+    FIT_RNG_SEED ^ super::dataset::traj_id(branch_id).stable_hash()
 }
 
 /// Fits a branch from scratch: Gauss IOD for the starting orbit, then the
-/// differential correction.
-///
-/// **Always go through `outfit`'s `differential_correction` wrapper for this**,
-/// never through `FitIOD::fit_iod`: `fit_iod` calls `prepare_iod`, which draws
-/// a `u64` from the RNG and discards it before Gauss runs. That offsets the
-/// whole noise stream by one draw, so a different triplet wins, a different
-/// Gauss orbit (and reference epoch) seeds the correction, and the fit can
-/// diverge where the bulk fit converged on the very same branch with the very
-/// same parameters. `run_iod_on_observations`, the function that would let us
-/// seed a correction ourselves without that draw, is `pub(crate)` in `outfit`.
+/// differential correction ([`fink_fat_orbit::fit_seedless`]).
 ///
 /// # Arguments
 ///
 /// - `observations` — the branch's observations, already error-corrected
 ///   (`super::dataset::apply_error_model`).
-/// - `cache` — the geometry cache built from the same corrected dataset.
-/// - `branch_id` — picks the RNG stream, see [`branch_rng`].
-/// - `diagnostics` — whether to run the extra pass that recovers residuals.
+/// - `geometry` — the observer geometry of the same observations.
+/// - `gauss` — the configured Gauss method.
+/// - `branch_id` — picks the Monte-Carlo stream, see [`branch_seed`].
+/// - `diagnostics` — whether to keep the per-observation residuals.
 ///
 /// # Returns
 ///
-/// A [`FitProduct`], tagged [`FitMethod::IodOnly`] when the correction diverged
-/// and `outfit` fell back to the Gauss orbit.
+/// A [`FitProduct`], tagged [`FitMethod::IodOnly`] when the correction failed
+/// and the Gauss orbit is all there is.
 ///
 /// # Errors
 ///
 /// The Gauss IOD itself failing (no viable orbit, no feasible triplet), or the
 /// resulting orbit not converting to equinoctial/Keplerian elements.
 #[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 pub fn fit_seedless(
     observations: &[Observation],
-    cache: &outfit::cache::OutfitCache,
+    geometry: &ObserverGeometry,
     jpl: &outfit::JPLEphem,
-    iod_params: &outfit::IODParams,
+    gauss: &outfit::Gauss,
     dc_config: &DifferentialCorrectionConfig,
     branch_id: i64,
     diagnostics: Diagnostics,
 ) -> Result<FitProduct, String> {
-    let mut rng = branch_rng(branch_id);
-    let fit = differential_correction(
-        observations,
-        cache,
-        jpl,
-        iod_params,
+    let refs: Vec<&Observation> = observations.iter().collect();
+    let fit = fink_fat_orbit::fit_seedless(
+        &refs,
+        gauss,
         dc_config,
-        None,
-        &mut rng,
+        geometry,
+        jpl,
+        branch_seed(branch_id),
     )
     .map_err(|e| e.to_string())?;
-
-    let (elements, normalised_rms) = match (diagnostics, &fit) {
-        (Diagnostics::Full, FitOrbitResult::DifferentialCorrection((elements, rms))) => {
-            (elements.clone(), *rms)
+    match fit {
+        OrbitFit::Corrected { correction, .. } => {
+            FitProduct::from_dc_output(*correction, observations, diagnostics)
         }
-        // Either diagnostics weren't asked for, or the correction diverged and
-        // `fit` holds the Gauss fallback — nothing to re-derive in that case.
-        _ => return FitProduct::from_fit_result(&fit, observations.len()),
-    };
-
-    // Re-run the correction from its own solution purely to recover what the
-    // wrapper drops (per-observation residuals, outlier selection, iteration
-    // count). It starts at the optimum, so it settles immediately; should it
-    // fail anyway, the orbit itself is still good and we report it without the
-    // extra detail rather than losing the fit.
-    let seed = match to_equinoctial(elements) {
-        Ok(seed) => seed,
-        Err(_) => return FitProduct::from_fit_result(&fit, observations.len()),
-    };
-    match run_differential_correction(
-        observations,
-        &obs_fit_data(observations),
-        &seed,
-        cache,
-        jpl,
-        dc_config,
-    ) {
-        Ok(dc_output) => FitProduct::from_dc_output(dc_output, observations, normalised_rms),
-        Err(_) => FitProduct::from_fit_result(&fit, observations.len()),
+        OrbitFit::GaussOnly { gauss, .. } => FitProduct::from_gauss(&gauss, observations.len()),
     }
 }
 
@@ -335,7 +285,7 @@ pub fn fit_seedless(
 ///
 /// # Arguments
 ///
-/// - `observations` / `cache` — as in [`fit_seedless`].
+/// - `observations` / `geometry` — as in [`fit_seedless`].
 /// - `seed` — the starting orbit.
 ///
 /// # Errors
@@ -344,64 +294,29 @@ pub fn fit_seedless(
 #[cfg(feature = "server")]
 pub fn fit_from_seed(
     observations: &[Observation],
-    cache: &outfit::cache::OutfitCache,
+    geometry: &ObserverGeometry,
     jpl: &outfit::JPLEphem,
     dc_config: &DifferentialCorrectionConfig,
     seed: &outfit::EquinoctialElements,
 ) -> Result<FitProduct, String> {
-    let dc_output = run_differential_correction(
-        observations,
-        &obs_fit_data(observations),
-        seed,
-        cache,
-        jpl,
-        dc_config,
-    )
-    .map_err(|e| e.to_string())?;
-
-    let normalised_rms = dc_output.normalised_rms;
-    FitProduct::from_dc_output(dc_output, observations, normalised_rms)
+    let refs: Vec<&Observation> = observations.iter().collect();
+    let dc_output = fink_fat_orbit::fit_from_elements(&refs, seed, dc_config, geometry, jpl)
+        .map_err(|e| e.to_string())?;
+    FitProduct::from_dc_output(dc_output, observations, Diagnostics::Full)
 }
 
-/// Per-observation weights for the correction, straight from the astrometric
-/// uncertainties the error model left on each observation.
-#[cfg(feature = "server")]
-fn obs_fit_data(observations: &[Observation]) -> Vec<ObsFitData> {
-    observations
-        .iter()
-        .map(|obs| ObsFitData::new(obs.equ_coord().ra_error, obs.equ_coord().dec_error))
-        .collect()
-}
-
-/// Converts orbital elements to the equinoctial representation the correction
-/// seeds from.
-///
-/// # Errors
-///
-/// A conversion `outfit` refuses (degenerate orbit), as a display string.
+/// [`fink_fat_orbit::to_equinoctial`], with the error as a display string.
 #[cfg(feature = "server")]
 pub fn to_equinoctial(
     orbit: outfit::OrbitalElements,
 ) -> Result<outfit::EquinoctialElements, String> {
-    orbit
-        .to_equinoctial()
-        .map_err(|e| e.to_string())?
-        .as_equinoctial()
-        .ok_or_else(|| "failed to convert orbital elements to equinoctial elements".to_string())
+    fink_fat_orbit::to_equinoctial(&orbit).map_err(|e| e.to_string())
 }
 
-/// Converts orbital elements to their Keplerian form.
-///
-/// # Errors
-///
-/// A conversion `outfit` refuses (degenerate orbit), as a display string.
+/// [`fink_fat_orbit::to_keplerian`], with the error as a display string.
 #[cfg(feature = "server")]
 pub fn to_keplerian(orbit: outfit::OrbitalElements) -> Result<outfit::KeplerianElements, String> {
-    orbit
-        .to_keplerian()
-        .map_err(|e| e.to_string())?
-        .as_keplerian()
-        .ok_or_else(|| "failed to convert orbital elements to Keplerian elements".to_string())
+    fink_fat_orbit::to_keplerian(&orbit).map_err(|e| e.to_string())
 }
 
 /// Splits orbital elements into their equinoctial form and a flattened
@@ -493,12 +408,8 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[test]
-    fn branch_rng_is_deterministic_per_branch() {
-        use rand::Rng;
-
-        let draw = |branch_id| branch_rng(branch_id).random::<u64>();
-
-        assert_eq!(draw(1661353), draw(1661353));
-        assert_ne!(draw(1661353), draw(1661354));
+    fn branch_seed_is_deterministic_per_branch() {
+        assert_eq!(branch_seed(1661353), branch_seed(1661353));
+        assert_ne!(branch_seed(1661353), branch_seed(1661354));
     }
 }

@@ -1,27 +1,45 @@
-//! Intra-night observation pairing → Kalman-filter bank seeding.
+//! The seeding: new objects from the detections no lineage claimed.
 //!
-//! This module turns a [`photom::observation_dataset::ObsDataset`] into a
-//! collection of [`crate::topocentric_kf::kalman_bank::KFBank`] hypotheses banks:
+//! Each night, the seeding turns the night's leftover detections into the
+//! orbits of new objects, in three stages:
 //!
-//! 1. Observations are scoped to a single night (seeds never mix nights).
-//! 2. Candidate observation pairs within that night are produced by
-//!    [`tracklet_linker::link_tracklets`] — a time-ordered sweep that links
-//!    each object's intra-night detections into a track and emits one
-//!    maximal-baseline [`pairs::Pair`] per multi-detection object, instead
-//!    of the `O(n²)` all-pairs enumeration a plain pairwise gate would
-//!    produce on a night with many revisits per object. The linker only
-//!    shares the [`pairs::Pair`] type with [`pairs::generate_pairs`]: it
-//!    applies the same `max_angular_speed` criterion through its own code
-//!    and its own neighborhood index, and does not call it.
-//!    `generate_pairs` (the pairwise all-pairs enumeration) is no longer on
-//!    the production path; it remains available for simpler pairing needs.
-//! 3. Each surviving pair seeds one [`crate::topocentric_kf::kalman_bank::KFBank`]
-//!    via `KFBank::from_grid`.
+//! 1. [`intra_night`]: the detections of the night are linked into
+//!    [`tracklet::Tracklet`]s (one object's detections within the night);
+//! 2. [`inter_night`]: every tracklet of the window of recent nights (the
+//!    seeds, kept in the [`store`]) is searched against the night's
+//!    tracklets: a link is a pair that one two-body orbit explains;
+//! 3. [`iod`]: three tracklets linked in a row over three nights (a
+//!    [`store::Chain`]) get a Gauss orbit; the best orbits, one per
+//!    tracklet, are the new objects.
 //!
-//! See [`crate::topocentric_kf::kalman_bank::from_seeds::build_kf_bank_collection`] for the top-level entry
-//! point.
+//! The caller sees two objects and one function:
+//!
+//! - [`SeedingContext`]: read-only, built once (configuration, link
+//!   prior, error model);
+//! - [`SeedingState`]: the window of recent tracklets, carried from night
+//!   to night and into the engine snapshot;
+//! - [`SeedingState::close_night`]: one night's leftovers in, the new
+//!   objects' orbits out ([`NightSeeds`]); the tracklets of the chains
+//!   returned are consumed.
+//!
+//! Each stage is also usable alone, as pure functions of documented types
+//! (for tests and evaluation tools).
 
+pub mod config;
+pub mod context;
 pub mod error;
-pub mod pairs;
-pub mod tracklet_linker;
-pub mod triplets;
+pub mod inter_night;
+pub mod intra_night;
+pub mod iod;
+pub mod sky;
+pub mod state;
+pub mod store;
+pub mod tracklet;
+
+pub use self::{
+    config::SeedingConfig,
+    context::SeedingContext,
+    error::SeedingError,
+    iod::SeedOrbit,
+    state::{NightSeeds, SeedingReport, SeedingState, SeedingStateSnapshot},
+};

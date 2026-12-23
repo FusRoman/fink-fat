@@ -354,8 +354,7 @@ run: `engine_config.yaml` goes to the compute and the explorer (always the same 
 | Risky parameters | Consequence |
 | --- | --- |
 | `kalman_shared_context` | The saved states were propagated with the previous dynamical model. |
-| `kfbank_config.slope_parameter_g` | The saved absolute magnitudes used the previous value. |
-| `kfbank_config`: `cap_schedule`, `weight_floor`, `min_hypotheses`, `merge_position_au`, `likelihood_window` | Applied to every live lineage: pruned hypotheses cannot be recovered. |
+| `lineage_filter.slope_parameter_g` | The saved absolute magnitudes used the previous value. |
 | `advance_params`: `max_lineage_lifetime_nights`, `stale_llr_floor`, `hard_stale_nights`, `archive_min_real_updates`, `branch_cap`, `n_scan` | Applied to every live lineage: purged or pruned branches cannot be recovered. |
 | `source.group_id`, `source.topics`, `source.bootstrap_servers` (stream) | The committed offsets no longer apply: the stream restarts from the oldest alert retained, and drops alerts of closed nights. |
 | `ingest`, `clock` (stream) | The open night is replayed, or closed, with the new settings. |

@@ -127,7 +127,7 @@ fn measured<T>(client: &mut Client, write: impl FnOnce() -> T) -> (T, Cost) {
     )
 }
 
-/// Rows of the 6 trajectory tables.
+/// Rows of the 3 trajectory tables.
 fn trajectory_rows(client: &mut Client) -> i64 {
     TRAJECTORY_TABLES
         .iter()

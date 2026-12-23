@@ -2,7 +2,7 @@
 //! engine's lineage classes and trash, and `lineage_admin_commands`, the
 //! queue of admin commands on trashed lineages (see
 //! `sql/migrations/V4__lineage_lifecycle.sql` and the engine's
-//! [`lifecycle`](fink_fat_engine::topocentric_kf::branching::lifecycle)
+//! [`lifecycle`](fink_fat_engine::tracking::lifecycle)
 //! module).
 //!
 //! # `lineage_status`
@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use fink_fat_engine::{
     engine_config::lifecycle_config::LifecycleConfig,
-    topocentric_kf::branching::{
+    tracking::{
         AdminAction, AdminCommand, AppliedCommand, BranchCollection, BranchId, LifecycleMark,
         LineageClass, StaleReason, lifecycle::classify_branch,
     },

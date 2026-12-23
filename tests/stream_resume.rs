@@ -19,10 +19,13 @@
 mod common;
 
 use common::{
-    archived_hash, combine_unordered, load_fixture, night_fingerprint,
-    stream::{day_obs_of, engine_config, storage_dir, synthetic_alerts},
+    archived_hash, combine_unordered, load_fixture, night_fingerprint, seeding_context,
+    stream::{archiving_engine_config, day_obs_of, engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_engine::{
+    engine_config::{EngineConfig, kalman_context::KalmanContext},
+    seeding::SeedingContext,
+};
 use fink_fat_io::{IoError, archive, snapshot};
 use fink_fat_stream::{
     AlertRecord, Driver, DriverConfig, DriverStats, ReplaySource, StreamError, StreamPaths,
@@ -36,16 +39,17 @@ const STOP_AFTER_NIGHTS: usize = 8;
 fn driver<'a>(
     alerts: &[AlertRecord],
     ctx: &'a KalmanContext,
+    seeding: &'a SeedingContext,
     config: &'a EngineConfig,
 ) -> Driver<'a, 'a, ReplaySource> {
     let source = ReplaySource::from_records(alerts.to_vec(), BATCH_SIZE);
-    Driver::new(source, DriverConfig::default(), ctx, config).expect("start driver")
+    Driver::new(source, DriverConfig::default(), ctx, seeding, config).expect("start driver")
 }
 
 /// Everything the two runs must agree on, read back from storage.
-fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
+fn final_state(config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
@@ -63,13 +67,20 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     let alerts = synthetic_alerts(&obs_dataset);
 
     // Reference: start to finish.
-    let reference_config = engine_config(&storage_dir(&tmp, "reference"));
+    // Archiving: the archive comparison needs archived trajectories.
+    let reference_config = archiving_engine_config(&storage_dir(&tmp, "reference"));
     let reference_ctx =
         fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
             .expect("load the ephemeris");
-    let reference: DriverStats = driver(&alerts, &reference_ctx, &reference_config)
-        .run()
-        .expect("reference run");
+    let reference_seeding = seeding_context(&reference_config);
+    let reference: DriverStats = driver(
+        &alerts,
+        &reference_ctx,
+        &reference_seeding,
+        &reference_config,
+    )
+    .run()
+    .expect("reference run");
     assert_eq!(reference.n_accepted, alerts.len());
     assert_eq!(
         reference.n_unresolved_visits,
@@ -84,10 +95,11 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     );
 
     // Interrupted: stop mid-night, once a visit of the open night was advanced.
-    let config = engine_config(&storage_dir(&tmp, "interrupted"));
+    let config = archiving_engine_config(&storage_dir(&tmp, "interrupted"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
-    let mut first = driver(&alerts, &ctx, &config);
+    let seeding = seeding_context(&config);
+    let mut first = driver(&alerts, &ctx, &seeding, &config);
     let mut visits_at_last_close = 0;
     loop {
         assert!(
@@ -120,7 +132,7 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     std::fs::write(&paths.archive, &archive_bytes).expect("tear the archive");
 
     // Restart from storage, replaying the whole dump again.
-    let resumed_driver = driver(&alerts, &ctx, &config);
+    let resumed_driver = driver(&alerts, &ctx, &seeding, &config);
     assert_eq!(
         resumed_driver.open_night_id(),
         stopped_at,
@@ -133,10 +145,7 @@ fn an_interrupted_replay_resumes_to_the_same_state() {
     );
     assert!(resumed.n_late > 0, "alerts of closed nights are skipped");
 
-    assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config)
-    );
+    assert_eq!(final_state(&config), final_state(&reference_config));
 }
 
 /// A snapshot that exists but cannot be decoded is an error naming it,
@@ -148,11 +157,12 @@ fn a_damaged_snapshot_stops_the_driver() {
     let config = engine_config(&storage_dir(&tmp, "damaged"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
     let paths = StreamPaths::under(&config);
     std::fs::write(&paths.snapshot, b"FFATSNAP\x01\x00\x00\x00damaged").expect("write snapshot");
 
     let source = ReplaySource::from_records(Vec::new(), BATCH_SIZE);
-    let started = Driver::new(source, DriverConfig::default(), &ctx, &config);
+    let started = Driver::new(source, DriverConfig::default(), &ctx, &seeding, &config);
 
     match started {
         Err(StreamError::File(IoError::Snapshot { path, .. })) => assert_eq!(path, paths.snapshot),

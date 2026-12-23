@@ -1,14 +1,13 @@
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// The navbar's four counters. They used to be four independent server
+/// The navbar's three counters. They used to be independent server
 /// functions, each a full table scan issued on every homepage mount —
-/// `COUNT(DISTINCT lineage_id)` on an unindexed column among them. All four
+/// `COUNT(DISTINCT lineage_id)` on an unindexed column among them. All three
 /// now come out of the in-RAM homepage snapshot in a single round-trip.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 pub struct HomeStats {
     pub n_branches: i64,
-    pub n_hypotheses: i64,
     pub n_lineages: i64,
     pub n_archived: i64,
 }
@@ -19,7 +18,6 @@ pub struct HomeStats {
 pub async fn get_stats() -> Result<Option<HomeStats>, ServerFnError> {
     Ok(crate::homepage::snapshot::snapshot().map(|snap| HomeStats {
         n_branches: snap.n_branches,
-        n_hypotheses: snap.n_hypotheses,
         n_lineages: snap.n_lineages,
         n_archived: snap.n_archived,
     }))
@@ -57,10 +55,9 @@ pub fn StatsBanner(refresh_token: Signal<u64>) -> Element {
 
     // One placeholder shape for every not-yet-resolved state, so the navbar
     // does not reflow as the snapshot lands.
-    let (branches, hypotheses, lineages, archived) = match &*stats.read() {
+    let (branches, lineages, archived) = match &*stats.read() {
         Some(Ok(Some(s))) => (
             s.n_branches.to_string(),
-            s.n_hypotheses.to_string(),
             s.n_lineages.to_string(),
             s.n_archived.to_string(),
         ),
@@ -70,19 +67,12 @@ pub fn StatsBanner(refresh_token: Signal<u64>) -> Element {
                 span { class: "text-sm text-error", "{msg}" }
             };
         }
-        _ => (
-            "—".to_string(),
-            "—".to_string(),
-            "—".to_string(),
-            "—".to_string(),
-        ),
+        _ => ("—".to_string(), "—".to_string(), "—".to_string()),
     };
 
     rsx! {
         div { class: "flex items-center gap-4 text-sm whitespace-nowrap overflow-x-auto",
             Stat { label: "Branches", value: branches, value_class: "text-primary" }
-            span { class: "opacity-30", "·" }
-            Stat { label: "Hypotheses", value: hypotheses, value_class: "" }
             span { class: "opacity-30", "·" }
             Stat { label: "Lineages", value: lineages, value_class: "text-secondary" }
             span { class: "opacity-30", "·" }

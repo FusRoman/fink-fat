@@ -18,11 +18,8 @@
 use std::{fs::File, io::BufWriter};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use fink_fat_engine::{
-    engine_config::{EngineConfig, kalman_context::KalmanContext},
-    topocentric_kf::branching::{
-        BranchCollection, BranchCollectionSnapshot, RunId, decode_snapshot, encode_snapshot_into,
-    },
+use fink_fat_engine::tracking::{
+    BranchCollection, BranchCollectionSnapshot, RunId, decode_snapshot, encode_snapshot_into,
 };
 
 use crate::error::{IoError, Result};
@@ -67,23 +64,13 @@ pub fn write(path: &Utf8Path, snapshot: &BranchCollectionSnapshot) -> Result<()>
 /// ([`read`], then [`BranchCollection::from_snapshot`]).
 ///
 /// # Arguments
-/// * `path` – Snapshot file, usually [`EngineConfig::snapshot_path`].
-/// * `kalman_context`, `engine_config` – Live context the branches are
-///   reattached to, the same the caller passes to
-///   [`BranchCollection::advance_one_night`].
+/// * `path` – Snapshot file, usually
+///   [`EngineConfig::snapshot_path`](fink_fat_engine::engine_config::EngineConfig::snapshot_path).
 ///
 /// # Errors
 /// See [`read`]; a missing file is an error.
-pub fn load<'ctx, 'cfg>(
-    path: &Utf8Path,
-    kalman_context: &'ctx KalmanContext,
-    engine_config: &'cfg EngineConfig,
-) -> Result<BranchCollection<'ctx, 'cfg>> {
-    Ok(BranchCollection::from_snapshot(
-        read(path)?,
-        kalman_context,
-        engine_config,
-    ))
+pub fn load(path: &Utf8Path) -> Result<BranchCollection> {
+    BranchCollection::from_snapshot(read(path)?).map_err(IoError::snapshot(path))
 }
 
 /// Like [`read`], but a missing file is `Ok(None)`: a run that has not
@@ -111,15 +98,13 @@ pub fn read_if_exists(path: &Utf8Path) -> Result<Option<BranchCollectionSnapshot
 ///
 /// # Errors
 /// See [`read`], except for a missing file.
-pub fn load_or_empty<'ctx, 'cfg>(
-    path: &Utf8Path,
-    kalman_context: &'ctx KalmanContext,
-    engine_config: &'cfg EngineConfig,
-) -> Result<BranchCollection<'ctx, 'cfg>> {
-    Ok(match read_if_exists(path)? {
-        Some(snapshot) => BranchCollection::from_snapshot(snapshot, kalman_context, engine_config),
-        None => BranchCollection::empty(),
-    })
+pub fn load_or_empty(path: &Utf8Path) -> Result<BranchCollection> {
+    match read_if_exists(path)? {
+        Some(snapshot) => {
+            BranchCollection::from_snapshot(snapshot).map_err(IoError::snapshot(path))
+        }
+        None => Ok(BranchCollection::empty()),
+    }
 }
 
 /// Like [`load_or_empty`], for a process that goes on tracking: the
@@ -127,20 +112,11 @@ pub fn load_or_empty<'ctx, 'cfg>(
 ///
 /// # Arguments
 /// * `path` – Snapshot file; its directory must exist.
-/// * `kalman_context`, `engine_config` – See [`load`].
 ///
 /// # Errors
 /// See [`read_or_start`].
-pub fn load_or_start<'ctx, 'cfg>(
-    path: &Utf8Path,
-    kalman_context: &'ctx KalmanContext,
-    engine_config: &'cfg EngineConfig,
-) -> Result<BranchCollection<'ctx, 'cfg>> {
-    Ok(BranchCollection::from_snapshot(
-        read_or_start(path)?,
-        kalman_context,
-        engine_config,
-    ))
+pub fn load_or_start(path: &Utf8Path) -> Result<BranchCollection> {
+    BranchCollection::from_snapshot(read_or_start(path)?).map_err(IoError::snapshot(path))
 }
 
 /// The snapshot at `path`, sure to carry a [`RunId`].
@@ -182,7 +158,7 @@ pub fn save(path: &Utf8Path, collection: &BranchCollection) -> Result<()> {
 
 /// Fsync the directory holding `path`, making a rename into it durable.
 #[cfg(unix)]
-fn sync_parent_dir(path: &Utf8Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(path: &Utf8Path) -> Result<()> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_str().is_empty() => parent,
         _ => Utf8Path::new("."),
@@ -195,7 +171,7 @@ fn sync_parent_dir(path: &Utf8Path) -> Result<()> {
 /// Directories cannot be opened for fsync outside Unix; the rename is still
 /// atomic, only its durability across a power loss is not guaranteed.
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Utf8Path) -> Result<()> {
+pub(crate) fn sync_parent_dir(_path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
@@ -203,9 +179,7 @@ fn sync_parent_dir(_path: &Utf8Path) -> Result<()> {
 mod tests {
     use std::collections::HashSet;
 
-    use fink_fat_engine::topocentric_kf::branching::{
-        IdCounters, SNAPSHOT_FILENAME, SNAPSHOT_MAGIC,
-    };
+    use fink_fat_engine::tracking::{IdCounters, SNAPSHOT_FILENAME, SNAPSHOT_MAGIC};
     use tempfile::TempDir;
 
     use super::*;
@@ -229,6 +203,7 @@ mod tests {
             trashed: Vec::new(),
             pending_command_outcomes: Vec::new(),
             pending_night_reports: Vec::new(),
+            seeding: Default::default(),
         }
     }
 
@@ -242,6 +217,7 @@ mod tests {
         assert_eq!(a.ids, b.ids);
         assert_eq!(a.last_closed_night_id, b.last_closed_night_id);
         assert_eq!(a.run_id, b.run_id);
+        assert_eq!(a.seeding, b.seeding);
     }
 
     #[test]

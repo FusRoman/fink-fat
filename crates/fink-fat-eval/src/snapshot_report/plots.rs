@@ -10,19 +10,6 @@ use crate::snapshot_report::efficacy::ReconstructionOutcome;
 use crate::snapshot_report::{efficacy::ReconstructionEfficacy, stats::SnapshotStats};
 use crate::tracking_report::plots::{plot_bar_chart, plot_histogram, plot_signed_histogram};
 
-/// Histogram of hypotheses-per-branch across the snapshot.
-pub fn plot_hypotheses_per_branch_histogram(
-    stats: &SnapshotStats,
-    output_path: &Utf8Path,
-) -> Result<()> {
-    plot_histogram(
-        &stats.hypotheses_per_branch_samples,
-        "Hypotheses per branch (snapshot)",
-        "Hypotheses in branch",
-        output_path,
-    )
-}
-
 /// Histogram of observations-per-branch (track length) across the snapshot.
 pub fn plot_track_length_histogram(stats: &SnapshotStats, output_path: &Utf8Path) -> Result<()> {
     plot_histogram(
@@ -35,7 +22,7 @@ pub fn plot_track_length_histogram(stats: &SnapshotStats, output_path: &Utf8Path
 
 /// Histogram of each lineage's best `cumulative_llr` across the snapshot —
 /// the same per-lineage aggregate
-/// `purge_stale_lineages`/`stale_llr_floor` gate on, so this is the
+/// `purge_one_lineage`/`stale_llr_floor` gate on, so this is the
 /// distribution to look at when calibrating that config value against a
 /// real run.
 pub fn plot_cumulative_llr_per_lineage_histogram(

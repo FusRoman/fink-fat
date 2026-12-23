@@ -190,7 +190,7 @@ impl SeedStrategy {
 }
 
 /// All tunable parameters of an Outfit orbit fit, flattened out of
-/// `outfit::IODParams` / `outfit::DifferentialCorrectionConfig` /
+/// `outfit::GaussParams` / `outfit::DifferentialCorrectionConfig` /
 /// `ObsErrorModel` / `PropagatorKind` into one plain, serializable struct the
 /// form can bind to and the server can convert back into the crate's own
 /// types. The IOD/Gauss fields only take effect when `seed_strategy` is
@@ -379,19 +379,17 @@ pub(crate) fn build_dc_config(params: &OrbitFitParams) -> outfit::DifferentialCo
         orbital_limits: EquinoctialLimits::default(),
         free_elements: [true; 6],
         propagator,
+        // Levenberg–Marquardt fallback and step control: Outfit's defaults.
+        ..outfit::DifferentialCorrectionConfig::default()
     }
 }
 
-/// Builds the `outfit` IOD (Gauss) parameters from the form's flattened
+/// Builds the `outfit` Gauss IOD method from the form's flattened
 /// `OrbitFitParams`. Only consulted when the fit runs seedless
 /// (`SeedStrategy::SeedlessGaussIod`, always the case for the bulk fit).
 #[cfg(feature = "server")]
-pub(crate) fn build_iod_params(
-    params: &OrbitFitParams,
-) -> Result<outfit::initial_orbit_determination::IODParams, String> {
-    use outfit::initial_orbit_determination::IODParams;
-
-    IODParams::builder()
+pub(crate) fn build_gauss(params: &OrbitFitParams) -> Result<outfit::Gauss, String> {
+    outfit::Gauss::builder()
         .n_noise_realizations(params.n_noise_realizations)
         .noise_scale(params.noise_scale)
         .extf(params.extf)

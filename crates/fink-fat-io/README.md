@@ -90,7 +90,7 @@ deal with the network or a global subscriber have their own error:
 
 - `config::load_engine_config(path)` reads the file, then passes the
   `FINK_FAT__*` variables of the process to the engine, which merges them
-  over the YAML (`FINK_FAT__PAIRS__MAX_DT=0.05`, names case-insensitive).
+  over the YAML (`FINK_FAT__LINEAGE_FILTER__GATE_CHI2=50`, names case-insensitive).
 - Other variables are not passed. A `FINK_FAT__*` variable whose value is
   not valid Unicode is an error.
 

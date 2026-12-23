@@ -8,7 +8,7 @@
 
 use fink_fat_engine::{
     engine_config::kalman_context::{KalmanContext, KalmanContextConfig},
-    topocentric_kf::observer_state::EphemState,
+    ephemeris::EphemState,
 };
 use outfit::{JPLEphem, OutfitError};
 use thiserror::Error;

@@ -1,5 +1,5 @@
 //! Integration test for LLR-gated stale-lineage pruning
-//! ([`purge_stale_lineages`]). Drives the real engine library
+//! ([`purge_one_lineage`]). Drives the real engine library
 //! ([`BranchCollection::advance_one_night`]) over a slice of the `tests/data`
 //! fixture three ways — pruning disabled, mild (safe) pruning, and aggressive
 //! pruning — and asserts the two behaviours that matter:
@@ -13,7 +13,7 @@
 //!
 //! The fine-grained NaN/-inf/boundary decision logic is covered exhaustively
 //! by the unit + property tests on `stale_reason` in
-//! `crates/fink-fat-engine/src/topocentric_kf/branching/pruning.rs`.
+//! `crates/fink-fat-engine/src/tracking/pruning.rs`.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 
 use fink_fat_engine::{
     engine_config::EngineConfig, engine_config::kalman_context::KalmanContext,
-    topocentric_kf::branching::BranchCollection,
+    tracking::BranchCollection,
 };
-use fink_fat_eval::{cli::load_data, seed_bank_report::ground_truth::ObsTrajLookup};
+use fink_fat_eval::{cli::load_data, obs_truth::ObsTrajLookup};
 use photom::{
     NightId, TrajId, observation_dataset::ObsDataset, observation_dataset::observation::Observation,
 };
@@ -32,6 +32,12 @@ use tempfile::TempDir;
 
 const CONFIG_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/config.yaml");
 const DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+/// Fixture nights skipped before the run. A lineage starts from a chain of
+/// three nights with a tracklet (two detections at least `min_span` apart),
+/// and the fixture's first nights are too sparse for that: no object of its
+/// first 20 nights can be reconstructed at [`SOLID_RECALL`]. From the 41st
+/// night (night id 3090), 17 objects of 20 can.
+const FIRST_NIGHT: usize = 40;
 /// Nights to run — enough to build up lineages (and let some coast) without
 /// paying for the whole 177-night fixture on every `cargo test`.
 const N_NIGHTS: usize = 20;
@@ -118,6 +124,7 @@ fn run_and_summarize(
     ground_truth: &ObsTrajLookup,
     night_ids: &[NightId],
 ) -> RunSummary {
+    let seeding = fink_fat_io::seeding::context(&config.seeding).expect("seeding context");
     let mut collection = BranchCollection::empty();
     for (step, night_id) in night_ids.iter().enumerate() {
         let night_obs: Vec<&Observation> = obs_dataset
@@ -126,7 +133,15 @@ fn run_and_summarize(
             .flatten()
             .collect();
         collection = collection
-            .advance_one_night(&night_obs, obs_dataset, config, ctx, step, Some(*night_id))
+            .advance_one_night(
+                &night_obs,
+                obs_dataset,
+                config,
+                ctx,
+                &seeding,
+                step,
+                Some(*night_id),
+            )
             .expect("advance_one_night should not fail on the fixture");
     }
 
@@ -180,7 +195,11 @@ fn init_test_logging() {
 #[test]
 fn stale_pruning_preserves_real_objects_and_removes_lineages() {
     init_test_logging();
-    let paths: Vec<PathBuf> = sorted_night_paths().into_iter().take(N_NIGHTS).collect();
+    let paths: Vec<PathBuf> = sorted_night_paths()
+        .into_iter()
+        .skip(FIRST_NIGHT)
+        .take(N_NIGHTS)
+        .collect();
     assert!(!paths.is_empty(), "tests/data must contain night fixtures");
 
     let tmp = TempDir::new().expect("tempdir");

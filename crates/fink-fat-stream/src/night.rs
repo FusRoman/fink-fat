@@ -51,10 +51,11 @@
 
 use fink_fat_engine::{
     engine_config::{EngineConfig, kalman_context::KalmanContext},
-    spacetime_bucket::healpix_binner::HealpixBinner,
-    topocentric_kf::branching::{
-        AdminCommand, AppliedCommand, BranchCollection, NightRefused, NightSession, VisitOutcome,
-        visit::Visit,
+    seeding::SeedingContext,
+    sky_index::healpix_binner::HealpixBinner,
+    tracking::{
+        AdminCommand, AppliedCommand, BranchCollection, NightRefused, NightSession, SiteEphemeris,
+        VisitOutcome, VisitSettings, visit::Visit,
     },
 };
 use photom::{
@@ -71,22 +72,25 @@ use crate::error::{Result, StreamError};
 /// An open night: the engine's [`NightSession`] plus the night's dataset
 /// (see the [module doc](self)).
 ///
-/// `'ctx` / `'cfg` are the lifetimes of the [`KalmanContext`] and
-/// [`EngineConfig`] the branches borrow; they outlive the night and are
+/// `'ctx` / `'cfg` are the lifetimes of the [`KalmanContext`] (and of the
+/// [`SeedingContext`]) and of the [`EngineConfig`] the branches borrow; they outlive the night and are
 /// handed back with the collection at [`Self::close`].
 pub struct LiveNight<'ctx, 'cfg> {
     /// The night being advanced (MJD of its `dayObs`).
     night_id: NightId,
     /// The engine's in-flight state of the night (owns the branches).
-    session: NightSession<'ctx, 'cfg>,
+    session: NightSession,
     /// Every observation of the night so far: visits and leftovers.
     dataset: ObsDataset,
     /// Engine context: observer ephemerides, Kalman parameters.
     kalman_context: &'ctx KalmanContext,
+    /// Seeding context: configuration, link prior and error model of the
+    /// discovery of new lineages.
+    seeding_context: &'ctx SeedingContext,
     /// Engine configuration: advance / pruning / discovery parameters.
     engine_config: &'cfg EngineConfig,
     /// HEALPix binner at the configured depth, built once per night and
-    /// shared by every visit and by discovery.
+    /// shared by every visit.
     spatial_binner: HealpixBinner,
     /// Observations added through [`Self::add_leftovers`].
     n_leftovers: usize,
@@ -108,20 +112,21 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// * `error_model` – Astrometric error model of the night's dataset,
     ///   needed to resolve MPC-coded observers (see the
     ///   [module doc](self#a-dataset-per-night)).
-    /// * `kalman_context`, `engine_config` – Engine context, borrowed for
-    ///   the whole night.
+    /// * `kalman_context`, `seeding_context`, `engine_config` – Engine
+    ///   context, borrowed for the whole night.
     ///
     /// # Errors
     /// [`NightRefused`] when `night_id` is not after the collection's last
     /// closed night (it would be advanced twice); it carries the untouched
     /// collection back so the caller keeps its state.
     pub fn begin(
-        collection: BranchCollection<'ctx, 'cfg>,
+        collection: BranchCollection,
         night_id: NightId,
         error_model: ObsErrorModel,
         kalman_context: &'ctx KalmanContext,
+        seeding_context: &'ctx SeedingContext,
         engine_config: &'cfg EngineConfig,
-    ) -> std::result::Result<Self, NightRefused<'ctx, 'cfg>> {
+    ) -> std::result::Result<Self, NightRefused> {
         let current_step = collection.current_step;
         let session = NightSession::begin(collection, Some(night_id), current_step)?;
         Ok(Self {
@@ -129,6 +134,7 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
             session,
             dataset: ObsDataset::empty().with_error_model(error_model),
             kalman_context,
+            seeding_context,
             engine_config,
             spatial_binner: HealpixBinner::new(engine_config.healpix_depth),
             n_leftovers: 0,
@@ -181,7 +187,7 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// 2. Build the engine's [`Visit`] over the freshly inserted
     ///    observations: its epoch and representative observation are the
     ///    *earliest* observation's, which is what the batch grouping
-    ///    ([`group_observations_into_visits`](fink_fat_engine::topocentric_kf::branching::visit::group_observations_into_visits))
+    ///    ([`group_observations_into_visits`](fink_fat_engine::tracking::visit::group_observations_into_visits))
     ///    picks after sorting by epoch. All alerts of a Rubin visit share one
     ///    mid-point, so in practice any of them gives the same epoch.
     /// 3. [`NightSession::advance_visit`]: every lineage near the visit is
@@ -221,8 +227,8 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
         else {
             return Ok(VisitOutcome {
                 observer_resolved: true,
-                n_lineages_gated: 0,
-                n_branches: self.session.branches().len(),
+                n_branches: self.session.n_branches(),
+                ..VisitOutcome::default()
             });
         };
         let visit = Visit {
@@ -235,9 +241,8 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
         // session can be borrowed mutably while the visit borrows the dataset.
         Ok(self.session.advance_visit(
             &visit,
-            &self.dataset,
-            self.kalman_context,
-            &self.engine_config.advance_params,
+            &SiteEphemeris::new(&self.dataset, self.kalman_context),
+            VisitSettings::new(self.kalman_context, self.engine_config),
             &self.spatial_binner,
         ))
     }
@@ -270,11 +275,13 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     /// 1. N-scan pruning and stale-lineage purge (stale lineages with enough
     ///    evidence become archived trajectories);
     /// 2. discovery: observations no surviving branch claimed tonight are
-    ///    linked into tracklets and seed new lineages.
+    ///    linked into tracklets, searched against the seeds of the previous
+    ///    nights, and the chains completed tonight with a good orbit seed
+    ///    new lineages ([`fink_fat_engine::seeding`]).
     ///
-    /// Discovery does not depend on that order (its tracklet sweep sorts by
-    /// `(epoch, id)`), so the result is the batch pipeline's whatever order
-    /// the alerts arrived in.
+    /// Discovery does not depend on that order (the intra-night sweep sorts
+    /// by `(epoch, id)`), so the result is the batch pipeline's whatever
+    /// order the alerts arrived in.
     ///
     /// # Returns
     /// The collection for the next night (`current_step + 1`, this night as
@@ -284,14 +291,13 @@ impl<'ctx, 'cfg> LiveNight<'ctx, 'cfg> {
     ///
     /// # Errors
     /// The engine's discovery error.
-    pub fn close(self) -> Result<BranchCollection<'ctx, 'cfg>> {
+    pub fn close(self) -> Result<BranchCollection> {
         let night_obs: Vec<&Observation> = self.dataset.iter_observations().collect();
         Ok(self.session.close(
             &night_obs,
-            &self.dataset,
             self.kalman_context,
+            self.seeding_context,
             self.engine_config,
-            &self.spatial_binner,
         )?)
     }
 

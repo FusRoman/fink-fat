@@ -1,6 +1,6 @@
 //! Dynamical-family classification of an orbit, stored in the
 //! `dynamic_family` / `semi_major_axis` / `eccentricity` columns of
-//! `kf_state`, `branch_best_state` and `archived_trajectories`.
+//! `kf_state` and `archived_trajectories`.
 //!
 //! Pure functions only: [`DynamicalFamily::classify`] from `(a, e)`, and
 //! [`classify_from_attributable_state`] from a topocentric attributable
@@ -10,7 +10,7 @@
 use nalgebra::{Vector3, Vector6};
 use outfit::OrbitalElements;
 
-use fink_fat_engine::topocentric_kf::conversion::attributable_to_cartesian;
+use fink_fat_engine::kalman::attributable::attributable_to_cartesian;
 
 /// Dynamical family of an asteroid, classified from its (semi-major axis,
 /// eccentricity) based on the IMCCE SSP population table:

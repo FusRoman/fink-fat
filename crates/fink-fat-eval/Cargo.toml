@@ -16,24 +16,26 @@ indicatif = { workspace = true }
 clap = { workspace = true }
 fink-fat-engine = { workspace = true }
 fink-fat-io = { workspace = true }
+fink-fat-orbit = { workspace = true }
+fink-fat-stream = { workspace = true }
 camino = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
 ahash = { workspace = true }
 serde = { workspace = true }
-photom = { workspace = true, features = ["polars"] }
+photom = { workspace = true, features = ["polars", "lsst_alert"] }
 outfit = { workspace = true }
 polars = { workspace = true }
 nalgebra = {workspace = true }
 rayon = { workspace = true }
+thiserror = { workspace = true }
 
 anyhow = "1.0.102"
 plotters = "0.3.7"
 serde_json = "1.0.150"
 hifitime = "4.3.0"
 
-rand = "0.8"
 num-traits = "0.2.19"
 
 [dev-dependencies]

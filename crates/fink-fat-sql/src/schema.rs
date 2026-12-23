@@ -377,7 +377,7 @@ pub fn restore_observations_indexes(
 /// A fresh or `TRUNCATE`d table has no statistics, and autovacuum may take a
 /// long time to get back to the largest ones (`kf_state` stayed at
 /// `reltuples = -1` well after a convert): until then the planner works
-/// blind, and the explorer's hypothesis count (read from `reltuples`) is
+/// blind, and the explorer's row estimates (read from `reltuples`) are
 /// missing. `ANALYZE` only samples each table, so this costs seconds even on
 /// `kf_state`, and it can run inside the load transaction.
 ///
@@ -389,9 +389,7 @@ pub fn restore_observations_indexes(
 ///
 /// Any statement failing, as a [`postgres::Error`].
 pub fn analyze_trajectory_tables(transaction: &mut Transaction<'_>) -> Result<(), postgres::Error> {
-    transaction.batch_execute(
-        "ANALYZE branches, kf_bank, branch_observations, hypotheses, kf_state, branch_best_state;",
-    )
+    transaction.batch_execute("ANALYZE branches, branch_observations, kf_state;")
 }
 
 /// Refreshes the planner statistics of `observations` and

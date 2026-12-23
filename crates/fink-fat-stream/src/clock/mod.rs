@@ -2,7 +2,7 @@
 //!
 //! Closing a night runs N-scan pruning, the stale purge and the discovery of
 //! new lineages from the night's leftover alerts (see
-//! [`NightSession::close`](fink_fat_engine::topocentric_kf::branching::NightSession::close)),
+//! [`NightSession::close`](fink_fat_engine::tracking::NightSession::close)),
 //! so it must happen once, after the night's last alert, and never on a mere
 //! pause. Three triggers close the night:
 //!

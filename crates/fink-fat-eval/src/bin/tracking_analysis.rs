@@ -1,11 +1,8 @@
 //! Dataset-wide evaluation of night-after-night multi-hypothesis tracking.
 //!
-//! Unlike [`fink_fat_eval::seed_bank_report`] (see `bin/seed_to_bank_analysis.rs`),
-//! which re-seeds from an empty [`BranchCollection`] every night to isolate
-//! the seeding step, this binary actually **advances** a `BranchCollection`
-//! night after night (`collection = collection.advance_one_night(...)`),
-//! evaluating the full branching/pruning/LLR/Kalman pipeline over the
-//! duration of a run — see [`fink_fat_eval::tracking_report`] for the
+//! This binary **advances** a [`BranchCollection`] night after night
+//! (`collection = collection.advance_one_night(...)`), evaluating the full
+//! seeding/branching/pruning/LLR/Kalman pipeline over the duration of a run — see [`fink_fat_eval::tracking_report`] for the
 //! statistics themselves.
 
 use std::time::Instant;
@@ -16,20 +13,17 @@ use camino::{Utf8Path, Utf8PathBuf};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use fink_fat_engine::{
-    spacetime_bucket::healpix_binner::HealpixBinner, topocentric_kf::branching::BranchCollection,
-};
+use fink_fat_engine::{sky_index::healpix_binner::HealpixBinner, tracking::BranchCollection};
 use fink_fat_eval::{
-    cli::{Cli, load_data},
-    seed_bank_report::ground_truth::ObsTrajLookup,
+    cli::{Cli, EvalInputs},
+    obs_truth::ObsTrajLookup,
     snapshot_report::{
         efficacy::{
             ReconstructionEfficacy, all_reconstructions, build_gold_tracker_for_processed_nights,
-            compute_reconstruction_efficacy, compute_reconstruction_efficacy_for,
-            determine_last_processed_night,
+            compute_reconstruction_efficacy, determine_last_processed_night,
         },
         plots::{
-            plot_cumulative_llr_per_lineage_histogram, plot_hypotheses_per_branch_histogram,
+            plot_cumulative_llr_per_lineage_histogram,
             plot_observations_per_night as plot_snapshot_observations_per_night,
             plot_reconstruction_coverage_histogram, plot_reconstruction_outcome_breakdown,
             plot_track_length_histogram,
@@ -37,12 +31,9 @@ use fink_fat_eval::{
         stats::{SnapshotStats, build_obs_to_night_map, compute_snapshot_stats},
     },
     tracking_report::{
-        bank_population::BankPopulationStats,
         contamination_origin::ContaminationOriginStats,
         gold_trajectory::GoldTrajectoryTracker,
         lineage_lifecycle::LineageTracker,
-        merge_apply::{apply_merge, print_merge_application},
-        merge_shadow::print_merge_shadow_study,
         night_stats::compute_night_tracking_stats,
         object_outcome::{ObjectOutcome, ObjectOutcomeTracker},
         plots::{
@@ -79,14 +70,13 @@ struct TrackingAnalysisCli {
     /// written by the real `fink-fat` engine binary under its
     /// `storage_path`) and report statistics/plots about that single
     /// point-in-time state, instead of re-running the night-by-night
-    /// simulation. The path is resolved automatically from `--config`'s
-    /// `storage_path` — pass this flag with no value to use it.
+    /// simulation. The path is resolved automatically from the engine
+    /// configuration's `storage_path` — pass this flag with no value to use
+    /// it.
     #[arg(long, conflicts_with = "from_json")]
     from_snapshot: bool,
 
-    /// List every night id and its observation count, then exit. Only
-    /// needs --alerts (--config is still required by --alerts's shared CLI
-    /// struct, but is unused in this mode).
+    /// List every night id and its observation count, then exit.
     #[arg(long)]
     list_nights: bool,
 
@@ -147,7 +137,10 @@ fn main() -> Result<()> {
         return run_snapshot_analysis(&cli);
     }
 
-    let obs_dataset = load_data(&cli.common.alerts, None);
+    let EvalInputs {
+        engine_config,
+        dataset: obs_dataset,
+    } = cli.common.load_inputs()?;
 
     if cli.list_nights {
         let mut night_ids: Vec<NightId> = obs_dataset
@@ -170,9 +163,9 @@ fn main() -> Result<()> {
         bail!("--n-nights requires --start-night");
     }
 
-    let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
     let kalman_ctx =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
+    let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
     let spatial_binner = HealpixBinner::new(engine_config.healpix_depth);
 
     let ground_truth = ObsTrajLookup::build(&obs_dataset);
@@ -201,9 +194,6 @@ fn main() -> Result<()> {
     let mut collection = BranchCollection::empty();
     let mut gold_tracker = GoldTrajectoryTracker::new();
     let mut lineage_tracker = LineageTracker::new();
-    // Sampled from the propagation `compute_night_tracking_stats` already does,
-    // so it costs nothing beyond the accumulator itself.
-    let mut bank_population = BankPopulationStats::default();
     let mut contamination_origin = ContaminationOriginStats::default();
     let mut object_outcome_tracker = ObjectOutcomeTracker::new();
     let mut gate_selectivity =
@@ -234,6 +224,7 @@ fn main() -> Result<()> {
             &obs_dataset,
             &engine_config,
             &kalman_ctx,
+            &seeding_context,
             step,
             Some(night_id),
         )?;
@@ -255,7 +246,6 @@ fn main() -> Result<()> {
             &spatial_binner,
             elapsed_ms,
             cli.completeness_coverage_threshold,
-            &mut bank_population,
             &mut contamination_origin,
         );
 
@@ -322,9 +312,6 @@ fn main() -> Result<()> {
         collection.current_step,
     );
 
-    // Settles whether hypothesis banks are over-retaining, and whether that is
-    // what keeps old lineages' gates wide enough to admit other objects.
-    bank_population.print_summary();
     // Says whether the contamination chantier is seeding or association — the
     // two point at unrelated subsystems.
     contamination_origin.print_summary();
@@ -341,44 +328,6 @@ fn main() -> Result<()> {
             night_ids.last().copied(),
         );
         efficacy.print_summary();
-
-        // Scores the (currently unwired) linkage criteria against ground
-        // truth — the gate that decides whether fragment merging can be
-        // enabled at all. Measurement only: nothing is merged here.
-        print_merge_shadow_study(
-            &collection,
-            &obs_dataset,
-            &kalman_ctx,
-            &ground_truth,
-            &traj_population,
-        );
-
-        // Then run the engine's own linkage with the retained parameters and
-        // score the result. Printing the efficacy report a second time, over
-        // merged reconstructions and through identical code, is the least
-        // ambiguous verification available: the delta reads line by line and
-        // nothing is hidden if merging turns out to hurt.
-        let application = apply_merge(
-            &collection,
-            &obs_dataset,
-            &kalman_ctx,
-            &engine_config.merge_params,
-        );
-        print_merge_application(
-            &application,
-            &ground_truth,
-            all_reconstructions(&collection).len(),
-        );
-
-        println!("\n--- Reconstruction efficacy AFTER fragment linkage ---");
-        compute_reconstruction_efficacy_for(
-            &application.as_slices(),
-            &ground_truth,
-            &gold_tracker,
-            &traj_population,
-            night_ids.last().copied(),
-        )
-        .print_summary();
     }
 
     let never_touched_ids: Vec<photom::TrajId> = outcomes
@@ -392,9 +341,8 @@ fn main() -> Result<()> {
         &ground_truth,
         &gold_tracker,
         &night_ids,
-        &engine_config.pairs,
+        seeding_context.intra_night(),
         &consumed_then_pruned_ids,
-        &spatial_binner,
     );
     print_gate_diagnosis_summary(&gate_records, never_touched_ids.len());
 
@@ -442,18 +390,17 @@ fn print_object_outcome_summary(
     println!();
 }
 
-/// Print why the `NeverTouched` trackable objects' same-night pairwise gate
-/// rejected every candidate pair — see
-/// `fink_fat_eval::tracking_report::seeding_gate_diagnosis` for what each
-/// cause means and its limitations (only the object's first two same-night
-/// observations are checked, matching the real linker's "no fit yet" path).
+/// Print why the `NeverTouched` trackable objects never seeded a lineage —
+/// see `fink_fat_eval::tracking_report::seeding_gate_diagnosis` for what
+/// each cause means and its limitations (only the object's first two
+/// same-night observations are checked against the gates).
 fn print_gate_diagnosis_summary(
     records: &[fink_fat_eval::tracking_report::seeding_gate_diagnosis::GateDiagnosisRecord],
     n_never_touched: usize,
 ) {
     println!(
         "Never-touched seeding gate diagnosis ({}/{n_never_touched} objects analyzed; \
-         counts are not mutually exclusive):",
+         causes are mutually exclusive):",
         records.len()
     );
     for (label, count) in count_by_failure(records) {
@@ -491,18 +438,18 @@ fn write_object_outcome_plots(
 }
 
 /// `--from-snapshot` entry point: load the `.rkyv` `BranchCollection`
-/// snapshot the real `fink-fat` engine binary wrote under `--config`'s
+/// snapshot the real `fink-fat` engine binary wrote under the engine
+/// configuration's
 /// `storage_path`, and report structural stats plus (if the alerts file
 /// carries ground truth) a reconstruction-efficacy breakdown — a
 /// point-in-time audit of a real run, without re-running the simulation.
 fn run_snapshot_analysis(cli: &TrackingAnalysisCli) -> Result<()> {
-    let obs_dataset = load_data(&cli.common.alerts, None);
-    let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
-    let kalman_ctx =
-        fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
-
+    let EvalInputs {
+        engine_config,
+        dataset: obs_dataset,
+    } = cli.common.load_inputs()?;
     let snapshot_path = engine_config.snapshot_path();
-    let mut collection = snapshot::load(&snapshot_path, &kalman_ctx, &engine_config)?;
+    let mut collection = snapshot::load(&snapshot_path)?;
     println!("Loaded snapshot from {snapshot_path}");
 
     // Archived trajectories no longer live in the snapshot (see
@@ -581,17 +528,15 @@ fn write_snapshot_plots(
     efficacy: Option<&ReconstructionEfficacy>,
     output_dir: &Utf8Path,
 ) -> Result<()> {
-    let hyp_path = output_dir.join("hypotheses_per_branch_histogram.png");
     let len_path = output_dir.join("track_length_per_branch_histogram.png");
     let llr_path = output_dir.join("cumulative_llr_per_lineage_histogram.png");
     let night_path = output_dir.join("observations_per_night.png");
-    plot_hypotheses_per_branch_histogram(stats, &hyp_path)?;
     plot_track_length_histogram(stats, &len_path)?;
     plot_cumulative_llr_per_lineage_histogram(stats, &llr_path)?;
     plot_snapshot_observations_per_night(stats, &night_path)?;
 
     println!("Plots written to:");
-    for p in [&hyp_path, &len_path, &llr_path, &night_path] {
+    for p in [&len_path, &llr_path, &night_path] {
         println!("  {p}");
     }
 

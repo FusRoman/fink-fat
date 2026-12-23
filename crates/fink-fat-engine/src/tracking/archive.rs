@@ -1,0 +1,103 @@
+//! Closed trajectories: the reconstructions of lineages that stopped being
+//! propagated but whose association history is still a result.
+//!
+//! # Why this exists
+//!
+//! Until this module, the engine's only output was its set of *live*
+//! branches. [`purge_one_lineage`](super::pruning::purge_one_lineage)
+//! therefore did two things at once: it stopped propagating a stale lineage
+//! (the point — a coasting zombie keeps widening its error box, mis-associating,
+//! and paying a Kalman propagation every visit) **and** it
+//! destroyed that lineage's accumulated `track_ids`, which is the
+//! reconstruction itself.
+//!
+//! Measured on a 200-night ZTF-cadence run, enabling the purge moved 37 561
+//! trajectories from "reconstructed" to "not reconstructed at all" while
+//! genuinely removing ~52 000 contaminated ones — a real gain paid for with a
+//! loss that was never necessary. The two effects are separable: a lineage can
+//! stop being propagated *and* keep its result.
+//!
+//! [`ArchivedTrajectory`] is that result. It is deliberately **not** a
+//! [`Branch`](super::Branch), which keeps a live filter borrowing the
+//! Kalman context. What downstream consumers actually read off a finished
+//! trajectory is its observation list, so that — plus its last filter
+//! state and enough provenance to rank, group and audit it — is all this
+//! keeps.
+
+use photom::observation_dataset::ObsId;
+
+use crate::kalman::KalmanFilterSnapshot;
+use crate::tracking::branch_id::BranchId;
+
+/// Filename (sibling of [`super::SNAPSHOT_FILENAME`] under `storage_path`) of
+/// the append-only log of archived trajectories: a
+/// [`framed_log`](crate::framed_log) with one `Vec<ArchivedTrajectory>` frame
+/// per night that archived something. Read and appended by
+/// `fink_fat_io::archive`.
+pub const ARCHIVE_LOG_FILENAME: &str = "archived_trajectories.rkyvlog";
+
+/// A lineage's final reconstruction, retained after the lineage itself
+/// stopped being propagated.
+///
+/// Cheap by construction (a `Vec<ObsId>` plus scalars — roughly 400 bytes for
+/// a typical arc, so a full survey run's archive is measured in megabytes,
+/// not gigabytes), and `rkyv`-serializable so it survives the snapshot
+/// round-trip alongside the live branches.
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct ArchivedTrajectory {
+    /// Stable, human-readable identifier of the branch this was archived
+    /// from — see
+    /// [`branch_designation`](super::branch_id::branch_designation). Suitable
+    /// as a `trajectory_id` when persisting `(trajectory_id, observation_id)`
+    /// rows.
+    pub designation: BranchId,
+    /// Lineage this reconstruction belonged to, for grouping an archived arc
+    /// with whatever else came out of the same seed.
+    pub lineage_id: u64,
+    /// The reconstruction: every observation the lineage associated, in
+    /// chronological order. Always non-empty — a lineage carries at least its
+    /// founding pair.
+    pub track_ids: Vec<ObsId>,
+    /// Score at the moment of archiving, on the same scale as
+    /// [`Branch::cumulative_llr`](super::Branch::cumulative_llr).
+    pub cumulative_llr: f64,
+    /// How many *real* (non-null) observations the arc consumed — the
+    /// evidence volume behind `cumulative_llr`, and the credibility gate used
+    /// when deciding whether an arc was worth archiving at all.
+    pub n_real_updates: usize,
+    /// Night index of the last real update, i.e. where the arc actually ends
+    /// (as opposed to `archived_at_step`, which is when we noticed).
+    pub last_real_update_step: usize,
+    /// Night index at which the lineage was archived — always
+    /// `>= last_real_update_step` by at least the staleness budget.
+    pub archived_at_step: usize,
+    /// The lineage filter's Kalman state at the moment of archiving.
+    ///
+    /// That one state (~530 B) is enough to make a closed arc
+    /// *propagatable* —
+    /// [`KalmanFilter::from_snapshot`](crate::kalman::KalmanFilter::from_snapshot)
+    /// rebuilds the filter, after which
+    /// [`KalmanFilter::predict`](crate::kalman::KalmanFilter::predict)
+    /// and [`sky_covariance`](crate::kalman::KalmanFilter::sky_covariance)
+    /// answer "could this arc explain those observations?".
+    ///
+    /// Without it an archived arc is a bare list of `ObsId`s: it cannot be
+    /// propagated, and `last_real_update_step` is a *night index*, not even
+    /// an epoch. This field is what would let a later linkage reconnect the
+    /// fragments of one object's arc.
+    pub map_state: KalmanFilterSnapshot,
+    /// Running absolute-magnitude (`H`) estimate carried over from the filter,
+    /// `None` if the lineage never consumed a real observation.
+    ///
+    /// `H` is the object's *intrinsic* brightness, unlike apparent magnitude
+    /// which varies with heliocentric distance and topocentric range, so it
+    /// is the invariant two arcs of the same object must agree on. It includes
+    /// the H-G phase correction when `LineageFilterConfig::slope_parameter_g` is set
+    /// (the default; see
+    /// [`implied_absolute_magnitude`](crate::tracking::photometry::implied_absolute_magnitude)).
+    /// Comparisons across arcs still carry a systematic offset driven by the
+    /// error on `ρ` and by the lightcurve amplitude.
+    pub absolute_magnitude_estimate: Option<f64>,
+    /// How many observations were folded into `absolute_magnitude_estimate`.
+    pub absolute_magnitude_sample_count: u32,
+}

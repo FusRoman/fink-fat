@@ -24,11 +24,8 @@ Every table is created and evolved by the versioned migrations of
 | --- | --- | --- | --- |
 | `observations` | engine | LOGGED | One row per alert: `id` (the source: ZTF `candid` / LSST `diaSourceId`, the processing key), `night_id`, `object_id` (the object Fink indexes it by: ZTF `objectId` / LSST `diaObjectId`), `survey` (`ZTF` / `LSST`), `ra`/`dec` and their errors, `magnitude`/`mag_err`, `filter`, `mjd_tt`, `mpc_code_obs`. |
 | `branches` | engine | LOGGED | One row per live or trashed branch (candidate track of a lineage), with its score and precomputed arc / night statistics. |
-| `kf_bank` | engine | LOGGED | Per-branch Kalman bank summary (steps, absolute magnitude). |
 | `branch_observations` | engine | LOGGED | Branch ↔ observation join, in track order. |
-| `hypotheses` | engine | LOGGED | The (ρ, ρ̇) hypotheses of each branch's Gaussian mixture. |
-| `kf_state` | engine | LOGGED | Kalman state of each hypothesis, with its dynamical family. |
-| `branch_best_state` | engine | LOGGED | Denormalized best-hypothesis state per branch, for the explorer homepage. |
+| `kf_state` | engine | LOGGED | One row per branch: the Kalman state of its filter, its update count and absolute-magnitude estimate, and its dynamical family. |
 | `archived_trajectories` | engine | LOGGED | Closed trajectories and their final state. |
 | `fink_fat_sync_state` | engine | LOGGED | Record of the last write of the trajectory tables (nightly sync or `convert`): night, generation, tracking run and its id counters, pending requests, counts. |
 | `lineage_status` | engine | LOGGED | One row per lineage of the trajectory tables: its class (`seed`, `young`, `protected`) and whether it is tracked or in the trash (see [Lineage lifecycle](#lineage-lifecycle)). |
@@ -40,7 +37,7 @@ Every table is created and evolved by the versioned migrations of
 | `skybot_bulk_jobs`, `skybot_obs_status` | explorer | LOGGED | Skybot cross-match jobs and per-observation results. |
 | `mpc_submissions` | `fink-fat submit` | LOGGED | MPC submission attempts and their verdicts. |
 
-The engine tables are joined by foreign keys (`branch_id`, `hypothesis_id`,
+The engine tables are joined by foreign keys (`branch_id`,
 `obs_id → observations.id`). The explorer and submit tables refer to them by
 value only (`branch_id`, `lineage_designation`, `obs_id`), with no foreign key.
 A foreign key there would wipe or block their history whenever the engine
@@ -65,7 +62,7 @@ documented by a `COMMENT ON COLUMN` in that same migration.
 | Path | Role |
 | --- | --- |
 | `src/rows.rs` | Row structs, one per table, and their conversion from the engine's snapshot types. |
-| `src/build.rs` | Pure functions turning branches into rows, with `hypothesis_id`s derived from their branch (unit-tested). |
+| `src/build.rs` | Pure functions turning branches into rows (unit-tested). |
 | `src/delta.rs` | Pure computation of a night's delta (branches created, removed, re-anchored) against the tables (unit-tested). |
 | `src/family.rs` | Dynamical-family classification stored in the `dynamic_family` columns. |
 | `src/schema.rs` | Migrations (`migrate`, `schema_status`), the drop / restore of indexes and constraints around bulk loads, and the `*_SQL` constants embedding the scripts. |
@@ -100,7 +97,7 @@ Then a single transaction:
    the per-night tables are kept).
 2. Drop the secondary indexes of `observations`.
 3. `COPY` `observations`.
-4. Load the 6 trajectory tables (`load_trajectory_tables`): drop their
+4. Load the 3 trajectory tables (`load_trajectory_tables`): drop their
    secondary indexes and foreign keys, `COPY` them, rebuild the indexes and
    foreign keys, `ANALYZE`.
 5. `COPY` `archived_trajectories`.
@@ -134,7 +131,7 @@ creates every table on a fresh database. It then writes in two ways:
 - **`observations` and `archived_trajectories`**: idempotent inserts
   (`incremental`). The rows are `COPY`'d into a temporary table, then moved with
   `INSERT … ON CONFLICT DO NOTHING`. A row delivered twice is skipped.
-- **The 6 trajectory tables**: synced at every night close, by a **delta**
+- **The 3 trajectory tables**: synced at every night close, by a **delta**
   in the common case, by a **full rewrite** on request (both in
   `night_sync`). `sync_state::plan_sync` chooses from `fink_fat_sync_state`.
 
@@ -154,11 +151,11 @@ size of the tables.
    `convert` of another snapshot). On a fresh database, the first delta
    inserts every branch.
 2. Build the rows of the created branches only
-   (`TrajectoryRows::build_for`). A `hypothesis_id` is
-   `branch_id × 2¹⁶ + position in the bank`, so a branch's rows are the
-   same whether they are built in a delta or in a full load.
+   (`TrajectoryRows::build_for`). Every row is keyed by its `branch_id`, so
+   a branch's rows are the same whether they are built in a delta or in a
+   full load.
 3. One transaction (`night_sync::apply_night_delta`): delete the removed
-   branches from the 6 tables, `COPY` the created ones into the live tables
+   branches from the 3 tables, `COPY` the created ones into the live tables
    (indexes and foreign keys in place), update the moved anchors, write the
    lineage tables (`lineage_status` by difference, the outcomes of the
    applied admin commands, the pending night reports, `lineage_overview`),
@@ -179,7 +176,7 @@ be rebuilt (a change in how a column is computed, a suspected divergence the
 delta does not repair), `fink-fat db resync` sets
 `fink_fat_sync_state.resync_requested`, and the next sync rewrites every row
 (`night_sync::rewrite_trajectory_tables`), in one transaction: `DELETE` every row
-of the 6 tables (children first), `COPY` the rows of every branch, write the
+of the 3 tables (children first), `COPY` the rows of every branch, write the
 lineage tables (`lineage_status` replaced), record the sync (which clears
 the request).
 
@@ -235,7 +232,7 @@ updates over at least `protected_min_nights` nights, from the `lifecycle`
 section of the engine configuration), `young` otherwise. A stale seed or
 young lineage is archived or discarded by the engine on its own. A stale
 **protected** lineage goes to a trash kept in the engine's snapshot: it is
-no longer tracked, but its branches stay in the 6 trajectory tables (the
+no longer tracked, but its branches stay in the 3 trajectory tables (the
 delta, the rewrite and the reset all write the live branches and the
 trashed ones), so its explorer page, fits and exports keep working.
 
@@ -304,8 +301,12 @@ migrations, every table is LOGGED, `fink_fat_sync_state` gains its
 generation, resync request and counts), then `V4__lineage_lifecycle.sql`
 (`lineage_status` and `lineage_admin_commands`), then `V5__night_tables.sql`
 (`night_summary`, `night_lineage_updates`, `lineage_overview`, the
-`fink_fat_ranked_llr` function, an index on `observations.night_id`). The
-schema is the sequence of
+`fink_fat_ranked_llr` function, an index on `observations.night_id`), then
+`V6__lineage_commands_ui.sql` (admin commands queued from the explorer),
+then `V7__single_kalman_state.sql` (`kf_state` keyed by `branch_id`, one
+filter per branch, absorbing the update count and magnitude estimate of
+`kf_bank`; `hypotheses`, `kf_bank`, `branch_best_state` and
+`archived_trajectories.kalman_gain` dropped). The schema is the sequence of
 `sql/migrations/V{n}__{name}.sql` files. Each file applied to a database is
 recorded in its `refinery_schema_history` table.
 

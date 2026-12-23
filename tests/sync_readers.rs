@@ -20,14 +20,14 @@ use std::{
 };
 
 use common::{
-    load_fixture,
+    NIGHTS_TO_FIRST_LINEAGES, load_fixture,
     sql::{
         advance, connect, count, kalman_context, lock_database, new_run, open_sink,
         publish_observations, reset_database, sync, trajectory_digests,
     },
     stream::{engine_config, storage_dir},
 };
-use fink_fat_engine::topocentric_kf::branching::{BranchCollection, RunId};
+use fink_fat_engine::tracking::{BranchCollection, RunId};
 use fink_fat_sql::sync_state;
 use fink_fat_stream::sink::{SqlSink, SyncKind};
 use postgres::{Client, IsolationLevel, Transaction};
@@ -40,7 +40,7 @@ const READER_LOCK_TIMEOUT: &str = "100ms";
 /// `lock_timeout` (1 min), which a sync waiting for a reader would reach.
 const SYNC_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Digests of the 6 trajectory tables, by row count and content.
+/// Digests of the 3 trajectory tables, by row count and content.
 type Digests = Vec<(i64, String)>;
 
 /// `fink_fat_sync_state.sync_generation`, `0` before the first write.
@@ -64,7 +64,7 @@ fn snapshot_reader(client: &mut Client) -> Transaction<'_> {
 
 /// Sync `collection` through `sink`, failing if it takes [`SYNC_DEADLINE`]
 /// or more; how it was synced.
-fn timed_sync(sink: &mut SqlSink, collection: &BranchCollection<'_, '_>, what: &str) -> SyncKind {
+fn timed_sync(sink: &mut SqlSink, collection: &BranchCollection, what: &str) -> SyncKind {
     let started = Instant::now();
     let kind = sync(sink, collection);
     assert!(
@@ -154,22 +154,24 @@ fn a_sync_never_waits_for_an_open_reader() {
     reset_database(&mut client);
     let mut sink = open_sink(&config);
 
+    // Up to the night the first lineages start, so the reader sees rows.
     let mut collection = new_run();
-    for &night_id in &night_ids[..2] {
+    for &night_id in &night_ids[..=NIGHTS_TO_FIRST_LINEAGES] {
         collection = advance(collection, &obs_dataset, night_id, &config, &ctx);
         publish_observations(&mut sink, &obs_dataset, night_id);
         sync(&mut sink, &collection);
     }
 
     // An explorer query left open: its snapshot, and its share locks on the
-    // 6 tables, last until it ends.
+    // 3 tables, last until it ends.
     let mut reader_client = connect();
     let mut reader = snapshot_reader(&mut reader_client);
     let seen = trajectory_digests(&mut reader);
 
     // A delta.
-    collection = advance(collection, &obs_dataset, night_ids[2], &config, &ctx);
-    publish_observations(&mut sink, &obs_dataset, night_ids[2]);
+    let next_night = night_ids[NIGHTS_TO_FIRST_LINEAGES + 1];
+    collection = advance(collection, &obs_dataset, next_night, &config, &ctx);
+    publish_observations(&mut sink, &obs_dataset, next_night);
     assert!(matches!(
         timed_sync(&mut sink, &collection, "delta"),
         SyncKind::Delta(_)

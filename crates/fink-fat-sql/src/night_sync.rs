@@ -1,4 +1,4 @@
-//! Nightly sync of the 6 trajectory tables, for the streaming pipeline: by
+//! Nightly sync of the 3 trajectory tables, for the streaming pipeline: by
 //! **delta** in the common case, by a **full rewrite** when one was
 //! requested, by a **reset** to another tracking run when that was
 //! requested ([`crate::sync_state::plan_sync`]).
@@ -17,7 +17,7 @@
 //!    of the created branches ([`TrajectoryRows::build_for`], with the
 //!    [`ObsIndex`] of [`fetch_obs_index`]).
 //! 2. [`apply_night_delta`] writes it, in **one** transaction:
-//!    1. delete the removed branches from the 6 tables, children first;
+//!    1. delete the removed branches from the 3 tables, children first;
 //!    2. `COPY` the created branches into the live tables, indexes and
 //!       foreign keys in place ([`copy_trajectory_rows`]);
 //!    3. update the anchors of the mutated branches;
@@ -45,7 +45,7 @@
 //! A sync from an engine that does not continue the run the tables hold is
 //! refused (see [`crate::sync_state`]). Once `fink-fat db adopt-run`
 //! requested it, the next such sync takes the engine tables over, in one
-//! transaction: the 6 trajectory tables and `archived_trajectories` are
+//! transaction: the 3 trajectory tables and `archived_trajectories` are
 //! rewritten with the engine's run (its live branches, its whole archive),
 //! and the explorer's history is unlinked from the previous run's branches
 //! ([`detach_explorer_history`]). `observations` is kept: an alert is the
@@ -93,23 +93,17 @@ use crate::{
 };
 
 /// Deletes of the removed branches, children before parents (each
-/// statement takes the removed `branch_id`s as `$1`). `kf_state` is reached
-/// through `hypotheses`, which is why it goes first.
-const DELETE_REMOVED_BRANCHES: [&str; 6] = [
-    "DELETE FROM branch_best_state WHERE branch_id = ANY($1)",
-    "DELETE FROM kf_state WHERE hypothesis_id IN \
-         (SELECT hypothesis_id FROM hypotheses WHERE branch_id = ANY($1))",
-    "DELETE FROM hypotheses WHERE branch_id = ANY($1)",
+/// statement takes the removed `branch_id`s as `$1`).
+const DELETE_REMOVED_BRANCHES: [&str; 3] = [
+    "DELETE FROM kf_state WHERE branch_id = ANY($1)",
     "DELETE FROM branch_observations WHERE branch_id = ANY($1)",
-    "DELETE FROM kf_bank WHERE branch_id = ANY($1)",
     "DELETE FROM branches WHERE branch_id = ANY($1)",
 ];
 
-/// Deletes of every row of the 6 tables, children before parents (a full
+/// Deletes of every row of the 3 tables, children before parents (a full
 /// rewrite).
-const DELETE_ALL_BRANCHES: &str = "DELETE FROM branch_best_state; DELETE FROM kf_state; \
-     DELETE FROM hypotheses; DELETE FROM branch_observations; DELETE FROM kf_bank; \
-     DELETE FROM branches;";
+const DELETE_ALL_BRANCHES: &str =
+    "DELETE FROM kf_state; DELETE FROM branch_observations; DELETE FROM branches;";
 
 /// Unlinks the explorer's history from the branches of the previous run
 /// (see [`detach_explorer_history`]).
@@ -273,7 +267,7 @@ pub fn apply_night_delta<T>(
     Ok(DeltaCounts::from(delta))
 }
 
-/// Replace every row of the 6 trajectory tables by `rows` and record the
+/// Replace every row of the 3 trajectory tables by `rows` and record the
 /// sync, in one transaction (see the [module doc](self#full-rewrite-rewrite_trajectory_tables)).
 ///
 /// # Arguments

@@ -1,7 +1,7 @@
 //! Cumulative ground-truth bookkeeping across nights.
 //!
-//! [`seed_bank_report::night_stats::compute_night_stats`](crate::seed_bank_report::night_stats::compute_night_stats)
-//! only judges a night's branches against *that night's* multi-detection
+//! The per-night recall of [`super::night_stats`] only judges a night's
+//! branches against *that night's* multi-detection
 //! objects. Once a `BranchCollection` persists across nights, a stronger
 //! question becomes answerable: does some branch's association history
 //! exactly match *every* observation of a gold trajectory seen so far (not
@@ -14,7 +14,7 @@ use photom::{
     observation_dataset::{ObsId, observation::Observation},
 };
 
-use crate::seed_bank_report::ground_truth::ObsTrajLookup;
+use crate::obs_truth::ObsTrajLookup;
 
 /// Every ground-truth trajectory's observation set, as seen through the
 /// nights processed so far.
@@ -92,7 +92,7 @@ impl GoldTrajectoryTracker {
 
     /// Whether `traj_id` ever had >= 2 observations within a *single* night
     /// over the run so far. Seeding in this pipeline is strictly intra-night
-    /// (see `fink_fat_engine::topocentric_kf::branching::discovery`), so an
+    /// (see `fink_fat_engine::tracking::discovery`), so an
     /// object that never satisfies this can never be picked up by any
     /// lineage no matter how its total observation count grows across
     /// nights — it is structurally unreachable, not a tracking failure.

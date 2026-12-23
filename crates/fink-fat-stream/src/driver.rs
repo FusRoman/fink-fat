@@ -124,7 +124,8 @@ use fink_fat_engine::{
     engine_config::{
         EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
     },
-    topocentric_kf::branching::{AdminCommand, BranchCollection},
+    seeding::SeedingContext,
+    tracking::{AdminCommand, BranchCollection},
 };
 use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::rows::ObservationRow;
@@ -266,7 +267,7 @@ struct OpenNight<'ctx, 'cfg> {
 enum Phase<'ctx, 'cfg> {
     /// No open night; the collection the next night will start from
     /// (boxed, like the open night: both are much larger than `Poisoned`).
-    Idle(Box<BranchCollection<'ctx, 'cfg>>),
+    Idle(Box<BranchCollection>),
     /// A night is open (boxed: much larger than the other variants).
     Open(Box<OpenNight<'ctx, 'cfg>>),
     /// Placeholder left by `std::mem::replace` while a transition moves the
@@ -279,7 +280,7 @@ enum Phase<'ctx, 'cfg> {
 /// The streaming loop (see the [module doc](self)).
 ///
 /// `'ctx` / `'cfg` are the lifetimes of the engine's [`KalmanContext`] and
-/// [`EngineConfig`], borrowed for the driver's whole life (every branch
+/// [`SeedingContext`], and of its [`EngineConfig`], borrowed for the driver's whole life (every branch
 /// borrows them); `S` is the alert source.
 pub struct Driver<'ctx, 'cfg, S> {
     /// Where alerts come from.
@@ -288,6 +289,8 @@ pub struct Driver<'ctx, 'cfg, S> {
     config: DriverConfig,
     /// Engine context, lent to every night.
     kalman_context: &'ctx KalmanContext,
+    /// Seeding context, lent to every night.
+    seeding_context: &'ctx SeedingContext,
     /// Engine configuration, lent to every night.
     engine_config: &'cfg EngineConfig,
     /// Snapshot / archive / journal locations.
@@ -350,8 +353,9 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// # Arguments
     /// * `source` – Alert source, read from by [`Self::step`].
     /// * `config` – Ingestion, assembly and clock parameters.
-    /// * `kalman_context`, `engine_config` – Engine context, borrowed for the
-    ///   driver's whole life; `engine_config` also sets the storage location.
+    /// * `kalman_context`, `seeding_context`, `engine_config` – Engine
+    ///   context, borrowed for the driver's whole life; `engine_config` also
+    ///   sets the storage location.
     ///
     /// # Errors
     /// The storage cannot be created, read or written, the snapshot is
@@ -361,11 +365,12 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
         source: S,
         config: DriverConfig,
         kalman_context: &'ctx KalmanContext,
+        seeding_context: &'ctx SeedingContext,
         engine_config: &'cfg EngineConfig,
     ) -> Result<Self> {
         std::fs::create_dir_all(engine_config.storage_path())?;
         let paths = StreamPaths::under(engine_config);
-        let collection = snapshot::load_or_start(&paths.snapshot, kalman_context, engine_config)?;
+        let collection = snapshot::load_or_start(&paths.snapshot)?;
         let archive = archive::Appender::open(&paths.archive)?;
         let (journal, entries) = NightJournal::open(&paths.journal)?;
         let ingestor = Ingestor::new(config.ingest.quality_cuts, config.ingest.conversion);
@@ -379,6 +384,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             source,
             config,
             kalman_context,
+            seeding_context,
             engine_config,
             paths,
             journal,
@@ -615,7 +621,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
     /// pass a collection it owns while the driver is borrowed.
     fn sync_collection(
         sink: Option<&mut SqlSink>,
-        collection: &mut BranchCollection<'ctx, 'cfg>,
+        collection: &mut BranchCollection,
         lifecycle_config: &LifecycleConfig,
         stats: &mut DriverStats,
     ) {
@@ -929,6 +935,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
             night_id,
             self.config.ingest.error_model,
             self.kalman_context,
+            self.seeding_context,
             self.engine_config,
         ) {
             Ok(live) => live,
@@ -1203,7 +1210,7 @@ impl<'ctx, 'cfg, S: AlertSource> Driver<'ctx, 'cfg, S> {
 
 /// Drop what a sync wrote from the collection's pending lists: the admin
 /// command outcomes and the night reports.
-fn clear_published_pending(collection: &mut BranchCollection<'_, '_>) {
+fn clear_published_pending(collection: &mut BranchCollection) {
     collection.pending_command_outcomes.clear();
     collection.pending_night_reports.clear();
 }

@@ -33,20 +33,19 @@ impl TargetInfo {
 /// uniqueness.
 pub fn all_targets() -> Vec<TargetInfo> {
     use crate::{
-        seeding::pairs::SeedingEvent,
-        spacetime_bucket::bucket::SpacetimeBucketEvent,
-        topocentric_kf::{
-            branching::{
-                candidate_search::CandidateSearchEvent, collection::CollectionEvent,
-                detection_probability::DetectionProbabilityEvent, discovery::DiscoveryEvent,
-                llr_score::LlrScoreEvent, orchestrate::OrchestrateEvent, pruning::PruningEvent,
-                visit::VisitEvent,
+        kalman::{predict::PropagationEvent, update::UpdateEvent},
+        sky_index::bucket::SkyIndexEvent,
+        tracking::{
+            association::{
+                candidates::CandidateSearchEvent, region::SearchRegionEvent, score::LlrScoreEvent,
             },
-            kalman_bank::{
-                ellipse_region_finder::EllipseRegionEvent, from_seeds::BankBuildEvent,
-                logging::BankEvent, seed_grid::SeedGridEvent,
-            },
-            single_kalman::{init::InitEvent, propagate::PropagationEvent, update::UpdateEvent},
+            collection::CollectionEvent,
+            discovery::DiscoveryEvent,
+            lineage_filter::LineageFilterEvent,
+            photometry::DetectionProbabilityEvent,
+            pruning::PruningEvent,
+            session::OrchestrateEvent,
+            visit::VisitEvent,
         },
     };
 
@@ -59,15 +58,11 @@ pub fn all_targets() -> Vec<TargetInfo> {
         TargetInfo::of::<CandidateSearchEvent>(),
         TargetInfo::of::<LlrScoreEvent>(),
         TargetInfo::of::<DetectionProbabilityEvent>(),
-        TargetInfo::of::<BankEvent>(),
-        TargetInfo::of::<EllipseRegionEvent>(),
-        TargetInfo::of::<SeedGridEvent>(),
-        TargetInfo::of::<BankBuildEvent>(),
-        TargetInfo::of::<InitEvent>(),
+        TargetInfo::of::<LineageFilterEvent>(),
+        TargetInfo::of::<SearchRegionEvent>(),
         TargetInfo::of::<PropagationEvent>(),
         TargetInfo::of::<UpdateEvent>(),
-        TargetInfo::of::<SeedingEvent>(),
-        TargetInfo::of::<SpacetimeBucketEvent>(),
+        TargetInfo::of::<SkyIndexEvent>(),
     ];
     targets.sort_by_key(|t| t.name);
     targets
@@ -114,7 +109,7 @@ mod tests {
     #[test]
     fn directive_is_a_valid_env_filter() {
         let mut targets = BTreeMap::new();
-        targets.insert("bank".to_string(), LogLevel::Trace);
+        targets.insert("lineage_filter".to_string(), LogLevel::Trace);
         let directive = build_env_filter_directive(LogLevel::Info, &targets);
 
         tracing_subscriber::EnvFilter::try_new(&directive)
@@ -150,8 +145,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
         use tracing_subscriber::layer::SubscriberExt;
 
-        use crate::topocentric_kf::{
-            kalman_bank::logging::BankEvent, single_kalman::propagate::PropagationEvent,
+        use crate::{
+            kalman::predict::PropagationEvent, tracking::lineage_filter::LineageFilterEvent,
         };
 
         struct CapturingLayer {
@@ -177,23 +172,24 @@ mod tests {
         };
 
         // Default level "warn" (too coarse for either event below), but
-        // "bank" is explicitly overridden to "trace".
+        // "lineage_filter" is explicitly overridden to "trace".
         let mut targets = BTreeMap::new();
-        targets.insert("bank".to_string(), LogLevel::Trace);
+        targets.insert("lineage_filter".to_string(), LogLevel::Trace);
         let directive = build_env_filter_directive(LogLevel::Warn, &targets);
         let filter = tracing_subscriber::EnvFilter::try_new(&directive).unwrap();
 
         let subscriber = tracing_subscriber::registry().with(filter).with(layer);
 
         tracing::subscriber::with_default(subscriber, || {
-            // target "bank" @ trace: passes, since "bank" is overridden to trace.
-            BankEvent::GateOk { hyp_id: 1, d2: 2.0 }.emit();
+            // target "lineage_filter" @ trace: passes, since it is overridden
+            // to trace.
+            LineageFilterEvent::GateOk { d2: 2.0 }.emit();
             // target "propagation" @ trace: filtered out, default level is "warn".
             PropagationEvent::Complete.emit();
         });
 
         let seen_targets = seen_targets.lock().unwrap();
-        assert!(seen_targets.iter().any(|t| t == "bank"));
+        assert!(seen_targets.iter().any(|t| t == "lineage_filter"));
         assert!(!seen_targets.iter().any(|t| t == "propagation"));
     }
 }

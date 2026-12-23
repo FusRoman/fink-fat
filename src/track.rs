@@ -56,10 +56,11 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
     )?;
     let kalman_context =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
+    let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
 
     let snapshot_path = engine_config.snapshot_path();
 
-    let mut collection = snapshot::load_or_start(&snapshot_path, &kalman_context, &engine_config)?;
+    let mut collection = snapshot::load_or_start(&snapshot_path)?;
 
     // Kept open and appended to for the whole run, independently of
     // `--snapshot-every`: archived trajectories are small (see
@@ -121,6 +122,7 @@ pub fn tracking(cli_args: FinkFatCliArgs) -> Result<(), Box<dyn std::error::Erro
             &obs_dataset,
             &engine_config,
             &kalman_context,
+            &seeding_context,
             current_step,
             *night_id,
         )?;

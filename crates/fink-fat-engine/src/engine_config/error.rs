@@ -8,8 +8,8 @@
 //!    overrides given as pairs) using the `config` crate — see
 //!    [`crate::engine_config::EngineConfig::from_yaml_and_env`]. Reading the
 //!    file and the process environment is `fink_fat_io::config`'s job.
-//! 2) **Deserialization** into strongly-typed Rust structs (e.g. `PairConfig`,
-//!    `TripletConfig`, `KFBankConfig`).
+//! 2) **Deserialization** into strongly-typed Rust structs (e.g. `SeedingConfig`,
+//!    `LineageFilterConfig`).
 //! 3) **Validation** of numeric ranges and cross-field invariants — see
 //!    [`crate::engine_config::Validate::validate`].
 //!
@@ -84,13 +84,13 @@ use config::ConfigError as ConfigRsError;
 ///
 /// Produced by [`crate::engine_config::Validate::validate`] implementations.
 /// Unlike a plain error message, a [`FieldError`] always identifies *which*
-/// field is wrong (`field`, a dotted path such as `"kfbank_config.gate_chi2"`
+/// field is wrong (`field`, a dotted path such as `"lineage_filter.gate_chi2"`
 /// built up by [`prefix_errors`] as errors bubble up through nested structs)
 /// and, where possible, *how to fix it* (`hint`).
 #[derive(Debug, Clone, Error)]
 #[error("{field}: {message}")]
 pub struct FieldError {
-    /// Dotted path to the offending field, e.g. `"kfbank_config.gate_chi2"`.
+    /// Dotted path to the offending field, e.g. `"lineage_filter.gate_chi2"`.
     pub field: String,
     /// What is wrong with the current value (should include the observed value).
     pub message: String,
@@ -119,7 +119,7 @@ impl FieldError {
 ///
 /// Used by every struct that owns nested [`crate::engine_config::Validate`]
 /// fields to turn a child's locally-scoped field name (e.g. `"gate_chi2"`)
-/// into a fully-qualified path (e.g. `"kfbank_config.gate_chi2"`) as errors
+/// into a fully-qualified path (e.g. `"lineage_filter.gate_chi2"`) as errors
 /// are collected up the tree.
 pub fn prefix_errors(errors: Vec<FieldError>, prefix: &str) -> Vec<FieldError> {
     errors

@@ -19,29 +19,18 @@ SET LOCAL statement_timeout = 0;
 -- constraint, instead of one check per row during the COPYs. Constraint
 -- names match Postgres's default naming for an unnamed inline `REFERENCES`
 -- (`{table}_{column}_fkey`), the names bulk_load/drop_trajectory_constraints.sql and
--- migrations/V3__incremental_sync.sql rely on.
+-- migrations/V3__incremental_sync.sql and V7__single_kalman_state.sql rely on.
 
-ALTER TABLE kf_bank
-ADD CONSTRAINT kf_bank_branch_id_fkey
-FOREIGN KEY (branch_id) REFERENCES branches (branch_id);
 ALTER TABLE branch_observations
 ADD CONSTRAINT branch_observations_branch_id_fkey
 FOREIGN KEY (branch_id) REFERENCES branches (branch_id);
 ALTER TABLE branch_observations
 ADD CONSTRAINT branch_observations_obs_id_fkey
 FOREIGN KEY (obs_id) REFERENCES observations (id);
-ALTER TABLE hypotheses
-ADD CONSTRAINT hypotheses_branch_id_fkey
-FOREIGN KEY (branch_id) REFERENCES branches (branch_id);
 ALTER TABLE kf_state
-ADD CONSTRAINT kf_state_hypothesis_id_fkey
-FOREIGN KEY (hypothesis_id) REFERENCES hypotheses (hypothesis_id);
-ALTER TABLE branch_best_state
-ADD CONSTRAINT branch_best_state_branch_id_fkey
+ADD CONSTRAINT kf_state_branch_id_fkey
 FOREIGN KEY (branch_id) REFERENCES branches (branch_id);
 
-CREATE INDEX idx_hypotheses_branch_log_weight
-ON hypotheses (branch_id, log_weight DESC);
 CREATE INDEX idx_branches_lineage_designation ON branches (lineage_designation);
 CREATE INDEX idx_branches_lineage_id ON branches (lineage_id);
 CREATE INDEX idx_branch_observations_obs_id ON branch_observations (obs_id);

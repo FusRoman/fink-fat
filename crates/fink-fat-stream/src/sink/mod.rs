@@ -7,7 +7,7 @@
 //! |------|------|-----|
 //! | accepted alerts → `observations` | every source batch | queued in the [`SqlOutbox`], [flushed](SqlSink::flush) idempotently when Postgres is reachable |
 //! | archived trajectories → `archived_trajectories` | every night close | same queue |
-//! | live and trashed branches → the 6 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands` | every night close | [`SqlSink::sync_night`]: delta, or full rewrite / reset on request ([`fink_fat_sql::night_sync`]) |
+//! | live and trashed branches → the 3 trajectory tables, lineage classes → `lineage_status`, outcomes of applied admin commands → `lineage_admin_commands` | every night close | [`SqlSink::sync_night`]: delta, or full rewrite / reset on request ([`fink_fat_sql::night_sync`]) |
 //! | pending admin commands ← `lineage_admin_commands` | every night open | [`SqlSink::fetch_admin_commands`], best effort |
 //!
 //! # Never blocking the tracker
@@ -65,7 +65,7 @@ use std::time::{Duration, Instant};
 use camino::{Utf8Path, Utf8PathBuf};
 use fink_fat_engine::{
     engine_config::lifecycle_config::LifecycleConfig,
-    topocentric_kf::branching::{AdminCommand, ArchivedTrajectory, Branch, BranchCollection},
+    tracking::{AdminCommand, ArchivedTrajectory, Branch, BranchCollection},
 };
 use fink_fat_io::archive;
 use fink_fat_sql::{
@@ -355,7 +355,7 @@ impl SqlSink {
     /// an error.
     pub fn sync_night(
         &mut self,
-        collection: &BranchCollection<'_, '_>,
+        collection: &BranchCollection,
         lifecycle_config: &LifecycleConfig,
     ) -> SyncOutcome {
         let Some(night_id) = collection.last_closed_night_id else {
@@ -462,7 +462,7 @@ fn insert_pending(
 /// already up to date.
 fn sync_collection(
     client: &mut Client,
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     lifecycle_config: &LifecycleConfig,
     night_id: i64,
     archive_path: &Utf8Path,
@@ -515,11 +515,10 @@ fn sync_collection(
 ///
 /// # Errors
 /// [`SinkFailure::MissingObservations`] when some referenced observation is
-/// not in `observations`; [`SinkFailure::Sql`] on query failure or when a
-/// bank cannot be numbered ([`SqlError::HypothesisIdOverflow`]).
+/// not in `observations`; [`SinkFailure::Sql`] on query failure.
 fn build_rows(
     client: &mut Client,
-    branches: &[&Branch<'_, '_>],
+    branches: &[&Branch],
 ) -> std::result::Result<TrajectoryRows, SinkFailure> {
     let ids = referenced_obs_ids(branches);
     let obs_index = night_sync::fetch_obs_index(client, &ids)?;
@@ -527,5 +526,5 @@ fn build_rows(
     if missing > 0 {
         return Err(SinkFailure::MissingObservations { missing });
     }
-    Ok(TrajectoryRows::build_for(branches, &obs_index)?)
+    Ok(TrajectoryRows::build_for(branches, &obs_index))
 }

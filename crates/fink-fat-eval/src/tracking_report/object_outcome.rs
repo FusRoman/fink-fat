@@ -14,7 +14,7 @@ use ahash::{AHashMap, AHashSet};
 use photom::{TrajId, observation_dataset::ObsId};
 
 use crate::{
-    seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity},
+    obs_truth::{ObsTrajLookup, SeedPurity},
     tracking_report::gold_trajectory::GoldTrajectoryTracker,
 };
 

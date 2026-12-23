@@ -9,13 +9,13 @@ use super::x_axis::X_AXIS_UNIT_CONCEPT;
 
 /// A short description of the tab, shown above the glossary.
 pub(super) const PLOT_DESCRIPTION: &str = "Evolution of the range and range-rate to this branch \
-    as real observations are absorbed. The top two plots track the single (MAP) filter's own \
-    estimate; the bottom two show *every* hypothesis still alive in the bank at each step, to \
-    see the range ambiguity narrow down over time rather than only its eventual winner.";
+    as real observations are absorbed, as estimated by the lineage's Kalman filter. Each plot \
+    shows the posterior estimate inside its ±1σ band: watch the band narrow as the observed arc \
+    lengthens and the range becomes better constrained.";
 
 /// Core plot-reading concepts, shown before the glossary. ρ/ρ̇ are the last
 /// two components of the attributable-coordinates state vector
-/// (α, δ, α̇, δ̇, ρ, ρ̇) — see `fink-fat-engine`'s `KFState` doc comment
+/// (α, δ, α̇, δ̇, ρ, ρ̇) — see `fink-fat-engine`'s `KalmanFilter` doc comment
 /// (Milani et al. 2007).
 pub(super) const CONCEPTS: &[(&str, &str)] = &[
     (
@@ -29,15 +29,9 @@ pub(super) const CONCEPTS: &[(&str, &str)] = &[
         "How fast that distance is changing, in AU/day.",
     ),
     (
-        "Posterior (top two plots)",
-        "The single (MAP) filter's own ρ/ρ̇ estimate after absorbing each observation, with a 1σ \
-         error bar from its posterior covariance.",
-    ),
-    (
-        "All hypotheses (bottom two plots)",
-        "A semi-transparent point per surviving hypothesis in the bank, at its *pre-update* \
-         (predicted, not yet fitted) ρ/ρ̇ for that step. Watch the cloud narrow as more \
-         observations rule out incompatible ranges.",
+        "Posterior and ±1σ band",
+        "The filter's ρ/ρ̇ estimate after absorbing each observation (the line), and the 1σ \
+         uncertainty from its posterior covariance (the shaded band).",
     ),
     X_AXIS_UNIT_CONCEPT,
 ];

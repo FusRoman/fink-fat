@@ -16,7 +16,7 @@ use fink_fat_engine::{
     engine_config::{
         EngineConfig, kalman_context::KalmanContext, lifecycle_config::LifecycleConfig,
     },
-    topocentric_kf::branching::{Branch, BranchCollection},
+    tracking::{Branch, BranchCollection},
 };
 use fink_fat_io::{archive, snapshot};
 use fink_fat_sql::{
@@ -57,27 +57,17 @@ pub const BATCH_SIZE: usize = 20;
 /// A server nothing listens on (port 1): every connection is refused.
 pub const UNREACHABLE_DATABASE_URL: &str = "postgres://finkfat:finkfat@127.0.0.1:1/finkfat_test";
 
-/// The 6 trajectory tables, in a fixed order.
-pub const TRAJECTORY_TABLES: [&str; 6] = [
-    "branches",
-    "kf_bank",
-    "branch_observations",
-    "hypotheses",
-    "kf_state",
-    "branch_best_state",
-];
+/// The 3 trajectory tables, in a fixed order.
+pub const TRAJECTORY_TABLES: [&str; 3] = ["branches", "branch_observations", "kf_state"];
 
-/// The 10 tables both the stream and `convert` load, in a fixed order. The
+/// The 7 tables both the stream and `convert` load, in a fixed order. The
 /// per-night tables are not among them: they are history, which `convert`
 /// does not rebuild (see [`night_digests`]).
-pub const TABLES: [&str; 10] = [
+pub const TABLES: [&str; 7] = [
     "observations",
     "branches",
-    "kf_bank",
     "branch_observations",
-    "hypotheses",
     "kf_state",
-    "branch_best_state",
     "archived_trajectories",
     "lineage_status",
     "lineage_overview",
@@ -101,8 +91,8 @@ pub fn reset_database(client: &mut Client) {
     client
         .batch_execute(
             "DROP SCHEMA IF EXISTS fink_fat_staging, fink_fat_retired CASCADE;
-             DROP TABLE IF EXISTS branch_best_state, kf_state, hypotheses, branch_observations,
-                 kf_bank, branches, archived_trajectories, observations, fink_fat_sync_state,
+             DROP TABLE IF EXISTS kf_state, branch_observations, branches,
+                 archived_trajectories, observations, fink_fat_sync_state,
                  orbit_fit_failures, skybot_obs_status, lineage_status,
                  lineage_admin_commands, lineage_overview, night_lineage_updates,
                  night_summary, refinery_schema_history
@@ -135,6 +125,7 @@ pub fn replay(
     config: &EngineConfig,
 ) -> DriverStats {
     let ctx = kalman_context(config);
+    let seeding = super::seeding_context(config);
     let driver_config = DriverConfig {
         database: Some(database),
         ..DriverConfig::default()
@@ -143,6 +134,7 @@ pub fn replay(
         ReplaySource::from_records(alerts, BATCH_SIZE),
         driver_config,
         &ctx,
+        &seeding,
         config,
     )
     .expect("start driver")
@@ -173,7 +165,7 @@ pub fn trajectory_digests(client: &mut impl GenericClient) -> Vec<(i64, String)>
         .collect()
 }
 
-/// [`digest`] of each of the 10 loaded tables, in [`TABLES`] order.
+/// [`digest`] of each of the 7 loaded tables, in [`TABLES`] order.
 pub fn table_digests(client: &mut impl GenericClient) -> Vec<(i64, String)> {
     TABLES.iter().map(|table| digest(client, table)).collect()
 }
@@ -247,12 +239,9 @@ pub fn observation_rows(client: &mut impl GenericClient) -> Vec<ObservationRow> 
 
 /// The driver's final collection, with its whole archive (as `convert`
 /// loads it).
-pub fn final_collection<'a>(
-    ctx: &'a KalmanContext,
-    config: &'a EngineConfig,
-) -> BranchCollection<'a, 'a> {
+pub fn final_collection(config: &EngineConfig) -> BranchCollection {
     let paths = StreamPaths::under(config);
-    let mut collection = snapshot::load(&paths.snapshot, ctx, config).expect("load snapshot");
+    let mut collection = snapshot::load(&paths.snapshot).expect("load snapshot");
     collection.archived = archive::read_log(&paths.archive).expect("read archive");
     collection
 }
@@ -260,11 +249,7 @@ pub fn final_collection<'a>(
 /// Check that the 10 tables hold exactly what `convert` loads from
 /// `collection` and the observations already in the database — then leave
 /// them as `convert` loaded them.
-pub fn assert_tables_match_convert(
-    client: &mut Client,
-    collection: &BranchCollection<'_, '_>,
-    what: &str,
-) {
+pub fn assert_tables_match_convert(client: &mut Client, collection: &BranchCollection, what: &str) {
     assert_tables_match_convert_with(client, collection, &lifecycle(), what);
 }
 
@@ -272,7 +257,7 @@ pub fn assert_tables_match_convert(
 /// thresholds `lifecycle_config`.
 pub fn assert_tables_match_convert_with(
     client: &mut Client,
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     lifecycle_config: &LifecycleConfig,
     what: &str,
 ) {
@@ -307,7 +292,7 @@ pub fn fink_fat_db(args: &[&str]) -> String {
 }
 
 /// A new run's empty collection, as `snapshot::load_or_start` gives it.
-pub fn new_run<'a>() -> BranchCollection<'a, 'a> {
+pub fn new_run() -> BranchCollection {
     BranchCollection {
         run_id: Some(snapshot::new_run_id()),
         ..BranchCollection::empty()
@@ -315,7 +300,7 @@ pub fn new_run<'a>() -> BranchCollection<'a, 'a> {
 }
 
 /// The run and counters of `collection`, as a sync records them.
-pub fn run_position(collection: &BranchCollection<'_, '_>) -> RunPosition {
+pub fn run_position(collection: &BranchCollection) -> RunPosition {
     RunPosition {
         run_id: collection.run_id.expect("a collection of a run"),
         ids: collection.ids,
@@ -323,7 +308,7 @@ pub fn run_position(collection: &BranchCollection<'_, '_>) -> RunPosition {
 }
 
 /// What a nightly sync of `collection` records.
-pub fn sync_record_of(collection: &BranchCollection<'_, '_>) -> SyncRecord {
+pub fn sync_record_of(collection: &BranchCollection) -> SyncRecord {
     SyncRecord {
         last_synced_night: collection.last_closed_night_id.map(|n| i64::from(n.0)),
         n_branches: collection.published_branches().count() as i64,
@@ -334,17 +319,17 @@ pub fn sync_record_of(collection: &BranchCollection<'_, '_>) -> SyncRecord {
 
 /// The lineage-table writes of a sync of `collection` (see [`lifecycle`]
 /// for its class thresholds).
-pub fn lineage_sync_of(collection: &BranchCollection<'_, '_>) -> LineageSync {
+pub fn lineage_sync_of(collection: &BranchCollection) -> LineageSync {
     LineageSync::of(collection, &lifecycle())
 }
 
 /// The trajectory-table rows of `branches`, their statistics computed from
 /// the observations in the database (as the sink builds them).
-pub fn build_rows(client: &mut Client, branches: &[&Branch<'_, '_>]) -> TrajectoryRows {
+pub fn build_rows(client: &mut Client, branches: &[&Branch]) -> TrajectoryRows {
     let ids = referenced_obs_ids(branches);
     let obs_index = night_sync::fetch_obs_index(client, &ids).expect("observation index");
     assert_eq!(obs_index.len(), ids.len(), "every observation is published");
-    TrajectoryRows::build_for(branches, &obs_index).expect("build rows")
+    TrajectoryRows::build_for(branches, &obs_index)
 }
 
 /// A sink on the test database, with the outbox and archive log of
@@ -360,7 +345,7 @@ pub fn open_sink(config: &EngineConfig) -> SqlSink {
 }
 
 /// Sync `collection` through `sink`; how it was synced.
-pub fn sync(sink: &mut SqlSink, collection: &BranchCollection<'_, '_>) -> SyncKind {
+pub fn sync(sink: &mut SqlSink, collection: &BranchCollection) -> SyncKind {
     match sink.sync_night(collection, &lifecycle()) {
         SyncOutcome::Synced { kind, .. } => kind,
         other => panic!("expected a sync, got {other:?}"),
@@ -392,14 +377,15 @@ pub fn fixture_observation_row(observation: &Observation, night_id: NightId) -> 
     }
 }
 
-/// Advance `collection` through `night_id`, as `fink-fat track` does.
+/// Advance `collection` through `night_id`, as `fink-fat track` does (the
+/// seeding context is rebuilt from `config` each night: it is deterministic).
 pub fn advance<'a>(
-    collection: BranchCollection<'a, 'a>,
+    collection: BranchCollection,
     obs_dataset: &ObsDataset,
     night_id: NightId,
     config: &'a EngineConfig,
     ctx: &'a KalmanContext,
-) -> BranchCollection<'a, 'a> {
+) -> BranchCollection {
     let step = collection.current_step;
     collection
         .advance_one_night(
@@ -407,6 +393,7 @@ pub fn advance<'a>(
             obs_dataset,
             config,
             ctx,
+            &super::seeding_context(config),
             step,
             Some(night_id),
         )

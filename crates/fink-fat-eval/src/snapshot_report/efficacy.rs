@@ -15,14 +15,14 @@ use photom::{
 };
 use serde::{Deserialize, Serialize};
 
-use fink_fat_engine::topocentric_kf::branching::BranchCollection;
+use fink_fat_engine::tracking::BranchCollection;
 
 use crate::{
     length_bin::LengthBin,
+    obs_truth::{ObsTrajLookup, SeedPurity},
     population::Population,
-    seed_bank_report::ground_truth::{ObsTrajLookup, SeedPurity},
+    stats::{MetricStats, fmt_stats, metric_stats},
     tracking_report::gold_trajectory::GoldTrajectoryTracker,
-    trajectory_processing::{MetricStats, fmt_stats, metric_stats},
 };
 
 /// Final classification of one ground-truth trajectory against the
@@ -132,18 +132,14 @@ pub struct ReconstructionEfficacy {
 ///
 /// A lineage purged for staleness stops being propagated but keeps its arc
 /// (see
-/// [`ArchivedTrajectory`](fink_fat_engine::topocentric_kf::branching::ArchivedTrajectory)).
+/// [`ArchivedTrajectory`](fink_fat_engine::tracking::ArchivedTrajectory)).
 /// Reading only `collection.branches` would therefore report every such
 /// lineage as though it had never been reconstructed — which, measured on a
 /// 200-night run, was 23 % of all trackable trajectories.
 ///
 /// Returned as an indexable `Vec` because [`compute_reconstruction_efficacy`]
 /// stores positions into it and re-reads them later.
-///
-/// Public so every consumer indexes the *same* pool in the *same* order —
-/// the fragment-linkage shadow study reports positions in this list, and they
-/// would be meaningless if it built its own ordering.
-pub fn all_reconstructions<'c>(collection: &'c BranchCollection<'_, '_>) -> Vec<&'c [ObsId]> {
+pub fn all_reconstructions(collection: &BranchCollection) -> Vec<&[ObsId]> {
     collection
         .branches
         .iter()
@@ -169,7 +165,7 @@ pub fn all_reconstructions<'c>(collection: &'c BranchCollection<'_, '_>) -> Vec<
 /// the `.rkyv` file. Counting archived arcs here narrows that gap: a night
 /// whose lineages have all since gone stale is still represented.
 pub fn determine_last_processed_night(
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     obs_to_night: &AHashMap<ObsId, NightId>,
 ) -> Option<NightId> {
     all_reconstructions(collection)
@@ -212,7 +208,7 @@ pub fn build_gold_tracker_for_processed_nights(
 }
 
 pub fn compute_reconstruction_efficacy(
-    collection: &BranchCollection<'_, '_>,
+    collection: &BranchCollection,
     ground_truth: &ObsTrajLookup,
     gold_tracker: &GoldTrajectoryTracker,
     traj_population: &AHashMap<TrajId, Population>,
@@ -227,14 +223,9 @@ pub fn compute_reconstruction_efficacy(
     )
 }
 
-/// Same report, scored over an arbitrary set of reconstructions rather than
-/// over a collection's own.
-///
-/// Exists so fragment linkage can be evaluated on exactly the same footing as
-/// the raw run: merging produces a *different set of reconstructions*, and the
-/// only trustworthy way to judge it is to score both through identical code
-/// and read the difference line by line.
-pub fn compute_reconstruction_efficacy_for(
+/// [`compute_reconstruction_efficacy`] over an explicit list of
+/// reconstructions ([`all_reconstructions`] of the collection).
+fn compute_reconstruction_efficacy_for(
     reconstructions: &[&[ObsId]],
     ground_truth: &ObsTrajLookup,
     gold_tracker: &GoldTrajectoryTracker,

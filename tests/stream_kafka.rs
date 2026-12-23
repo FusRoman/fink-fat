@@ -50,7 +50,7 @@ use common::{
         FINK_SHAPED_SCHEMA, TestTopic, alert_messages, bootstrap, create_topic, kafka_config,
         produce, produce_alerts, resolve_bootstrap, unique_name, with_millisecond_arrivals,
     },
-    load_fixture, night_fingerprint,
+    load_fixture, night_fingerprint, seeding_context,
     sql::{
         UNREACHABLE_DATABASE_URL, assert_tables_match_convert, connect, database, digest, file_len,
         final_collection, kalman_context, last_synced_night, lock_database, recorded_run, replay,
@@ -58,7 +58,10 @@ use common::{
     },
     stream::{engine_config, storage_dir, synthetic_alerts},
 };
-use fink_fat_engine::engine_config::{EngineConfig, kalman_context::KalmanContext};
+use fink_fat_engine::{
+    engine_config::{EngineConfig, kalman_context::KalmanContext},
+    seeding::SeedingContext,
+};
 use fink_fat_io::{archive, snapshot};
 use fink_fat_stream::{
     AlertRecord, AlertSource, DatabaseConfig, Driver, DriverConfig, DriverStats, ReplaySource,
@@ -79,9 +82,9 @@ const PARTITIONS: i32 = 4;
 
 /// Everything two runs must agree on, read back from storage (as in
 /// `stream_resume.rs`).
-fn final_state(ctx: &KalmanContext, config: &EngineConfig) -> (String, String, u64) {
+fn final_state(config: &EngineConfig) -> (String, String, u64) {
     let paths = StreamPaths::under(config);
-    let collection = snapshot::load(&paths.snapshot, ctx, config).expect("load final snapshot");
+    let collection = snapshot::load(&paths.snapshot).expect("load final snapshot");
     let last_closed = collection
         .last_closed_night_id
         .expect("the run closed nights");
@@ -99,6 +102,7 @@ fn kafka_driver<'a>(
     config: KafkaConfig,
     database: Option<DatabaseConfig>,
     ctx: &'a KalmanContext,
+    seeding: &'a SeedingContext,
     engine_config: &'a EngineConfig,
 ) -> Driver<'a, 'a, KafkaSource> {
     let source = KafkaSource::new(config).expect("create Kafka source");
@@ -106,7 +110,7 @@ fn kafka_driver<'a>(
         database,
         ..DriverConfig::default()
     };
-    Driver::new(source, driver_config, ctx, engine_config).expect("start driver")
+    Driver::new(source, driver_config, ctx, seeding, engine_config).expect("start driver")
 }
 
 /// Step `driver` until `done`, failing after [`BROKER_TIMEOUT`].
@@ -126,10 +130,11 @@ fn step_until(
 fn replay_reference(
     alerts: &[fink_fat_stream::AlertRecord],
     ctx: &KalmanContext,
+    seeding: &SeedingContext,
     config: &EngineConfig,
 ) -> DriverStats {
     let source = ReplaySource::from_records(alerts.to_vec(), 20);
-    Driver::new(source, DriverConfig::default(), ctx, config)
+    Driver::new(source, DriverConfig::default(), ctx, seeding, config)
         .expect("start driver")
         .run()
         .expect("reference run")
@@ -149,15 +154,23 @@ fn assert_kafka_run_matches_the_replay(partitions: i32) {
     let reference_ctx =
         fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
             .expect("load the ephemeris");
-    let reference = replay_reference(&alerts, &reference_ctx, &reference_config);
+    let reference_seeding = seeding_context(&reference_config);
+    let reference = replay_reference(
+        &alerts,
+        &reference_ctx,
+        &reference_seeding,
+        &reference_config,
+    );
 
     let config = engine_config(&storage_dir(&tmp, "kafka"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
     let mut driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
         None,
         &ctx,
+        &seeding,
         &config,
     );
     step_until(&mut driver, "every alert", |driver| {
@@ -183,10 +196,7 @@ fn assert_kafka_run_matches_the_replay(partitions: i32) {
     );
     assert_eq!(stats.n_late, 0, "no alert reaches a closed night");
     assert_eq!(stats.n_nights_closed, reference.n_nights_closed);
-    assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config)
-    );
+    assert_eq!(final_state(&config), final_state(&reference_config));
 }
 
 #[test]
@@ -214,16 +224,24 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
     let reference_ctx =
         fink_fat_io::ephem::build_kalman_context(&reference_config.kalman_shared_context)
             .expect("load the ephemeris");
-    replay_reference(&alerts, &reference_ctx, &reference_config);
+    let reference_seeding = seeding_context(&reference_config);
+    replay_reference(
+        &alerts,
+        &reference_ctx,
+        &reference_seeding,
+        &reference_config,
+    );
 
     // First run: stop gracefully mid-night.
     let config = engine_config(&storage_dir(&tmp, "kafka"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
     let mut first = kafka_driver(
         kafka_config(&bootstrap, &topic, &group),
         None,
         &ctx,
+        &seeding,
         &config,
     );
     step_until(&mut first, "a mid-night stop point", |driver| {
@@ -247,6 +265,7 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
         kafka_config(&bootstrap, &topic, &group),
         None,
         &ctx,
+        &seeding,
         &config,
     );
     assert_eq!(
@@ -272,10 +291,7 @@ fn assert_a_stopped_run_resumes(partitions: i32) {
         resumed.n_late, 0,
         "no alert of a closed night is redelivered"
     );
-    assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config)
-    );
+    assert_eq!(final_state(&config), final_state(&reference_config));
 }
 
 #[test]
@@ -303,10 +319,12 @@ fn a_kafka_run_publishes_what_convert_would_load() {
 
     let config = engine_config(&storage_dir(&tmp, "kafka"));
     let ctx = kalman_context(&config);
+    let seeding = seeding_context(&config);
     let mut driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
         Some(database(&database_url())),
         &ctx,
+        &seeding,
         &config,
     );
     step_until(&mut driver, "every alert", |driver| {
@@ -321,7 +339,7 @@ fn a_kafka_run_publishes_what_convert_would_load() {
     assert_eq!(stats.n_observations_inserted, alerts.len() as u64);
     assert_eq!(file_len(&StreamPaths::under(&config).sql_outbox), 0);
 
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     assert_eq!(
         last_synced_night(&mut client),
         collection.last_closed_night_id.map(|n| i64::from(n.0))
@@ -361,7 +379,6 @@ fn assert_a_stopped_run_publishes_every_row_once(
     // Reference: an uninterrupted replay, its observations and table sizes.
     reset_database(&mut client);
     let reference_config = engine_config(&storage_dir(&tmp, "reference"));
-    let reference_ctx = kalman_context(&reference_config);
     replay(alerts.clone(), database(&database_url()), &reference_config);
     let reference_observations = digest(&mut client, "observations");
     let reference_sizes = table_sizes(&mut client);
@@ -370,6 +387,7 @@ fn assert_a_stopped_run_publishes_every_row_once(
     // First run: stop gracefully mid-night.
     let config = engine_config(&storage_dir(&tmp, "kafka"));
     let ctx = kalman_context(&config);
+    let seeding = seeding_context(&config);
     let first_url = if first_run_reaches_the_database {
         database_url()
     } else {
@@ -379,6 +397,7 @@ fn assert_a_stopped_run_publishes_every_row_once(
         kafka_config(&bootstrap, &topic, &group),
         Some(database(&first_url)),
         &ctx,
+        &seeding,
         &config,
     );
     step_until(&mut first, "a mid-night stop point", |driver| {
@@ -400,6 +419,7 @@ fn assert_a_stopped_run_publishes_every_row_once(
         kafka_config(&bootstrap, &topic, &group),
         Some(database(&database_url())),
         &ctx,
+        &seeding,
         &config,
     );
     step_until(&mut second, "the remaining alerts", |driver| {
@@ -416,13 +436,13 @@ fn assert_a_stopped_run_publishes_every_row_once(
         "every observation inserted once over the two runs"
     );
     assert_eq!(
-        final_state(&ctx, &config),
-        final_state(&reference_ctx, &reference_config),
+        final_state(&config),
+        final_state(&reference_config),
         "the state of an uninterrupted replay"
     );
     assert_eq!(digest(&mut client, "observations"), reference_observations);
     assert_eq!(table_sizes(&mut client), reference_sizes);
-    let collection = final_collection(&ctx, &config);
+    let collection = final_collection(&config);
     assert_eq!(recorded_run(&mut client), Some(run_position(&collection)));
     assert_tables_match_convert(&mut client, &collection, "resumed Kafka run");
 }
@@ -563,11 +583,13 @@ fn a_raised_stop_flag_stops_without_closing_the_night() {
     let config = engine_config(&storage_dir(&tmp, "kafka"));
     let ctx = fink_fat_io::ephem::build_kalman_context(&config.kalman_shared_context)
         .expect("load the ephemeris");
+    let seeding = seeding_context(&config);
     let topic = TestTopic::new(&bootstrap, "stop");
     let driver = kafka_driver(
         kafka_config(&bootstrap, &topic, &unique_name("group")),
         None,
         &ctx,
+        &seeding,
         &config,
     );
     let started = Instant::now();

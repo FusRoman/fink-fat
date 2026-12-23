@@ -21,21 +21,15 @@ use indicatif::{ProgressBar, ProgressStyle};
 use postgres::{Transaction, binary_copy::BinaryCopyInWriter, types::Type};
 
 use crate::build::classify_rows_in_parallel;
-use crate::family::DynamicalFamily;
 use crate::rows::{
-    ArchivedRow, BranchBestStateRow, BranchObservationRow, BranchRow, HypothesisRow, KfBankRow,
-    KfStateFields, KfStateRow, ObservationRow,
+    ArchivedRow, BranchObservationRow, BranchRow, KfStateFields, KfStateRow, ObservationRow,
 };
-
-/// Dynamical family, semi-major axis and eccentricity of one `kf_state` row,
-/// as returned by [`classify_rows_in_parallel`].
-pub type Classification = (DynamicalFamily, f64, f64);
 
 /// Columns shared by the `kf_state` and `archived_trajectories` `COPY`
 /// statements — both tables carry a full [`KfStateFields`] plus their own
 /// leading/trailing columns (see [`copy_kf_state`]/[`copy_archived_trajectories`]).
 const KF_STATE_COLUMN_NAMES: &str = "ra, dec, ra_dot, dec_dot, rho, rho_dot, covariance, epoch, \
-     r_obs_x, r_obs_y, r_obs_z, v_obs_x, v_obs_y, v_obs_z, universal_anomaly, kalman_gain, nis_ema";
+     r_obs_x, r_obs_y, r_obs_z, v_obs_x, v_obs_y, v_obs_z, universal_anomaly, nis_ema";
 
 /// [`Type`] list matching [`KF_STATE_COLUMN_NAMES`], in the same order.
 const KF_STATE_COLUMN_TYPES: &[Type] = &[
@@ -54,7 +48,6 @@ const KF_STATE_COLUMN_TYPES: &[Type] = &[
     Type::FLOAT8,
     Type::FLOAT8,
     Type::FLOAT8,
-    Type::FLOAT8_ARRAY,
     Type::FLOAT8,
 ];
 
@@ -220,44 +213,6 @@ pub fn copy_branches(
     Ok(())
 }
 
-/// Bulk-loads `rows` into `kf_bank`.
-///
-/// # Arguments
-///
-/// * `transaction` — the transaction [`crate::write_bulk_tables`] runs the
-///   whole conversion in.
-/// * `rows` — every row to insert.
-/// * `pb` — ticked once per row.
-///
-/// # Errors
-///
-/// Any Postgres error while opening the `COPY` sink, writing a row, or
-/// finishing the writer, as a [`postgres::Error`].
-pub fn copy_kf_bank(
-    transaction: &mut Transaction<'_>,
-    rows: &[KfBankRow],
-    pb: &ProgressBar,
-) -> Result<(), postgres::Error> {
-    pb.println(format!("Copying {} rows into kf_bank...", rows.len()));
-    let sink = transaction.copy_in(
-        "COPY kf_bank (branch_id, n_steps, absolute_magnitude_estimate, \
-         absolute_magnitude_sample_count) FROM STDIN BINARY",
-    )?;
-    let mut writer =
-        BinaryCopyInWriter::new(sink, &[Type::INT8, Type::INT8, Type::FLOAT8, Type::INT4]);
-    for row in rows {
-        writer.write(&[
-            &row.branch_id,
-            &row.n_steps,
-            &row.absolute_magnitude_estimate,
-            &row.absolute_magnitude_sample_count,
-        ])?;
-        pb.inc(1);
-    }
-    writer.finish()?;
-    Ok(())
-}
-
 /// Bulk-loads `rows` into `branch_observations`.
 ///
 /// # Arguments
@@ -291,78 +246,17 @@ pub fn copy_branch_observations(
     Ok(())
 }
 
-/// Bulk-loads `rows` into `hypotheses`.
-///
-/// # Arguments
-///
-/// * `transaction` — the transaction [`crate::write_bulk_tables`] runs the
-///   whole conversion in.
-/// * `rows` — every row to insert.
-/// * `pb` — ticked once per row.
-///
-/// # Errors
-///
-/// Any Postgres error while opening the `COPY` sink, writing a row, or
-/// finishing the writer, as a [`postgres::Error`].
-pub fn copy_hypotheses(
-    transaction: &mut Transaction<'_>,
-    rows: &[HypothesisRow],
-    pb: &ProgressBar,
-) -> Result<(), postgres::Error> {
-    pb.println(format!("Copying {} rows into hypotheses...", rows.len()));
-    let sink = transaction.copy_in(
-        "COPY hypotheses (hypothesis_id, branch_id, local_hyp_id, log_weight, recent_log_liks) \
-         FROM STDIN BINARY",
-    )?;
-    let mut writer = BinaryCopyInWriter::new(
-        sink,
-        &[
-            Type::INT8,
-            Type::INT8,
-            Type::INT8,
-            Type::FLOAT8,
-            Type::FLOAT8_ARRAY,
-        ],
-    );
-    for row in rows {
-        writer.write(&[
-            &row.hypothesis_id,
-            &row.branch_id,
-            &row.local_hyp_id,
-            &row.log_weight,
-            &row.recent_log_liks,
-        ])?;
-        pb.inc(1);
-    }
-    writer.finish()?;
-    Ok(())
-}
-
-/// Classifies every `kf_state` row's dynamical family, in parallel
-/// ([`classify_rows_in_parallel`]), ahead of the necessarily sequential
-/// write loops (one shared `Transaction`/`COPY` stream). Computed once and
-/// shared by [`copy_kf_state`] and [`copy_branch_best_state`].
-///
-/// # Arguments
-///
-/// * `rows` — every `kf_state` row.
-///
-/// # Returns
-///
-/// One [`Classification`] per row, in the same order.
-pub fn classify_kf_state_rows(rows: &[KfStateRow]) -> Vec<Classification> {
-    let field_refs: Vec<&KfStateFields> = rows.iter().map(|row| &row.fields).collect();
-    classify_rows_in_parallel(&field_refs)
-}
-
 /// Bulk-loads `rows` into `kf_state`.
 ///
+/// Classifies every row's dynamical family in parallel
+/// ([`classify_rows_in_parallel`]) ahead of the necessarily sequential write
+/// loop (one shared `Transaction`/`COPY` stream).
+///
 /// # Arguments
 ///
 /// * `transaction` — the transaction [`crate::write_bulk_tables`] runs the
 ///   whole conversion in.
 /// * `rows` — every row to insert.
-/// * `classifications` — [`classify_kf_state_rows`] of `rows`, index-aligned.
 /// * `pb` — ticked once per row.
 ///
 /// # Errors
@@ -372,26 +266,32 @@ pub fn classify_kf_state_rows(rows: &[KfStateRow]) -> Vec<Classification> {
 pub fn copy_kf_state(
     transaction: &mut Transaction<'_>,
     rows: &[KfStateRow],
-    classifications: &[Classification],
     pb: &ProgressBar,
 ) -> Result<(), postgres::Error> {
     pb.println(format!("Copying {} rows into kf_state...", rows.len()));
     let sink = transaction.copy_in(&format!(
-        "COPY kf_state (hypothesis_id, {KF_STATE_COLUMN_NAMES}, dynamic_family, semi_major_axis, eccentricity) FROM STDIN BINARY"
+        "COPY kf_state (branch_id, n_steps, absolute_magnitude_estimate, \
+         absolute_magnitude_sample_count, {KF_STATE_COLUMN_NAMES}, dynamic_family, \
+         semi_major_axis, eccentricity) FROM STDIN BINARY"
     ))?;
 
-    let mut types = vec![Type::INT8];
+    let mut types = vec![Type::INT8, Type::INT8, Type::FLOAT8, Type::INT4];
     types.extend_from_slice(KF_STATE_COLUMN_TYPES);
     types.push(Type::TEXT);
     types.push(Type::FLOAT8);
     types.push(Type::FLOAT8);
 
     let mut writer = BinaryCopyInWriter::new(sink, &types);
+    let field_refs: Vec<&KfStateFields> = rows.iter().map(|row| &row.fields).collect();
+    let classifications = classify_rows_in_parallel(&field_refs);
     for (row, (dyn_family, semi_major, eccentricity)) in rows.iter().zip(classifications) {
         let f = &row.fields;
 
         writer.write(&[
-            &row.hypothesis_id,
+            &row.branch_id,
+            &row.n_steps,
+            &row.absolute_magnitude_estimate,
+            &row.absolute_magnitude_sample_count,
             &f.ra,
             &f.dec,
             &f.ra_dot,
@@ -407,81 +307,10 @@ pub fn copy_kf_state(
             &f.v_obs_y,
             &f.v_obs_z,
             &f.universal_anomaly,
-            &f.kalman_gain,
             &f.nis_ema,
             &dyn_family.label(),
-            semi_major,
-            eccentricity,
-        ])?;
-        pb.inc(1);
-    }
-    writer.finish()?;
-    Ok(())
-}
-
-/// Bulk-loads `rows` into `branch_best_state`: each branch's best
-/// hypothesis' family, (a, e) and attributable state, copied from its
-/// `kf_state` row so the explorer's homepage reads one narrow table instead
-/// of probing `hypotheses` and `kf_state` once per branch.
-///
-/// # Arguments
-///
-/// * `transaction` — the transaction [`crate::write_bulk_tables`] runs the
-///   whole conversion in.
-/// * `rows` — one row per branch with at least one hypothesis.
-/// * `kf_state_rows` — the `kf_state` rows `rows` index into.
-/// * `classifications` — [`classify_kf_state_rows`] of `kf_state_rows`,
-///   index-aligned, so the family and (a, e) are exactly those of the
-///   matching `kf_state` row.
-/// * `pb` — ticked once per row.
-///
-/// # Errors
-///
-/// Any Postgres error while opening the `COPY` sink, writing a row, or
-/// finishing the writer, as a [`postgres::Error`].
-pub fn copy_branch_best_state(
-    transaction: &mut Transaction<'_>,
-    rows: &[BranchBestStateRow],
-    kf_state_rows: &[KfStateRow],
-    classifications: &[Classification],
-    pb: &ProgressBar,
-) -> Result<(), postgres::Error> {
-    pb.println(format!(
-        "Copying {} rows into branch_best_state...",
-        rows.len()
-    ));
-    let sink = transaction.copy_in(
-        "COPY branch_best_state (branch_id, hypothesis_id, dynamic_family, semi_major_axis, \
-         eccentricity, ra, dec, ra_dot, dec_dot, rho, rho_dot, epoch, \
-         r_obs_x, r_obs_y, r_obs_z, v_obs_x, v_obs_y, v_obs_z) FROM STDIN BINARY",
-    )?;
-    let mut types = vec![Type::INT8, Type::INT8, Type::TEXT];
-    types.extend(std::iter::repeat_n(Type::FLOAT8, 15));
-    let mut writer = BinaryCopyInWriter::new(sink, &types);
-    for row in rows {
-        let kf = &kf_state_rows[row.kf_state_index];
-        let (dyn_family, semi_major, eccentricity) = &classifications[row.kf_state_index];
-        let f = &kf.fields;
-
-        writer.write(&[
-            &row.branch_id,
-            &kf.hypothesis_id,
-            &dyn_family.label(),
-            semi_major,
-            eccentricity,
-            &f.ra,
-            &f.dec,
-            &f.ra_dot,
-            &f.dec_dot,
-            &f.rho,
-            &f.rho_dot,
-            &f.epoch,
-            &f.r_obs_x,
-            &f.r_obs_y,
-            &f.r_obs_z,
-            &f.v_obs_x,
-            &f.v_obs_y,
-            &f.v_obs_z,
+            &semi_major,
+            &eccentricity,
         ])?;
         pb.inc(1);
     }
@@ -567,7 +396,6 @@ pub fn copy_archived_trajectories(
             &f.v_obs_y,
             &f.v_obs_z,
             &f.universal_anomaly,
-            &f.kalman_gain,
             &f.nis_ema,
             &dyn_family.label(),
             &semi_major,
