@@ -335,16 +335,17 @@ mod step {
         let sigma_sky = predicted.kf().sky_covariance();
         let region = predicted
             .search_region(
+                settings.filter.kalman,
                 settings.filter.lineage,
                 advance_params.obs_noise.into(),
                 advance_params.radius_strategy,
             )
             .ok_or("the predicted sky covariance is not positive definite")?;
         let nis = predicted
-            .normalized_innovation_squared(observation)
+            .normalized_innovation_squared(settings.filter.kalman, observation)
             .ok_or("the innovation covariance is singular")?;
         let log_likelihood = predicted
-            .predictive_likelihood(observation)
+            .predictive_likelihood(settings.filter.kalman, observation)
             .max(f64::MIN_POSITIVE)
             .ln();
 

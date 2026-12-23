@@ -3107,6 +3107,7 @@ dependencies = [
  "fink-fat-engine",
  "fink-fat-io",
  "fink-fat-orbit",
+ "fink-fat-stream",
  "hifitime",
  "indicatif",
  "nalgebra 0.34.2",

@@ -94,6 +94,40 @@ and uses [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **One measurement model for the Kalman filter** (`fink-fat-engine`):
+  - The innovation covariance is `S = H P Hᵀ + R_eff`, with
+    `R_eff = R + σ_model²·I`. `R` holds the alert's own errors and
+    `σ_model` is the new key `kalman.model_noise` (an angle, default 0). It
+    replaces an implicit floor on `det(S)` (1e-20 rad⁴, an effective σ of
+    2–6″) that acted as an undeclared model noise. The regularization of
+    `S` is now purely relative.
+  - Each detection is gated once, on its own innovation, in the candidate
+    search. The same innovation serves the likelihood of the cascade and
+    the LLR, and the Kalman update (`PredictedFilter::branch_with_innovation`,
+    `Branch::from_update`). Previously the gate and the ranking used a
+    search covariance built from the nominal `obs_noise`, while the update
+    gated again on a different `S`. The search region (`obs_noise`) now only
+    sets the cone, regularized like `S` and including `σ_model`.
+  - The angular variance floor of `P` (`min_angular_variance_ratio`) keeps
+    following the alert's own `R`.
+  - The light time is computed by one fixed point (`kalman::light_time`),
+    shared by the prediction and the initialization from an orbit.
+  - Calibration: `mot_analysis` (fink-fat-eval) now reports the NIS of the
+    true associations against χ²(2). On the simulated LSST alerts it follows
+    χ²(2) with `model_noise = 0` and `q0 = 1e-13`. The reference
+    configurations now use these values and gate at the 99.999 % χ²(2)
+    quantile (`gate_chi2: 23.03`, was 100). On the smoke bench (10 % of the
+    objects, 83 nights), versus the previous model: 79 % fewer foreign
+    detections, 77 % fewer permuted lineages, purity 99.06 → 99.80 %, and
+    the share of observable objects tracked unchanged (84.86 → 84.88 %).
+  - API: `KalmanFilter::innovation`, `PredictedFilter::search_region`,
+    `predictive_likelihood` and `find_candidates` take the `KalmanConfig`;
+    `CandidateMatch` carries its `Innovation`.
+- **`fink-fat-eval` reads the alerts like the stream**: the binaries take
+  `--stream-config` (a replay source) and `--truth` (`diaSourceId`,
+  `ObjID`) instead of `--alerts` and `--config`. The alerts are read and
+  converted by `fink-fat-stream` and `photom::io::lsst_alert`, and the truth
+  gives the trajectory of each alert.
 - **Engine modules reorganized** (`fink-fat-engine`): `topocentric_kf` is
   split into `kalman`, `ephemeris` and `tracking`.
   - `kalman` is the topocentric Kalman filter on its own: `KalmanFilter`

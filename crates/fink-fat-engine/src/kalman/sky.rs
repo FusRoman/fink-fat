@@ -41,19 +41,6 @@ const SKY_COVARIANCE_JITTER_RATIO: f64 = 1e-6;
 /// jitter is never exactly zero.
 const SKY_COVARIANCE_JITTER_ABS: f64 = 1e-20;
 
-/// Smallest `det(S)` (rad⁴) [`regularize_covariance_2x2`] lets through: a
-/// floor on the innovation covariance, `σ ≈ 2″` per axis.
-///
-/// Not a numerical safeguard — [`MIN_RELATIVE_DET_RATIO`] is — but a model
-/// term: below it, `S` is inflated (by the jitter escalation, so in steps of
-/// up to ×10) until `det(S)` reaches it, and the gate, the likelihood and
-/// the Kalman gain all see a sky uncertainty of at least ~2″. It covers what
-/// the two-body model leaves out (aberration, perturbations): measured on
-/// the smoke benchmark, a purely relative floor (the filter trusting its own
-/// sub-arcsecond `S`) multiplied the foreign detections of the kept
-/// lineages by 4.5 and lowered their purity from 99.01 % to 98.83 %.
-pub(crate) const MIN_INNOVATION_DETERMINANT: f64 = 1e-20;
-
 /// How confidently positive `det(S)` must be, relative to `trace(S)²`,
 /// before [`regularize_covariance_2x2`] considers a candidate matrix "safe"
 /// — i.e. safely above the floating-point round-off floor of the direct
@@ -110,11 +97,6 @@ const MAX_REGULARIZE_ROUNDS: u32 = 8;
 /// ([`Innovation`](super::Innovation)), so the gate and the update see the
 /// same `S`.
 ///
-/// It also floors `det(S)` at `MIN_INNOVATION_DETERMINANT` = `1e-20` rad⁴ (`σ ≈ 2″`
-/// per axis), a deliberate model term: below it, `S` is inflated, so the
-/// gate, the likelihood and the gain never see a sky uncertainty under ~2″
-/// (measured: removing it costs purity).
-///
 /// # What it does *not* do
 ///
 /// It does not touch `P` itself — only the 2×2 `S` derived from it, at the
@@ -145,7 +127,11 @@ pub fn regularize_covariance_2x2(s: Matrix2<f64>) -> Matrix2<f64> {
         .max(a0.abs())
         .max(d0.abs())
         .max(SKY_COVARIANCE_JITTER_ABS);
-    let min_det = (scale * scale * MIN_RELATIVE_DET_RATIO).max(MIN_INNOVATION_DETERMINANT);
+    // Relative only: `scale` (rad²) is floored, so `min_det` (rad⁴) stays
+    // positive. An absolute floor in rad⁴ would be a variance scale of its
+    // own and inflate every tight covariance; the model's own error is
+    // `KalmanConfig::model_noise`, added to `R` before this point.
+    let min_det = scale * scale * MIN_RELATIVE_DET_RATIO;
 
     // Fast path: already comfortably positive-definite by direct
     // recomputation — leave it untouched (no perturbation of an

@@ -310,6 +310,7 @@ fn the_lineage_filter_extends_the_lineage_on_a_later_night() {
     let params = &config.advance_params;
     let region = predicted
         .search_region(
+            &ctx.config,
             &config.lineage_filter,
             params.obs_noise.into(),
             params.radius_strategy,
@@ -320,13 +321,13 @@ fn the_lineage_filter_extends_the_lineage_on_a_later_night() {
     let gate_chi2 = config.lineage_filter.gate_chi2;
     assert!(region.prediction.contains(coord.ra, coord.dec, gate_chi2));
     let nis = predicted
-        .normalized_innovation_squared(obs)
+        .normalized_innovation_squared(&ctx.config, obs)
         .expect("invertible innovation covariance");
     assert!(nis <= gate_chi2, "NIS {nis} outside the gate");
 
     // The extension: a positive likelihood, the detection appended to the
     // history, and a sky uncertainty the update reduced.
-    assert!(predicted.predictive_likelihood(obs) > 0.0);
+    assert!(predicted.predictive_likelihood(&ctx.config, obs) > 0.0);
     let extended = predicted
         .branch_with(FilterModel::new(&ctx, &config.lineage_filter), obs)
         .expect("in the gate");

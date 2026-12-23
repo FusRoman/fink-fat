@@ -77,8 +77,8 @@ const MAX_LIKELIHOOD: f64 = 1e300;
 ///
 /// # Arguments
 /// * `likelihood_z` – Predictive likelihood `L(z)` of the candidate
-///   observation under the lineage's filter, e.g. from
-///   [`PredictedFilter::predictive_likelihood`](crate::tracking::lineage_filter::PredictedFilter::predictive_likelihood).
+///   observation under the lineage's filter: the density of its own
+///   innovation ([`Innovation::density`](crate::kalman::Innovation::density)).
 /// * `clutter_density` – Local alert density `λ_clutter` (alerts per
 ///   steradian), e.g. from
 ///   [`local_clutter_density`](crate::sky_index::clutter_density::local_clutter_density).

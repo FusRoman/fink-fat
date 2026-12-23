@@ -11,7 +11,11 @@ healpix_depth: 8
 kalman_shared_context:
   config:
     dt_ref: 1.0
-    q0: 1e-12
+    # Calibrated so that the NIS of the true associations follows chi2(2)
+    # (mot_analysis, fink-fat-eval, on simulated LSST alerts).
+    q0: 1e-13
+    # The alert errors alone explain the residuals: no model noise.
+    model_noise: "0 arcsec"
     inflation_chi2_threshold: 5.991
     max_inflation: 5.0
     min_angular_variance_ratio: 0.3
@@ -88,7 +92,8 @@ lifecycle:
   protected_min_nights: 2
 
 lineage_filter:
-  gate_chi2: 100.0
+  # 99.999 % quantile of chi2(2), S being consistent (see q0).
+  gate_chi2: 23.03
   search_region_chi2: 100.0
 
   # IAU slope parameter G for the H-G phase correction; null disables it.

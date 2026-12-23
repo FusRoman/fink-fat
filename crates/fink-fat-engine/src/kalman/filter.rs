@@ -178,11 +178,18 @@ impl KalmanFilter {
     }
 
     /// The innovation of the sky measurement `z` against this filter, which
-    /// must already sit at `z`'s epoch ([`Self::predict`]).
+    /// must already sit at `z`'s epoch ([`Self::predict`]), with the model
+    /// noise of `config` ([`KalmanConfig::model_noise`]).
     ///
     /// `None` when the innovation covariance is not invertible.
-    pub fn innovation(&self, z: &EquCoord) -> Option<Innovation> {
-        Innovation::new(self.state[0], self.state[1], self.sky_covariance(), z)
+    pub fn innovation(&self, config: &KalmanConfig, z: &EquCoord) -> Option<Innovation> {
+        Innovation::new(
+            self.state[0],
+            self.state[1],
+            self.sky_covariance(),
+            z,
+            config.model_noise,
+        )
     }
 
     /// The filter updated with the measurement `innovation` was computed

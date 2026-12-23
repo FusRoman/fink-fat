@@ -75,18 +75,19 @@ pub fn predictive_error_box(
 ) -> Option<PredictedErrorBox> {
     let advance_params = &engine_config.advance_params;
 
-    let region = filter
+    let predicted = filter
         .predict_to(
             &kalman_context.config,
             next_night.epoch,
             &next_night.observer,
         )
-        .ok()?
-        .search_region(
-            &engine_config.lineage_filter,
-            advance_params.obs_noise.into(),
-            advance_params.radius_strategy,
-        )?;
+        .ok()?;
+    let region = predicted.search_region(
+        &kalman_context.config,
+        &engine_config.lineage_filter,
+        advance_params.obs_noise.into(),
+        advance_params.radius_strategy,
+    )?;
 
     let radius_arcsec = region.radius_rad.to_degrees() * 3600.0;
     if !radius_arcsec.is_finite() {
@@ -95,6 +96,8 @@ pub fn predictive_error_box(
 
     let candidates = find_candidates(
         &region,
+        predicted.kf(),
+        &kalman_context.config,
         &next_night.bucket_index,
         spatial_binner,
         engine_config.lineage_filter.gate_chi2,

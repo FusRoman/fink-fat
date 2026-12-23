@@ -20,7 +20,7 @@
 //! perturbations, non-gravitational forces) — see `propagate_covariance`.
 //! Annual aberration is not modelled.
 
-use nalgebra::{Matrix6, Vector3, Vector6};
+use nalgebra::{Matrix6, Vector6};
 use outfit::{
     OutfitError,
     kepler::{SolverParams, SolverType, propagate_universal},
@@ -35,6 +35,7 @@ use super::{
     config::KalmanConfig,
     constants::{C_AU_PER_DAY, MAX_RHO_AU, MIN_RHO_AU},
     filter::KalmanFilter,
+    light_time::{LIGHT_TIME_MAX_ITERS, LIGHT_TIME_TAU_TOL_DAYS, refine_light_time_tau},
     observer::Observer,
 };
 
@@ -259,63 +260,6 @@ fn build_keplerian_stm(f: f64, g: f64, f_dot: f64, g_dot: f64) -> Matrix6<f64> {
     stm.fixed_view_mut::<3, 3>(3, 0).copy_from(&(f_dot * i3));
     stm.fixed_view_mut::<3, 3>(3, 3).copy_from(&(g_dot * i3));
     stm
-}
-
-/// Maximum number of fixed-point refinements for the light-time delay `τ`
-/// (see [`refine_light_time_tau`]). `ρ` is usually well constrained enough
-/// that one refinement suffices (the original behaviour, preserved as
-/// `max_iters = 2`), but this bounds a real convergence loop instead of
-/// assuming it, so poorly-constrained states (a young lineage, or a fast
-/// NEO-like `ρ̇`) get the extra iterations they need.
-const LIGHT_TIME_MAX_ITERS: usize = 5;
-
-/// Convergence tolerance on `τ` (days) for [`refine_light_time_tau`]. Loose
-/// relative to `τ`'s own magnitude (minutes, i.e. ~1e-3 day for a typical
-/// MBA) but tight enough that the residual along-track bias it leaves
-/// behind (`tol_days × angular_rate`) is negligible at any realistic rate.
-const LIGHT_TIME_TAU_TOL_DAYS: f64 = 1e-9;
-
-/// Fixed-point refinement of the light-time delay `τ = ρ/c`: propagate the
-/// object to the candidate emission epoch `t_prop - τ` via `propagate_at`,
-/// measure the resulting range against the (reception-epoch) observer
-/// position `r_obs_new`, and update `τ` accordingly — repeating until `τ`
-/// stops moving (by more than `tol_days`) or `max_iters` is reached.
-///
-/// Generic over `propagate_at`/`extract_pos` so it can be driven by the
-/// real two-body Kepler solver in production and by closed-form synthetic
-/// motion models in tests — decoupling "is the light-time iteration itself
-/// correct" from "is the Kepler solver correct".
-///
-/// Returns `(τ, last propagation result)`, with the invariant that `result`
-/// is always `propagate_at(t_prop - τ)` for the returned `τ` — i.e. the
-/// pair is always mutually consistent, never a stale `result` paired with
-/// an unpropagated `τ` update.
-fn refine_light_time_tau<R, E>(
-    mut propagate_at: impl FnMut(f64) -> Result<R, E>,
-    extract_pos: impl Fn(&R) -> Vector3<f64>,
-    r_obs_new: Vector3<f64>,
-    t_prop: f64,
-    tau_init: f64,
-    max_iters: usize,
-    tol_days: f64,
-) -> Result<(f64, R), E> {
-    let mut tau = tau_init;
-    let mut result = propagate_at(t_prop - tau)?;
-
-    for _ in 1..max_iters {
-        let rho_emit = (extract_pos(&result) - r_obs_new).norm();
-        let tau_new = (rho_emit / C_AU_PER_DAY).max(0.0);
-        if (tau_new - tau).abs() < tol_days {
-            // `result` (propagated at the current `tau`) is already
-            // self-consistent with the range it predicts — stop without a
-            // wasted extra propagation.
-            break;
-        }
-        tau = tau_new;
-        result = propagate_at(t_prop - tau)?;
-    }
-
-    Ok((tau, result))
 }
 
 /// Build the SNC process noise matrix in Cartesian coordinates with
@@ -678,6 +622,7 @@ mod propagate_tests {
     use proptest::prelude::*;
 
     use super::*;
+    use nalgebra::Vector3;
 
     /// Independent oracle for the light-time equation `‖A − v·τ‖ = c·τ`
     /// (with `A = r0 − r_obs`, for an object moving at constant heliocentric
@@ -909,6 +854,7 @@ mod kepler_solver_tests {
     use proptest::prelude::*;
 
     use super::*;
+    use nalgebra::Vector3;
 
     const MU_SUN: f64 = outfit::GAUSS_GRAV * outfit::GAUSS_GRAV; // AU^3/day^2, heliocentric
 

@@ -6,7 +6,11 @@ storage_path: ./storage
 kalman_shared_context:
   config:
     dt_ref: 1.0
-    q0: 1e-12
+    # Calibrated so that the NIS of the true associations follows chi2(2)
+    # (mot_analysis, fink-fat-eval, on simulated LSST alerts).
+    q0: 1e-13
+    # The alert errors alone explain the residuals: no model noise.
+    model_noise: "0 arcsec"
     inflation_chi2_threshold: 5.991
     max_inflation: 5.0
     solver_type:
@@ -39,7 +43,8 @@ advance_params:
 healpix_depth: 8
 
 lineage_filter:
-  gate_chi2: 100.0
+  # 99.999 % quantile of chi2(2), S being consistent (see q0).
+  gate_chi2: 23.03
   search_region_chi2: 100.0
 
 seeding:

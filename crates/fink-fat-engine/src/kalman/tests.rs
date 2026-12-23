@@ -210,23 +210,27 @@ fn the_ra_residual_wraps_across_zero() {
     let mut filter = filter_on(&main_belt_object(), moderate_covariance());
     filter.state[0] = std::f64::consts::TAU - 1e-6;
     let z = EquCoord::new(1e-6, ARCSEC, filter.state()[1], ARCSEC);
-    let innovation = filter.innovation(&z).expect("invertible");
+    let innovation = filter
+        .innovation(&KalmanConfig::default(), &z)
+        .expect("invertible");
     assert!((innovation.residual()[0] - 2e-6).abs() < 1e-15);
     assert!(innovation.residual()[1].abs() < 1e-15);
 }
 
 proptest! {
-    /// `d²` is `νᵀ S⁻¹ ν` with `S = H P Hᵀ + R`, and the density is the
-    /// Gaussian's of [`SkyGaussian`] — up to the regularization of `S`, a
-    /// relative jitter of `1e-6` on its eigenvalues. The filter's 3″ keeps
-    /// `S` above the floor of [`sky::MIN_INNOVATION_DETERMINANT`].
+    /// `d²` is `νᵀ S⁻¹ ν` with `S = H P Hᵀ + R + σ_model²·I`, and the
+    /// density is the Gaussian's of [`SkyGaussian`] — whatever the scale of
+    /// `S`: the regularization only acts on a near-singular one.
     #[test]
     fn the_innovation_matches_an_independent_computation(
         offset_ra in -20.0f64..20.0,
         offset_dec in -20.0f64..20.0,
-        sigma in 0.05f64..2.0,
+        sigma in 0.01f64..2.0,
+        model_noise in 0.0f64..3.0,
+        covariance_scale in 1e-4f64..10.0,
     ) {
-        let filter = filter_on(&main_belt_object(), moderate_covariance() * 9.0);
+        let config = KalmanConfig { model_noise: model_noise * ARCSEC, ..KalmanConfig::default() };
+        let filter = filter_on(&main_belt_object(), moderate_covariance() * covariance_scale);
         let (ra, dec) = (filter.state()[0], filter.state()[1]);
         let z = EquCoord::new(
             ra + offset_ra * ARCSEC,
@@ -234,18 +238,25 @@ proptest! {
             dec + offset_dec * ARCSEC,
             sigma * ARCSEC,
         );
-        let innovation = filter.innovation(&z).expect("invertible");
+        let innovation = filter.innovation(&config, &z).expect("invertible");
 
         let s = filter.sky_covariance()
-            + Matrix2::from_diagonal(&Vector2::new(z.ra_error.powi(2), z.dec_error.powi(2)));
+            + Matrix2::from_diagonal(&Vector2::new(z.ra_error.powi(2), z.dec_error.powi(2)))
+            + Matrix2::identity() * config.model_noise.powi(2);
+        prop_assert!((innovation.covariance() - s).amax() <= 1e-12 * s.amax());
         let nu = Vector2::new(z.ra - ra, z.dec - dec);
         let d2 = (nu.transpose() * s.try_inverse().unwrap() * nu)[(0, 0)];
-        prop_assert!((innovation.d2() - d2).abs() < 1e-5 * d2.max(1e-3));
+        prop_assert!((innovation.d2() - d2).abs() < 1e-9 * d2.max(1e-3));
 
         let density = SkyGaussian::new(ra, dec, s).unwrap().density(z.ra, z.dec);
-        // The jitter moves `d²` by ~1e-6·d², hence `ln N` by half that.
-        let log_error = (innovation.density().ln() - density.ln()).abs();
-        prop_assert!(log_error < 1e-5 * (1.0 + d2), "Δ ln N = {log_error}, d² = {d2}");
+        if density > 0.0 {
+            let log_error = (innovation.density().ln() - density.ln()).abs();
+            prop_assert!(log_error < 1e-9 * (1.0 + d2), "Δ ln N = {log_error}, d² = {d2}");
+        } else {
+            // Far in the tail (d² of order 10³ and beyond) both densities
+            // underflow to 0.
+            prop_assert_eq!(innovation.density(), 0.0);
+        }
     }
 }
 
@@ -280,7 +291,7 @@ proptest! {
     ) {
         let config = KalmanConfig::default();
         let (predicted, z) = predicted_and_measurement([offset_ra, offset_dec], sigma);
-        let innovation = predicted.innovation(&z).expect("invertible");
+        let innovation = predicted.innovation(&config, &z).expect("invertible");
         let updated = predicted.update(&config, &innovation);
 
         let p = predicted.covariance();
@@ -315,10 +326,13 @@ proptest! {
 fn an_update_records_its_nis() {
     let config = KalmanConfig::default();
     let (predicted, z) = predicted_and_measurement([1.0, -1.0], 0.5);
-    let innovation = predicted.innovation(&z).expect("invertible");
+    let innovation = predicted.innovation(&config, &z).expect("invertible");
     let updated = predicted.update(&config, &innovation);
     assert_eq!(updated.nis_ema(), Some(innovation.d2()));
-    let again = updated.update(&config, &updated.innovation(&z).expect("invertible"));
+    let again = updated.update(
+        &config,
+        &updated.innovation(&config, &z).expect("invertible"),
+    );
     assert!(again.nis_ema().unwrap() < innovation.d2());
 }
 
@@ -326,24 +340,30 @@ fn an_update_records_its_nis() {
 fn a_measurement_on_the_prediction_leaves_the_state_unchanged() {
     let config = KalmanConfig::default();
     let (predicted, z) = predicted_and_measurement([0.0, 0.0], 0.5);
-    let updated = predicted.update(&config, &predicted.innovation(&z).expect("invertible"));
+    let updated = predicted.update(
+        &config,
+        &predicted.innovation(&config, &z).expect("invertible"),
+    );
     assert!((updated.state() - predicted.state()).amax() < 1e-15);
 }
 
 // ── Statistics ──────────────────────────────────────────────────────────────
 
-/// Over many filters drawn from their own covariance around the truth, the
-/// predicted innovation is consistent: its NIS follows `χ²(2)` — in the
-/// regime above the floor on `S` (3″ of state and measurement noise), where
-/// the filter's `S` is its own.
-#[test]
-fn the_nis_follows_a_chi2_with_two_degrees_of_freedom() {
-    let config = KalmanConfig::default();
+/// Mean NIS and fraction under the 95 % gate of `χ²(2)`, over filters drawn
+/// from their own covariance (`moderate_covariance() · covariance_scale`)
+/// around the truth, predicted one day and measured with a declared error of
+/// `sigma` arcsec — the measurement being off by that error *and* the model
+/// noise `model_noise` arcsec, which is what `model_noise` stands for.
+fn nis_statistics(model_noise: f64, sigma: f64, covariance_scale: f64) -> (f64, f64) {
+    let config = KalmanConfig {
+        model_noise: model_noise * ARCSEC,
+        ..KalmanConfig::default()
+    };
     let truth = filter_on(&main_belt_object(), Matrix6::identity() * 1e-30);
     let epoch = T0 + 1.0;
     let (true_ra, true_dec) = true_sky_position(&truth, &config, epoch);
-    let covariance = moderate_covariance() * 9.0;
-    let sigma = 3.0 * ARCSEC;
+    let covariance = moderate_covariance() * covariance_scale;
+    let total = (sigma * sigma + model_noise * model_noise).sqrt() * ARCSEC;
     let mut noise = Gaussian::new(7);
 
     let n_trials = 2_000;
@@ -356,30 +376,50 @@ fn the_nis_follows_a_chi2_with_two_degrees_of_freedom() {
         let predicted = filter
             .predict(&config, epoch, &observer_at(epoch))
             .expect("propagates");
-        let z = noisy_measurement(true_ra, true_dec, sigma, &mut noise);
-        let nis = predicted.innovation(&z).expect("invertible").d2();
+        let z = EquCoord::new(
+            true_ra + total * noise.sample(),
+            sigma * ARCSEC,
+            true_dec + total * noise.sample(),
+            sigma * ARCSEC,
+        );
+        let nis = predicted.innovation(&config, &z).expect("invertible").d2();
         sum += nis;
         n_inside_95 += usize::from(nis <= 5.991);
     }
-    let mean = sum / n_trials as f64;
-    let inside = n_inside_95 as f64 / n_trials as f64;
-    // χ²(2): mean 2, standard error of the mean 2/√n ≈ 0.045.
-    assert!((mean - 2.0).abs() < 0.2, "mean NIS {mean}");
-    // Binomial standard error √(0.95·0.05/n) ≈ 0.005.
-    assert!(
-        (inside - 0.95).abs() < 0.02,
-        "fraction inside the 95 % gate {inside}"
-    );
+    (sum / n_trials as f64, n_inside_95 as f64 / n_trials as f64)
 }
 
-/// A filter started with a 20 % range error, fed two measurements a night
-/// for ten nights, converges onto the truth. The measurements' 2.5″ keep
-/// `S` above its floor.
+/// The predicted innovation is consistent — its NIS follows `χ²(2)` — at
+/// any scale: sub-arcsecond filter and astrometry without model noise,
+/// milli-arcsecond astrometry with a 2″ model noise.
+#[test]
+fn the_nis_follows_a_chi2_with_two_degrees_of_freedom() {
+    for (model_noise, sigma, covariance_scale) in [(0.0, 0.3, 1e-2), (2.0, 0.05, 1.0)] {
+        let (mean, inside) = nis_statistics(model_noise, sigma, covariance_scale);
+        // χ²(2): mean 2, standard error of the mean 2/√n ≈ 0.045.
+        assert!(
+            (mean - 2.0).abs() < 0.2,
+            "σ_model {model_noise}″, σ {sigma}″: mean NIS {mean}"
+        );
+        // Binomial standard error √(0.95·0.05/n) ≈ 0.005.
+        assert!(
+            (inside - 0.95).abs() < 0.02,
+            "σ_model {model_noise}″, σ {sigma}″: fraction inside the 95 % gate {inside}"
+        );
+    }
+}
+
+/// A filter started with a 20 % range error, fed two sub-arcsecond
+/// measurements a night for ten nights, converges onto the truth (the
+/// two-body truth: no model noise).
 #[test]
 fn a_filter_converges_on_a_tracked_object() {
-    let config = KalmanConfig::default();
+    let config = KalmanConfig {
+        model_noise: 0.0,
+        ..KalmanConfig::default()
+    };
     let truth = filter_on(&main_belt_object(), Matrix6::identity() * 1e-30);
-    let sigma = 2.5 * ARCSEC;
+    let sigma = 0.2 * ARCSEC;
     let mut noise = Gaussian::new(11);
 
     let start = truth.state();
@@ -400,7 +440,7 @@ fn a_filter_converges_on_a_tracked_object() {
             let predicted = filter
                 .predict(&config, epoch, &observer_at(epoch))
                 .expect("propagates");
-            let innovation = predicted.innovation(&z).expect("invertible");
+            let innovation = predicted.innovation(&config, &z).expect("invertible");
             assert!(
                 innovation.d2() < 50.0,
                 "night {night}: NIS {}",
@@ -444,11 +484,11 @@ fn from_orbit_finds_the_apparent_angles() {
     let filter = KalmanFilter::from_orbit(&orbit, T0, &observer_at(T0), &OrbitPrior::default())
         .expect("a bound orbit");
     let x = filter.state();
-    // The light time is iterated with a slightly different speed of light
-    // there: agreement to a few milli-arcseconds.
-    assert!(wrap_angle(x[0] - truth[0]).abs() < 0.01 * ARCSEC);
-    assert!((x[1] - truth[1]).abs() < 0.01 * ARCSEC);
-    assert!((x[4] - truth[4]).abs() < 1e-6);
+    // The same light-time fixed point as the prediction; the orbit goes
+    // through equinoctial elements, so agreement to their round-off.
+    assert!(wrap_angle(x[0] - truth[0]).abs() < 1e-4 * ARCSEC);
+    assert!((x[1] - truth[1]).abs() < 1e-4 * ARCSEC);
+    assert!((x[4] - truth[4]).abs() < 1e-9);
     assert_eq!(filter.epoch(), T0);
     assert_eq!(filter.covariance(), &OrbitPrior::default().covariance(x));
     assert_eq!(filter.nis_ema(), None);
@@ -478,20 +518,38 @@ proptest! {
     }
 }
 
-// ── Floor of the innovation covariance ─────────────────────────────────────
+// ── Model noise ─────────────────────────────────────────────────────────────
 
-/// Below `σ ≈ 2″` per axis, `S` is inflated up to
-/// [`sky::MIN_INNOVATION_DETERMINANT`]; above, it is left as it is.
+proptest! {
+    /// The model noise is added in quadrature to the measurement's own
+    /// error, and nothing else inflates `S`: a tight, well-conditioned `S`
+    /// is left as it is.
+    #[test]
+    fn the_model_noise_is_added_in_quadrature(
+        sigma in 0.001f64..1.0,
+        model_noise in 0.0f64..5.0,
+    ) {
+        let config = KalmanConfig { model_noise: model_noise * ARCSEC, ..KalmanConfig::default() };
+        let filter = filter_on(&main_belt_object(), moderate_covariance() * 1e-6);
+        let z = EquCoord::new(filter.state()[0], sigma * ARCSEC, filter.state()[1], sigma * ARCSEC);
+        let innovation = filter.innovation(&config, &z).expect("invertible");
+
+        let variance = (sigma * sigma + model_noise * model_noise) * ARCSEC * ARCSEC;
+        prop_assert!((innovation.noise()[(0, 0)] - variance).abs() <= 1e-12 * variance);
+        prop_assert!((innovation.noise()[(1, 1)] - variance).abs() <= 1e-12 * variance);
+        prop_assert_eq!(innovation.noise()[(0, 1)], 0.0);
+        let expected = filter.sky_covariance() + innovation.noise();
+        prop_assert!((innovation.covariance() - expected).amax() <= 1e-12 * expected.amax());
+    }
+}
+
+/// A tight but well-conditioned `S` (0.05″) passes the regularization
+/// untouched: it only acts on near-singular matrices.
 #[test]
-fn the_innovation_covariance_is_floored_near_two_arcseconds() {
+fn a_tight_innovation_covariance_is_not_inflated() {
     let tight = Matrix2::from_diagonal(&Vector2::new(
-        (0.5 * ARCSEC).powi(2),
-        (0.5 * ARCSEC).powi(2),
+        (0.05 * ARCSEC).powi(2),
+        (0.05 * ARCSEC).powi(2),
     ));
-    let floored = sky::regularize_covariance_2x2(tight);
-    assert!(floored.determinant() >= sky::MIN_INNOVATION_DETERMINANT);
-    assert!(floored[(0, 0)] > tight[(0, 0)]);
-
-    let wide = tight * 36.0; // 3″
-    assert_eq!(sky::regularize_covariance_2x2(wide), wide);
+    assert_eq!(sky::regularize_covariance_2x2(tight), tight);
 }

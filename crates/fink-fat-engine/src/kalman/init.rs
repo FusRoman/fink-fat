@@ -14,12 +14,13 @@
 //! found by a fixed-point iteration on the light time.
 
 use nalgebra::{Matrix6, Vector3, Vector6};
-use outfit::{OrbitalElements, VLIGHT_AU};
+use outfit::OrbitalElements;
 use serde::{Deserialize, Serialize};
 
 use super::{
     attributable::{CartesianState, cartesian_to_attributable},
     filter::KalmanFilter,
+    light_time::{LIGHT_TIME_MAX_ITERS, LIGHT_TIME_TAU_TOL_DAYS, refine_light_time_tau},
     observer::Observer,
 };
 use crate::{
@@ -31,9 +32,6 @@ use crate::{
     },
     seeding::sky::ARCSEC,
 };
-
-/// Light-time iterations.
-const LIGHT_TIME_ITERATIONS: usize = 3;
 
 /// Why an orbit could not start a filter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -182,7 +180,9 @@ impl Validate for OrbitPrior {
 }
 
 /// Attributable state of `orbit` seen from `(r_obs, v_obs)` (ecliptic) at
-/// `t` (MJD TT), with the light time.
+/// `t` (MJD TT): the object's state at the emission epoch `t − τ`, `τ` the
+/// light time solved by the same fixed point as the prediction (the
+/// crate-private `kalman::light_time`).
 pub fn attributable(
     orbit: &OrbitalElements,
     t: f64,
@@ -190,18 +190,20 @@ pub fn attributable(
     v_obs: &Vector3<f64>,
 ) -> Result<Vector6<f64>, InitError> {
     let elements = fink_fat_orbit::to_equinoctial(orbit).map_err(|_| InitError::Unbound)?;
-    let mut light_time = 0.0;
-    let mut cartesian = CartesianState {
-        pos: Vector3::zeros(),
-        vel: Vector3::zeros(),
-    };
-    for _ in 0..LIGHT_TIME_ITERATIONS {
-        let (pos, vel, _) = elements
-            .propagate_twobody(0.0, t - light_time - elements.reference_epoch, false)
-            .map_err(|_| InitError::Numerical)?;
-        cartesian = CartesianState { pos, vel };
-        light_time = (pos - r_obs).norm() / VLIGHT_AU;
-    }
+    let (_, cartesian) = refine_light_time_tau(
+        |t_emit| {
+            elements
+                .propagate_twobody(0.0, t_emit - elements.reference_epoch, false)
+                .map(|(pos, vel, _)| CartesianState { pos, vel })
+                .map_err(|_| InitError::Numerical)
+        },
+        |state: &CartesianState| state.pos,
+        *r_obs,
+        t,
+        0.0,
+        LIGHT_TIME_MAX_ITERS,
+        LIGHT_TIME_TAU_TOL_DAYS,
+    )?;
     let attr = cartesian_to_attributable(&cartesian, r_obs, v_obs);
     if attr.iter().all(|x| x.is_finite()) {
         Ok(attr)

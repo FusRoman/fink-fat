@@ -15,7 +15,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 
 use fink_fat_engine::{sky_index::healpix_binner::HealpixBinner, tracking::BranchCollection};
 use fink_fat_eval::{
-    cli::{Cli, load_data},
+    cli::{Cli, EvalInputs},
     obs_truth::ObsTrajLookup,
     snapshot_report::{
         efficacy::{
@@ -70,14 +70,13 @@ struct TrackingAnalysisCli {
     /// written by the real `fink-fat` engine binary under its
     /// `storage_path`) and report statistics/plots about that single
     /// point-in-time state, instead of re-running the night-by-night
-    /// simulation. The path is resolved automatically from `--config`'s
-    /// `storage_path` — pass this flag with no value to use it.
+    /// simulation. The path is resolved automatically from the engine
+    /// configuration's `storage_path` — pass this flag with no value to use
+    /// it.
     #[arg(long, conflicts_with = "from_json")]
     from_snapshot: bool,
 
-    /// List every night id and its observation count, then exit. Only
-    /// needs --alerts (--config is still required by --alerts's shared CLI
-    /// struct, but is unused in this mode).
+    /// List every night id and its observation count, then exit.
     #[arg(long)]
     list_nights: bool,
 
@@ -138,7 +137,10 @@ fn main() -> Result<()> {
         return run_snapshot_analysis(&cli);
     }
 
-    let obs_dataset = load_data(&cli.common.alerts, None);
+    let EvalInputs {
+        engine_config,
+        dataset: obs_dataset,
+    } = cli.common.load_inputs()?;
 
     if cli.list_nights {
         let mut night_ids: Vec<NightId> = obs_dataset
@@ -161,7 +163,6 @@ fn main() -> Result<()> {
         bail!("--n-nights requires --start-night");
     }
 
-    let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
     let kalman_ctx =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
     let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
@@ -437,13 +438,16 @@ fn write_object_outcome_plots(
 }
 
 /// `--from-snapshot` entry point: load the `.rkyv` `BranchCollection`
-/// snapshot the real `fink-fat` engine binary wrote under `--config`'s
+/// snapshot the real `fink-fat` engine binary wrote under the engine
+/// configuration's
 /// `storage_path`, and report structural stats plus (if the alerts file
 /// carries ground truth) a reconstruction-efficacy breakdown — a
 /// point-in-time audit of a real run, without re-running the simulation.
 fn run_snapshot_analysis(cli: &TrackingAnalysisCli) -> Result<()> {
-    let obs_dataset = load_data(&cli.common.alerts, None);
-    let engine_config = fink_fat_io::config::load_engine_config(&cli.common.config)?;
+    let EvalInputs {
+        engine_config,
+        dataset: obs_dataset,
+    } = cli.common.load_inputs()?;
     let snapshot_path = engine_config.snapshot_path();
     let mut collection = snapshot::load(&snapshot_path)?;
     println!("Loaded snapshot from {snapshot_path}");

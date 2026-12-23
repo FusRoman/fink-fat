@@ -384,7 +384,14 @@ fn alternating_single_and_batch_modes_reconstruct_known_trajectories() {
     //   Most of the arcs' early nights in this fixture are such nights.
     // The previous admissible-region grid seeding started from pairs without
     // a span constraint and covered 4377/4414 observations; this seeding
-    // covers 4330/4414.
+    // covers 4327/4414.
+    //
+    // One exception to the seeding latency: traj 8 loses four single
+    // detections early in its arc (lineage nights 3–8) to the gate. Since
+    // the gate is a χ²(2) quantile on a consistent innovation covariance
+    // (`q0 = 1e-13`, no model noise, `gate_chi2 = 23.03`), a young lineage's
+    // heavier NIS tail can reject a true detection; it was 222/223 under the
+    // previous, wider gate (`gate_chi2 = 100` on an inflated covariance).
     let baseline: HashMap<u32, (usize, usize)> = HashMap::from([
         (1, (247, 233)),
         (2, (237, 223)),
@@ -393,7 +400,7 @@ fn alternating_single_and_batch_modes_reconstruct_known_trajectories() {
         (5, (232, 231)),
         (6, (227, 227)),
         (7, (225, 223)),
-        (8, (223, 222)),
+        (8, (223, 219)),
         (9, (218, 216)),
         (10, (217, 206)),
         (11, (215, 215)),

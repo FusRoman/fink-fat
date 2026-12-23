@@ -236,24 +236,24 @@ pub struct NightAdvanceParams {
     /// of a *new* measurement we haven't taken yet. This field is that
     /// second term ($R$): even a perfectly-known position would still show
     /// up scattered by this much in a real observation, due to
-    /// instrumental/astrometric noise. The combined innovation covariance
-    /// $S = HPH^\top + R$ is the standard Kalman formula — the exact same
-    /// additive pattern [`PredictedFilter::branch_with`](crate::tracking::lineage_filter::PredictedFilter::branch_with)
-    /// uses downstream for the real update. Dropping this term would make the search ellipse
+    /// instrumental/astrometric noise. The search region's covariance is
+    /// $S = HPH^\top + R_{nominal} + \sigma_{model}^2 I$, the innovation
+    /// covariance of a nominal detection
+    /// ([`KalmanConfig::model_noise`](crate::kalman::KalmanConfig::model_noise)
+    /// for the last term). Dropping this term would make the search ellipse
     /// too small and miss valid associations.
     ///
-    /// # Why "a priori" instead of the real per-alert error
+    /// # Only the cone uses it
     ///
     /// At search-region time no candidate has been found yet, so there is
-    /// no real per-alert error to use — a generic estimate of the survey's
-    /// typical astrometric precision stands in instead (e.g. `σ ≈ 0.1"` →
-    /// `σ_rad ≈ 4.85e-7`, so `σ² ≈ 2.35e-13`). Once candidates are actually
-    /// found, every real scoring/update step downstream —
-    /// [`PredictedFilter::branch_with`](crate::tracking::lineage_filter::PredictedFilter::branch_with)'s
-    /// likelihood scoring and the Kalman update itself — ignores this field entirely and instead uses the
-    /// candidate observation's *own* `ra_error`/`dec_error` (via
-    /// `Observation::equ_coord`), which is always the more accurate value
-    /// once it's available.
+    /// no real per-alert error to use — a nominal estimate of the survey's
+    /// astrometric precision stands in instead (e.g. `σ ≈ 0.1"` →
+    /// `σ_rad ≈ 4.85e-7`, so `σ² ≈ 2.35e-13`). It sets the cone radius
+    /// only: every detection found in the cone is then gated, scored and
+    /// used for the update with its *own* `ra_error`/`dec_error` (via
+    /// `Observation::equ_coord`) — see
+    /// [`find_candidates`](crate::tracking::association::candidates::find_candidates).
+    /// The cone covers the gate of every detection at most this noisy.
     ///
     /// Serialization
     /// -------------

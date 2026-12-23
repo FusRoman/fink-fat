@@ -24,7 +24,9 @@
 //! 2. [`PredictedFilter::search_region`] gives the sky ellipse in which the
 //!    candidates are looked for;
 //! 3. [`PredictedFilter::branch_with`] gates and updates the filter with one
-//!    candidate; [`PredictedFilter::branch_null`] leaves it unassociated.
+//!    candidate ([`PredictedFilter::branch_with_innovation`] when the
+//!    innovation was already gated); [`PredictedFilter::branch_null`] leaves
+//!    it unassociated.
 //!
 //! The settings (gate, search region, photometry, Kalman tuning) are not
 //! stored in the filter: every method that needs them takes a
@@ -37,7 +39,7 @@ use crate::{
     engine_config::{kalman_context::KalmanContext, lineage_filter_config::LineageFilterConfig},
     kalman::{
         Innovation, KalmanConfig, KalmanFilter, KalmanFilterSnapshot, Observer, PredictError,
-        SkyGaussian,
+        SkyGaussian, sky::regularize_covariance_2x2,
     },
     logging::LogTarget,
     tracking::{
@@ -265,14 +267,22 @@ impl<'a> PredictedFilter<'a> {
     }
 
     /// Sky region where the next detection is looked for: the predicted
-    /// Gaussian `N(μ, S)`, `S = H P Hᵀ + diag(obs_noise)`, and a cone of χ²
-    /// size [`LineageFilterConfig::search_region_chi2`] (deliberately looser
-    /// than the update gate) bounded by `radius_strategy`.
+    /// Gaussian `N(μ, S)` of a nominal detection,
+    /// `S = H P Hᵀ + diag(obs_noise) + σ_model²·I`, and a cone of χ² size
+    /// [`LineageFilterConfig::search_region_chi2`] bounded by
+    /// `radius_strategy`.
+    ///
+    /// The region only bounds where the detections are looked for: each one
+    /// is then gated on its own innovation (see
+    /// [`candidates`](super::association::candidates)). The cone covers the
+    /// gate of every detection whose astrometric error is at most
+    /// `obs_noise`, as long as `search_region_chi2 ≥ gate_chi2`.
     ///
     /// # Arguments
     ///
-    /// - `obs_noise` — variance of the astrometric noise on RA and Dec,
-    ///   rad².
+    /// - `kalman` — the Kalman tuning (its model noise).
+    /// - `obs_noise` — nominal variance of the astrometric noise on RA and
+    ///   Dec, rad².
     /// - `radius_strategy` — how the region's radius is bounded.
     ///
     /// # Returns
@@ -280,14 +290,23 @@ impl<'a> PredictedFilter<'a> {
     /// `None` when `S` is not positive definite.
     pub fn search_region(
         &self,
+        kalman: &KalmanConfig,
         lineage: &LineageFilterConfig,
         obs_noise: Vector2<f64>,
         radius_strategy: RadiusStrategy,
     ) -> Option<SearchRegion> {
+        let model = kalman.model_noise * kalman.model_noise;
+        // Regularized like the innovation covariance (see
+        // `kalman::sky::regularize_covariance_2x2`), so the cone is built
+        // from the same kind of S the gate uses.
         let prediction = SkyGaussian::new(
             self.kf.state()[0],
             self.kf.state()[1],
-            self.kf.sky_covariance() + Matrix2::from_diagonal(&obs_noise),
+            regularize_covariance_2x2(
+                self.kf.sky_covariance()
+                    + Matrix2::from_diagonal(&obs_noise)
+                    + Matrix2::identity() * model,
+            ),
         )?;
         Some(SearchRegion::new(
             prediction,
@@ -296,32 +315,31 @@ impl<'a> PredictedFilter<'a> {
         ))
     }
 
-    /// Predictive likelihood `N(z; μ, S)` of `obs` under the prediction:
-    /// `μ` the predicted sky position, `S = H P Hᵀ + R` with `R` the
-    /// detection's own astrometric variance.
+    /// Predictive likelihood `N(z; μ, S)` of `obs` under the prediction
+    /// ([`Innovation::density`]): the one the branch scoring uses.
     ///
     /// `0` when `S` is singular.
-    pub fn predictive_likelihood(&self, obs: &Observation) -> f64 {
-        let coord = obs.equ_coord();
-        SkyGaussian::new(
-            self.kf.state()[0],
-            self.kf.state()[1],
-            self.kf.sky_covariance() + crate::kalman::innovation::measurement_noise(coord),
-        )
-        .map_or(0.0, |prediction| prediction.density(coord.ra, coord.dec))
+    pub fn predictive_likelihood(&self, kalman: &KalmanConfig, obs: &Observation) -> f64 {
+        self.innovation(kalman, obs)
+            .map_or(0.0, |innovation| innovation.density())
     }
 
     /// The innovation of `obs` against the prediction (see [`Innovation`]):
     /// its [`Innovation::d2`] is the statistic of the χ² gate of
     /// [`Self::branch_with`]. `None` when `S` is singular.
-    pub fn innovation(&self, obs: &Observation) -> Option<Innovation> {
-        self.kf.innovation(obs.equ_coord())
+    pub fn innovation(&self, kalman: &KalmanConfig, obs: &Observation) -> Option<Innovation> {
+        self.kf.innovation(kalman, obs.equ_coord())
     }
 
     /// Normalized innovation squared `d² = νᵀ S⁻¹ ν` of `obs` (see
     /// [`Self::innovation`]); `None` when `S` is singular.
-    pub fn normalized_innovation_squared(&self, obs: &Observation) -> Option<f64> {
-        self.innovation(obs).map(|innovation| innovation.d2())
+    pub fn normalized_innovation_squared(
+        &self,
+        kalman: &KalmanConfig,
+        obs: &Observation,
+    ) -> Option<f64> {
+        self.innovation(kalman, obs)
+            .map(|innovation| innovation.d2())
     }
 
     /// Apparent magnitude predicted at the visit (see
@@ -347,7 +365,7 @@ impl<'a> PredictedFilter<'a> {
         model: FilterModel<'_>,
         obs: &Observation,
     ) -> Result<LineageFilter, Rejection> {
-        let innovation = self.innovation(obs).ok_or_else(|| {
+        let innovation = self.innovation(model.kalman, obs).ok_or_else(|| {
             LineageFilterEvent::InnovationCovarianceNotInvertible.emit();
             Rejection::Failed
         })?;
@@ -358,19 +376,32 @@ impl<'a> PredictedFilter<'a> {
             return Err(Rejection::Gated { d2 });
         }
         LineageFilterEvent::GateOk { d2 }.emit();
+        Ok(self.branch_with_innovation(model, obs, &innovation))
+    }
 
+    /// Associate `obs` with the filter, its innovation `innovation`
+    /// already computed and gated (see
+    /// [`find_candidates`](super::association::candidates::find_candidates)):
+    /// the Kalman update, `obs` appended to the history and its photometry
+    /// folded into the absolute-magnitude estimate.
+    pub fn branch_with_innovation(
+        &self,
+        model: FilterModel<'_>,
+        obs: &Observation,
+        innovation: &Innovation,
+    ) -> LineageFilter {
         let parent = self.parent;
         let mut track_ids = Vec::with_capacity(parent.track_ids.len() + 1);
         track_ids.extend_from_slice(&parent.track_ids);
         track_ids.push(*obs.id());
         let mut branch = LineageFilter {
-            kf: self.kf.update(model.kalman, &innovation),
+            kf: self.kf.update(model.kalman, innovation),
             track_ids,
             absolute_magnitude_estimate: parent.absolute_magnitude_estimate,
             absolute_magnitude_sample_count: parent.absolute_magnitude_sample_count,
         };
         branch.fold_absolute_magnitude(obs, model.lineage);
-        Ok(branch)
+        branch
     }
 
     /// The "null" (missed-detection) branch: the prediction left
@@ -598,7 +629,7 @@ mod tests {
             let prediction = predicted(&filter);
             let obs = offset_detection(&prediction, 2, dra * ARCSEC, ddec * ARCSEC, 20.0);
             let d2 = prediction
-                .normalized_innovation_squared(&obs)
+                .normalized_innovation_squared(&kalman, &obs)
                 .expect("S is invertible");
 
             match prediction.branch_with(model, &obs) {
@@ -612,6 +643,93 @@ mod tests {
                 }
                 Err(Rejection::Failed) => prop_assert!(false, "S is invertible"),
             }
+        }
+
+        /// `branch_with_innovation` on the innovation the gate used gives
+        /// the same filter as `branch_with`.
+        #[test]
+        fn branching_on_the_innovation_matches_branch_with(
+            dra in -5.0..5.0f64,
+            ddec in -5.0..5.0f64,
+        ) {
+            let kalman = KalmanConfig::default();
+            let lineage = LineageFilterConfig::default();
+            let model = FilterModel { kalman: &kalman, lineage: &lineage };
+            let filter = main_belt_lineage(1);
+            let prediction = predicted(&filter);
+            let obs = offset_detection(&prediction, 2, dra * ARCSEC, ddec * ARCSEC, 20.0);
+            let innovation = prediction.innovation(&kalman, &obs).expect("S is invertible");
+
+            let direct = prediction.branch_with(model, &obs).expect("inside the gate");
+            let reused = prediction.branch_with_innovation(model, &obs, &innovation);
+            prop_assert_eq!(direct.kf().state(), reused.kf().state());
+            prop_assert_eq!(direct.kf().covariance(), reused.kf().covariance());
+            prop_assert_eq!(direct.track_ids(), reused.track_ids());
+            prop_assert_eq!(
+                direct.absolute_magnitude_estimate(),
+                reused.absolute_magnitude_estimate()
+            );
+        }
+
+        /// The search region covers the gate: a detection no noisier than
+        /// `obs_noise` that passes `d² ≤ gate_chi2` on its own innovation
+        /// lies inside the region's ellipse and cone, as long as
+        /// `search_region_chi2 ≥ gate_chi2`.
+        #[test]
+        fn the_search_region_covers_the_gate(
+            angle in 0.0..std::f64::consts::TAU,
+            depth in 0.0..1.0f64,
+            sigma_fraction in 0.0..1.0f64,
+            nominal_arcsec in 0.01..1.0f64,
+            model_noise_arcsec in 0.0..3.0f64,
+            gate_chi2 in 1.0..100.0f64,
+            extra_chi2 in 0.0..50.0f64,
+        ) {
+            let kalman = KalmanConfig {
+                model_noise: model_noise_arcsec * ARCSEC,
+                ..KalmanConfig::default()
+            };
+            let lineage = LineageFilterConfig {
+                gate_chi2,
+                search_region_chi2: gate_chi2 + extra_chi2,
+                ..LineageFilterConfig::default()
+            };
+            let filter = main_belt_lineage(1);
+            let prediction = predicted(&filter);
+            let nominal = nominal_arcsec * ARCSEC;
+            let region = prediction
+                .search_region(
+                    &kalman,
+                    &lineage,
+                    Vector2::repeat(nominal * nominal),
+                    RadiusStrategy::Covariance,
+                )
+                .expect("S is positive definite");
+
+            // A detection with error `sigma ≤ nominal`, placed at d² =
+            // depth · gate_chi2 of its own innovation: ν = √d² · L u, with
+            // S = L Lᵀ and u a unit vector.
+            let state = prediction.kf().state();
+            let sigma = sigma_fraction * nominal;
+            let at = |ra, dec| photom::coordinates::equatorial::EquCoord::new(ra, sigma, dec, sigma);
+            let s = prediction
+                .kf()
+                .innovation(&kalman, &at(state[0], state[1]))
+                .expect("S is invertible")
+                .covariance();
+            let l = s.cholesky().expect("S is positive definite").l();
+            let nu = l * Vector2::new(angle.cos(), angle.sin()) * (depth * gate_chi2).sqrt();
+            let (ra, dec) = (state[0] + nu[0], state[1] + nu[1]);
+            let innovation = prediction.kf().innovation(&kalman, &at(ra, dec)).expect("S is invertible");
+            prop_assert!(innovation.d2() <= gate_chi2 * (1.0 + 1e-9));
+
+            let m2 = region.prediction.mahalanobis2(ra, dec);
+            prop_assert!(
+                m2 <= lineage.search_region_chi2 * (1.0 + 1e-9),
+                "inside the gate (d² = {}) but outside the region (m² = {m2})",
+                innovation.d2()
+            );
+            prop_assert!(nu.norm() <= region.radius_rad * (1.0 + 1e-9));
         }
     }
 }

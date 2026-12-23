@@ -10,12 +10,17 @@
 use outfit::kepler::SolverType;
 use serde::{Deserialize, Serialize};
 
+use crate::seeding::sky::ARCSEC;
+
 use crate::engine_config::{
     Validate,
     error::FieldError,
-    units::de_time_days,
+    units::{de_angle_rad, de_time_days},
     validate_helpers::{check_finite_in_range, check_finite_nonneg, check_finite_positive},
 };
+
+/// Default [`KalmanConfig::model_noise`], arcsec: none (see its doc).
+pub const DEFAULT_MODEL_NOISE_ARCSEC: f64 = 0.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -127,6 +132,39 @@ pub struct KalmanConfig {
     /// -------------
     /// No `units.rs` parser is applied: a bare dimensionless ratio.
     pub min_angular_variance_ratio: f64,
+
+    /// Model noise `σ_model`: the angular error of a prediction that the
+    /// two-body model does not represent (annual aberration, planetary
+    /// perturbations, catalogue systematics), added in quadrature to each
+    /// detection's astrometric error: `R_eff = R + σ_model²·I`.
+    ///
+    /// Units
+    /// -----
+    /// Radians (rad), `>= 0`.
+    ///
+    /// Context
+    /// -------
+    /// `0` trusts the two-body model and the alert errors exactly. Set it
+    /// when the predictions of true detections are systematically worse than
+    /// those errors: the normalized innovation squared (NIS) of the true
+    /// associations, measured with `mot_analysis` (fink-fat-eval), should
+    /// follow χ²(2). On the simulated LSST alerts it does with
+    /// `model_noise = 0` (and `q0 = 1e-13`); 0.5″ already made `S` 100 to
+    /// 700 times too large (median NIS 0.002 instead of 1.39).
+    ///
+    /// `R_eff` is used in the innovation covariance `S` and the Joseph
+    /// update. The angular variance floor (`min_angular_variance_ratio`)
+    /// keeps following the detection's own `R`: based on `R_eff`, it would
+    /// keep `P` from tightening below `σ_model` and widen every search
+    /// region (measured on the smoke bench: 2.4× to 4× more foreign
+    /// detections).
+    ///
+    /// Serialization
+    /// -------------
+    /// Parsed by [`de_angle_rad`]: a bare number is radians; a string
+    /// carries its unit (`"2 arcsec"`, `"0.5 arcmin"`).
+    #[serde(deserialize_with = "de_angle_rad")]
+    pub model_noise: f64,
 }
 
 impl Default for KalmanConfig {
@@ -138,6 +176,7 @@ impl Default for KalmanConfig {
             inflation_chi2_threshold: 5.991,
             max_inflation: 5.0,
             min_angular_variance_ratio: 1e-4,
+            model_noise: DEFAULT_MODEL_NOISE_ARCSEC * ARCSEC,
         }
     }
 }
@@ -184,6 +223,13 @@ impl Validate for KalmanConfig {
             0.0,
             1.0,
             "set min_angular_variance_ratio to a value in [0, 1), e.g. 1e-4 (0.0 disables the floor)",
+        ) {
+            errors.push(e);
+        }
+        if let Some(e) = check_finite_nonneg(
+            "model_noise",
+            self.model_noise,
+            "set model_noise to a non-negative angle, e.g. \"2 arcsec\" (0 trusts the two-body model exactly)",
         ) {
             errors.push(e);
         }

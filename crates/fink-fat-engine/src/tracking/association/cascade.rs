@@ -168,6 +168,7 @@ mod tests {
         let params = NightAdvanceParams::default();
         let region = prediction
             .search_region(
+                &KalmanConfig::default(),
                 &LineageFilterConfig::default(),
                 Vector2::from(params.obs_noise),
                 params.radius_strategy,
@@ -204,12 +205,21 @@ mod tests {
         detections(&rows)
     }
 
-    fn matches<'a>(observations: &'a [Observation], rows: &[Row]) -> Vec<CandidateMatch<'a>> {
+    /// The candidates, each with its own innovation under `predicted`; the
+    /// likelihood is the row's, drawn independently to exercise the cascade.
+    fn matches<'a>(
+        predicted: &KalmanFilter,
+        observations: &'a [Observation],
+        rows: &[Row],
+    ) -> Vec<CandidateMatch<'a>> {
         observations
             .iter()
             .zip(rows)
             .map(|(observation, row)| CandidateMatch {
                 observation,
+                innovation: predicted
+                    .innovation(&KalmanConfig::default(), observation.equ_coord())
+                    .expect("S is positive definite"),
                 likelihood: row.3,
             })
             .collect()
@@ -239,7 +249,7 @@ mod tests {
         fn a_disabled_cascade_keeps_everything_in_order(rows in candidate_rows()) {
             let (predicted, region) = predicted_region();
             let observations = observations(&region, &rows);
-            let input = matches(&observations, &rows);
+            let input = matches(&predicted, &observations, &rows);
 
             let output = apply_candidate_filters(
                 &region, &predicted, Some(20.0), 1e6, input.clone(), &params_with(|_| {}),
@@ -259,7 +269,7 @@ mod tests {
         ) {
             let (predicted, region) = predicted_region();
             let observations = observations(&region, &rows);
-            let input = matches(&observations, &rows);
+            let input = matches(&predicted, &observations, &rows);
             let params = params_with(|p| {
                 p.candidate_photometric_max_delta_mag = max_delta.unwrap_or(0.0);
                 p.candidate_cross_track_k_sigma = k_sigma.unwrap_or(0.0);
@@ -293,7 +303,7 @@ mod tests {
         ) {
             let (predicted, region) = predicted_region();
             let observations = observations(&region, &rows);
-            let input = matches(&observations, &rows);
+            let input = matches(&predicted, &observations, &rows);
             let params = params_with(|p| p.candidate_photometric_max_delta_mag = max_delta);
 
             let output = apply_candidate_filters(
@@ -321,7 +331,7 @@ mod tests {
         ) {
             let (predicted, region) = predicted_region();
             let observations = observations(&region, &rows);
-            let input = matches(&observations, &rows);
+            let input = matches(&predicted, &observations, &rows);
             let params = params_with(|p| p.candidate_rel_likelihood_alpha = alpha);
 
             let output = apply_candidate_filters(
@@ -345,7 +355,7 @@ mod tests {
         ) {
             let (predicted, region) = predicted_region();
             let observations = observations(&region, &rows);
-            let input = matches(&observations, &rows);
+            let input = matches(&predicted, &observations, &rows);
             let params = params_with(|p| p.max_candidates_per_visit = cap);
             let clutter_density = 1e6;
 
@@ -390,7 +400,7 @@ mod tests {
             let cos_dec = region.center_dec().cos();
             let rows = [(dx / cos_dec, dy, 20.0, 1.0)];
             let observations = observations(&region, &rows);
-            let input = matches(&observations, &rows);
+            let input = matches(&predicted, &observations, &rows);
             let params = params_with(|p| p.candidate_cross_track_k_sigma = k_sigma);
 
             let output = apply_candidate_filters(

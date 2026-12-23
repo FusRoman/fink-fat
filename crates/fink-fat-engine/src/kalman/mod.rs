@@ -30,7 +30,7 @@
 //!     // 1. Carry the filter to the measurement's epoch.
 //!     let predicted = filter.predict(&config, epoch, &observer)?;
 //!     // 2. Compare the measurement with the prediction.
-//!     let Some(innovation) = predicted.innovation(z) else { continue };
+//!     let Some(innovation) = predicted.innovation(&config, z) else { continue };
 //!     // 3. Gate (χ² with 2 degrees of freedom), then fold it in.
 //!     filter = if innovation.d2() <= 23.0 {
 //!         predicted.update(&config, &innovation)
@@ -70,6 +70,7 @@ mod display;
 pub mod filter;
 pub mod init;
 pub mod innovation;
+pub(crate) mod light_time;
 pub mod observer;
 pub mod predict;
 pub mod sky;

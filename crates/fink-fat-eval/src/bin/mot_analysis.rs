@@ -26,7 +26,7 @@ use fink_fat_engine::{
         EngineConfig, kalman_context::KalmanContext, lineage_filter_config::LineageFilterConfig,
         night_advance_params::NightAdvanceParams,
     },
-    kalman::{KalmanFilter, sky::wrap_angle},
+    kalman::{KalmanConfig, KalmanFilter, sky::wrap_angle},
     seeding::SeedingContext,
     sky_index::{
         bucket::{BucketIndex, build_alert_bucket_index},
@@ -47,7 +47,7 @@ use fink_fat_eval::{
         CONFIDENT_MIN_REAL_UPDATES, CandidateFilter, DEFAULT_CASCADE, FilterContext, LastAccepted,
         ShadowStats, default_filter_suite, evaluate_filters,
     },
-    cli::{Cli, load_data},
+    cli::Cli,
     geometry_cache::ObserverGeometryCache,
     obs_truth::{dedupe_by_epoch, materialize_contiguous_traj},
     population::Population,
@@ -1343,6 +1343,7 @@ fn study_kalman_asteroid(
                 continue;
             };
             let Some(search_region) = predicted_filter.search_region(
+                &context.config,
                 filter_config,
                 engine_config.advance_params.obs_noise.into(),
                 engine_config.advance_params.radius_strategy,
@@ -1354,6 +1355,8 @@ fn study_kalman_asteroid(
             // `not_matched%` measures the engine.
             let candidates = find_candidates(
                 &search_region,
+                predicted_filter.kf(),
+                &context.config,
                 &pv.bucket_index,
                 spatial_binner,
                 filter_config.gate_chi2,
@@ -1424,6 +1427,7 @@ fn study_kalman_asteroid(
                         let diag = Some(geometry_diagnostic(
                             &predicted_filter,
                             obs,
+                            &context.config,
                             filter_config,
                             &engine_config.advance_params,
                         ));
@@ -1490,7 +1494,13 @@ fn study_kalman_asteroid(
                                 .ok()
                         });
                 let diag = canonical_predicted.as_ref().map(|cp| {
-                    geometry_diagnostic(cp, obs, filter_config, &engine_config.advance_params)
+                    geometry_diagnostic(
+                        cp,
+                        obs,
+                        &context.config,
+                        filter_config,
+                        &engine_config.advance_params,
+                    )
                 });
                 outcomes[slot] = ObsOutcome {
                     reason,
@@ -1772,13 +1782,15 @@ fn along_cross_track_arcsec(
 fn geometry_diagnostic(
     predicted_filter: &PredictedFilter<'_>,
     obs: &Observation,
+    kalman: &KalmanConfig,
     filter_config: &LineageFilterConfig,
     advance_params: &NightAdvanceParams,
 ) -> GeometryDiagnostic {
     let state = predicted_filter.kf().state();
-    let nis = predicted_filter.normalized_innovation_squared(obs);
+    let nis = predicted_filter.normalized_innovation_squared(kalman, obs);
 
     let region = predicted_filter.search_region(
+        kalman,
         filter_config,
         advance_params.obs_noise.into(),
         advance_params.radius_strategy,
@@ -2012,6 +2024,61 @@ fn print_miss_reason_by_step(stats: &[TrajStat]) {
 ///
 /// This is the geometric "how far off" complement to
 /// [`print_miss_reason_histogram`]'s "how often".
+/// Print the distribution of the predictive NIS of every true observation
+/// a prediction was computed for (found or gated out), against the χ²(2)
+/// it follows when the filter's `S` is consistent: overall and by how many
+/// real updates the branch had consumed. A NIS well below χ²(2) means `S`
+/// is overestimated; well above, underestimated. Run with a wide
+/// `gate_chi2` so the distribution is not truncated by the gate.
+fn print_nis_calibration(stats: &[TrajStat]) {
+    let sep = "=".repeat(90);
+    println!("\n{sep}");
+    println!("[Global] NIS calibration of the true observations (χ²(2) if S is consistent)");
+    println!("{sep}");
+    println!(
+        "  {:<22} {:>9} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8}",
+        "", "n", "mean", "median", "p90", "p99", ">5.99", ">9.21"
+    );
+    println!(
+        "  {:<22} {:>9} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.2}% {:>7.2}%",
+        "χ²(2) reference", "", 2.0, 1.386, 4.605, 9.210, 5.0, 1.0
+    );
+    let bins: [(&str, usize, usize); 4] = [
+        ("all", 0, usize::MAX),
+        ("updates < 6", 0, 6),
+        ("updates 6–19", 6, 20),
+        ("updates ≥ 20", 20, usize::MAX),
+    ];
+    for (label, lo, hi) in bins {
+        let mut nis: Vec<f64> = stats
+            .iter()
+            .flat_map(|s| s.outcomes.iter())
+            .filter(|o| (lo..hi).contains(&o.n_real_updates_so_far))
+            .filter_map(|o| o.nis)
+            .filter(|v| v.is_finite())
+            .collect();
+        if nis.is_empty() {
+            continue;
+        }
+        nis.sort_by(f64::total_cmp);
+        let n = nis.len();
+        let quantile = |q: f64| nis[((q * (n - 1) as f64).round() as usize).min(n - 1)];
+        let mean = nis.iter().sum::<f64>() / n as f64;
+        let above = |t: f64| 100.0 * nis.iter().filter(|&&v| v > t).count() as f64 / n as f64;
+        println!(
+            "  {:<22} {:>9} {:>7.3} {:>7.3} {:>7.3} {:>7.3} {:>7.2}% {:>7.2}%",
+            label,
+            n,
+            mean,
+            quantile(0.5),
+            quantile(0.9),
+            quantile(0.99),
+            above(5.991),
+            above(9.210)
+        );
+    }
+}
+
 fn print_geometry_diagnostics_by_reason(stats: &[TrajStat]) {
     let sep = "=".repeat(90);
     println!("\n{sep}");
@@ -2929,9 +2996,10 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    let obs_dataset = load_data(&cli.alerts, cli.override_obs_error_arcsec);
-
-    let engine_config = fink_fat_io::config::load_engine_config(&cli.config)?;
+    let fink_fat_eval::cli::EvalInputs {
+        engine_config,
+        dataset: obs_dataset,
+    } = cli.load_inputs()?;
     let kalman_ctx =
         fink_fat_io::ephem::build_kalman_context(&engine_config.kalman_shared_context)?;
     let seeding_context = fink_fat_io::seeding::context(&engine_config.seeding)?;
@@ -2961,6 +3029,7 @@ fn main() -> Result<()> {
     write_failure_dumps(&stats);
     print_miss_reason_by_step(&stats);
     print_geometry_diagnostics_by_reason(&stats);
+    print_nis_calibration(&stats);
 
     let traj_population = match &cli.ground_truth {
         Some(gt_path) => fink_fat_eval::population::load_traj_populations(gt_path)?,

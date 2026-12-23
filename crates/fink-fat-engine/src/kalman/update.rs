@@ -295,9 +295,11 @@ pub(crate) fn apply_update(
     let i_minus_kh = Matrix6::identity() - kalman_gain * h_mat;
     let mut updated_covariance = i_minus_kh * kf.covariance * i_minus_kh.transpose()
         + kalman_gain * r_mat * kalman_gain.transpose();
+    // The floor follows the detection's own noise, not R_eff: the model
+    // noise must not keep P from tightening below σ_model.
     apply_angular_variance_floor(
         &mut updated_covariance,
-        &r_mat,
+        &innovation.detection_noise(),
         config.min_angular_variance_ratio,
     );
     UpdateEvent::UpdatedCovariance {

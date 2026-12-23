@@ -19,8 +19,11 @@ use super::sky::{regularize_covariance_2x2, try_invert_2x2, wrap_angle};
 /// `H = [I₂ | 0]`:
 ///
 /// * `ν = z − h(x⁻)`, its right-ascension component wrapped into `(−π, π]`;
-/// * `S = H P⁻ Hᵀ + R`, `R = diag(σ_α², σ_δ²)` the measurement's own noise,
-///   regularized by [`regularize_covariance_2x2`];
+/// * `S = H P⁻ Hᵀ + R_eff`, `R_eff = diag(σ_α², σ_δ²) + σ_model²·I` the
+///   measurement's own noise plus the model noise
+///   ([`KalmanConfig::model_noise`](super::KalmanConfig::model_noise)),
+///   regularized by [`regularize_covariance_2x2`] (a numerical safeguard
+///   only);
 /// * `d² = νᵀ S⁻¹ ν`, χ²(2)-distributed for a consistent filter (the NIS).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Innovation {
@@ -28,12 +31,14 @@ pub struct Innovation {
     covariance: Matrix2<f64>,
     covariance_inv: Matrix2<f64>,
     noise: Matrix2<f64>,
+    detection_noise: Matrix2<f64>,
     d2: f64,
 }
 
 impl Innovation {
     /// The innovation of `z` against the sky prediction `(ra, dec)` of
-    /// covariance `sky_covariance` (`H P Hᵀ`, rad²).
+    /// covariance `sky_covariance` (`H P Hᵀ`, rad²), with the model noise
+    /// `model_noise` (rad).
     ///
     /// `None` when `S` is not invertible (non-finite input).
     pub(crate) fn new(
@@ -41,9 +46,13 @@ impl Innovation {
         dec: f64,
         sky_covariance: Matrix2<f64>,
         z: &EquCoord,
+        model_noise: f64,
     ) -> Option<Self> {
         let residual = Vector2::new(wrap_angle(z.ra - ra), z.dec - dec);
-        let noise = measurement_noise(z);
+        // R_eff = R + σ_model²·I: the detection's own astrometric variance
+        // plus the model noise (see `KalmanConfig::model_noise`).
+        let detection_noise = measurement_noise(z);
+        let noise = detection_noise + Matrix2::identity() * (model_noise * model_noise);
         let covariance = regularize_covariance_2x2(sky_covariance + noise);
         let covariance_inv = try_invert_2x2(&covariance)?;
         let d2 = (residual.transpose() * covariance_inv * residual)[(0, 0)];
@@ -52,6 +61,7 @@ impl Innovation {
             covariance,
             covariance_inv,
             noise,
+            detection_noise,
             d2,
         })
     }
@@ -71,9 +81,16 @@ impl Innovation {
         self.covariance_inv
     }
 
-    /// The measurement noise `R = diag(σ_α², σ_δ²)`, rad².
+    /// The effective measurement noise `R_eff = diag(σ_α², σ_δ²) + σ_model²·I`,
+    /// rad².
     pub fn noise(&self) -> Matrix2<f64> {
         self.noise
+    }
+
+    /// The detection's own astrometric noise `R = diag(σ_α², σ_δ²)`, rad²,
+    /// without the model noise.
+    pub fn detection_noise(&self) -> Matrix2<f64> {
+        self.detection_noise
     }
 
     /// The normalized innovation squared `d² = νᵀ S⁻¹ ν`: the statistic of the

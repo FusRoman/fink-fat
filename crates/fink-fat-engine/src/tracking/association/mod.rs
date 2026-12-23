@@ -6,17 +6,23 @@
 //! ```text
 //! branch ──predict_to──▶ predicted filter ──search_region──▶ SearchRegion
 //!                                                               │
-//!       visit's alert index ──find_candidates (cone + χ² gate)──┘
+//!   visit's alert index ──find_candidates (cone, then χ² gate on─┘
+//!                                     each detection's innovation)
 //!                                     │
 //!                       apply_candidate_filters (cascade)
 //!                                     │
-//!          per candidate: LLR (score) + branch_with (gate, update)
+//!   per candidate: LLR (score) + branch_with_innovation (update)
 //!                                     │
 //!              ─▶ one branch per kept candidate + the null branch
 //! ```
 //!
+//! Each detection's innovation (residual and `S = H P Hᵀ + R_eff`) is
+//! computed once, in [`find_candidates`]: the gate, the likelihood the
+//! cascade and the LLR use, and the Kalman update all share it.
+//!
 //! * [`region`]: the sky ellipse the candidates are looked for in;
-//! * [`candidates`]: the cone query and the Mahalanobis/likelihood gate;
+//! * [`candidates`]: the cone query and the per-detection gate and
+//!   likelihood;
 //! * [`cascade`]: the post-gate filters (photometry, cross-track, relative
 //!   likelihood, top-K);
 //! * [`score`]: the log-likelihood ratios the branches are ranked with.
@@ -136,6 +142,7 @@ pub fn associate(
         .ok()
         .and_then(|predicted| {
             let region = predicted.search_region(
+                model.kalman,
                 model.lineage,
                 params.obs_noise.into(),
                 params.radius_strategy,
@@ -152,6 +159,8 @@ pub fn associate(
 
     let matches = find_candidates(
         &search_region,
+        predicted.kf(),
+        model.kalman,
         visit_bucket_index,
         spatial_binner,
         model.lineage.gate_chi2,
@@ -199,17 +208,17 @@ pub fn associate(
                 params.photometric_sigma_mag,
             );
 
-        if let Ok(branch) = Branch::from_observation(
-            &predicted,
-            model,
+        // Gated in `find_candidates` on this very innovation: the update
+        // reuses it.
+        let filter =
+            predicted.branch_with_innovation(model, candidate.observation, &candidate.innovation);
+        branches.push(Branch::from_update(
+            filter,
             lineage,
-            candidate.observation,
             llr_delta,
             next_branch_id.fetch_add(1, Ordering::Relaxed),
             current_step,
-        ) {
-            branches.push(branch);
-        }
+        ));
     }
 
     let p_detection = null_branch_detection_probability(

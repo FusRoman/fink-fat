@@ -132,9 +132,11 @@ links back to its table.
 | $\mathrm{NIS}_\mathrm{EMA}$ | exponential moving average of the NIS; 5.991 is the 95 % χ² quantile with 2 degrees of freedom | — |
 | $z$ | measured position $(\alpha, \delta)$ of the alert | rad |
 | $H$ | measurement matrix $[I_2 \mid 0]$: picks $(\alpha, \delta)$ out of $\mathbf x$ | — |
-| $R$ | measurement-noise covariance $\mathrm{diag}(\sigma_\alpha^2, \sigma_\delta^2)$ | rad² |
+| $R$ | measurement-noise covariance $\mathrm{diag}(\sigma_\alpha^2, \sigma_\delta^2)$, from the alert's astrometric errors | rad² |
+| $\sigma_\mathrm{model}$ | model noise: angular error the two-body model does not represent (`kalman.model_noise`) | rad |
+| $R_\mathrm{eff}$ | effective measurement noise $R + \sigma_\mathrm{model}^2 I$ | rad² |
 | $\nu$ | innovation: measured minus predicted position | rad |
-| $S$ | innovation covariance (uncertainty on $\nu$) | rad² |
+| $S$ | innovation covariance (uncertainty on $\nu$), $HP^-H^\top + R_\mathrm{eff}$ | rad² |
 | $K$ | Kalman gain | — |
 | $d^2$ | squared Mahalanobis distance of the observation, $\nu^\top S^{-1}\nu$ | — |
 
@@ -147,11 +149,11 @@ links back to its table.
 | $\Delta$ | topocentric distance (equal to $\rho$) | au |
 | $\alpha$ | phase angle Sun–object–observer | rad |
 | $\Phi_{HG}(\alpha)$, $G$ | H-G phase function and its slope parameter | mag, — |
-| $R_\mathrm{search}$ | measurement noise added when building the search region (`obs_noise`) | rad² |
-| $S_\mathrm{search}$ | sky-plane covariance of the search region, $HP^-H^\top + R_\mathrm{search}$ | rad² |
+| $R_\mathrm{search}$ | nominal measurement noise used to size the search region (`obs_noise`) | rad² |
+| $S_\mathrm{search}$ | sky-plane covariance of the search region, $HP^-H^\top + R_\mathrm{search} + \sigma_\mathrm{model}^2 I$ | rad² |
 | $\lambda_\mathrm{max}(\cdot)$ | largest eigenvalue of a matrix (semi-major axis² of the ellipse) | rad² |
 | $\chi^2$ | χ² threshold setting the size of the region (`search_region_chi2`) | — |
-| $L(z)$ | predictive likelihood $\mathcal N(z;\, H\mathbf x^-,\, S)$ of the lineage filter at the candidate position $z$ | 1/sr |
+| $L(z)$ | predictive likelihood $\mathcal N(z;\, H\mathbf x^-,\, S)$ of the lineage filter at the candidate position $z$, with the candidate's own $S$ | 1/sr |
 | $\lambda_\mathrm{clutter}$ | local density of alerts (false-alarm density) | 1/sr |
 | $m_\mathrm{pred}$ | apparent magnitude predicted from $H$ and the geometry | mag |
 | $\sigma_\mathrm{mag}$ | assumed 1-σ spread of $m_\mathrm{obs} - m_\mathrm{pred}$ (`photometric_sigma_mag`) | mag |
@@ -287,7 +289,7 @@ are passed to each call, so it can follow one asteroid outside the engine:
 ```rust
 let kf = KalmanFilter::from_orbit(&orbit, t0, &observer_t0, &OrbitPrior::default())?;
 let predicted = kf.predict(&config, t1, &observer_t1)?;
-if let Some(innovation) = predicted.innovation(&measurement)
+if let Some(innovation) = predicted.innovation(&config, &measurement)
     && innovation.d2() <= gate
 {
     let updated = predicted.update(&config, &innovation);
@@ -316,8 +318,9 @@ built through `outfit`'s observer cache (`observer_state.rs`).
 - **Light-time correction**: the stored angles are apparent, so the arc runs
   from emission time to emission time. The light time
   $\tau = |\mathbf r - \mathbf r_\mathrm{obs}|/c$ is refined by a bounded
-  fixed-point iteration (at most 5 iterations, tolerance 1e-9 day).
-  Annual aberration is not modelled.
+  fixed-point iteration (at most 5 iterations, tolerance 1e-9 day,
+  `light_time.rs`), the same one that builds the initial state from an
+  orbit. Annual aberration is not modelled.
 - The covariance is moved to Cartesian space through the Jacobian $J$,
   propagated with the Lagrange-coefficient STM $\Phi$, which maps
   $(\mathbf r_0, \mathbf v_0)$ to $\mathbf r = f\mathbf r_0 + g\mathbf v_0$ and
@@ -340,20 +343,32 @@ built through `outfit`'s observer cache (`observer_state.rs`).
 
 **Update** (`update.rs`). The measurement is linear in the state:
 $H = [I_2 \mid 0]$ and $R = \mathrm{diag}(\sigma_\alpha^2, \sigma_\delta^2)$,
-taken from the alert's astrometric errors.
+taken from the alert's astrometric errors. An optional **model noise**
+$\sigma_\mathrm{model}$ (`kalman.model_noise`, default 0) is added in
+quadrature, $R_\mathrm{eff} = R + \sigma_\mathrm{model}^2 I$, for what the
+model leaves out (aberration, perturbations, catalogue systematics) when the
+predictions are worse than the alert errors.
+
+**Calibration.** With a consistent $S$, the NIS of the true associations
+follows χ²(2), and the gate `gate_chi2` is a χ²(2) quantile. `mot_analysis`
+(fink-fat-eval) measures that NIS on a simulation. On the simulated LSST
+alerts (errors of about 25 mas) it follows χ²(2) with
+$\sigma_\mathrm{model} = 0$ and $q_0 = 10^{-13}$; the reference
+configuration then gates at the 99.999 % quantile (23.03).
 
 ```math
-\nu = z - H\mathbf x^-\ (\text{RA wrapped}),\quad S = HP^-H^\top + R,\quad K = P^-H^\top S^{-1}
+\nu = z - H\mathbf x^-\ (\text{RA wrapped}),\quad S = HP^-H^\top + R_\mathrm{eff},\quad K = P^-H^\top S^{-1}
 ```
 ```math
-\mathbf x^+ = \mathbf x^- + K\nu,\qquad P^+ = (I-KH)P^-(I-KH)^\top + KRK^\top \ \ \text{(Joseph form)}
+\mathbf x^+ = \mathbf x^- + K\nu,\qquad P^+ = (I-KH)P^-(I-KH)^\top + KR_\mathrm{eff}K^\top \ \ \text{(Joseph form)}
 ```
 
 Numerical safeguards:
-- $S$ is symmetrised, then regularised with an escalating jitter when it is
-  near-singular.
+- $S$ is symmetrised, then regularised with a jitter relative to its scale
+  when it is near-singular. The regularisation is purely numerical: a
+  well-conditioned $S$ is left unchanged, whatever its size.
 - A floor keeps the angular variances of $P^+$ from collapsing below a
-  fraction of $R$ (`min_angular_variance_ratio`).
+  fraction of the alert's own $R$ (`min_angular_variance_ratio`).
 - $\mathrm{NIS} = \nu^\top S^{-1}\nu$ feeds an EMA ($\alpha = 0.4$) that
   drives the inflation above.
 
@@ -371,9 +386,10 @@ visit it offers:
 - **Extension** (`branch_with`): the innovation $\nu$, $S$ and
   $d^2 = \nu^\top S^{-1}\nu$. The observation is rejected when
   $d^2 >$ `gate_chi2` or $d^2$ is not finite (`Rejection::Gated`), or when
-  the update fails (`Rejection::Failed`). Otherwise the filter is updated,
-  the observation joins `track_ids` and the predictive likelihood
-  $L(z) = \mathcal N(z;\, H\mathbf x^-,\, S)$ is returned for the LLR.
+  $S$ is singular (`Rejection::Failed`). Otherwise the filter is updated
+  and the observation joins `track_ids`. The tracking computes the
+  innovation once, in the candidate search, and extends the filter with
+  `branch_with_innovation`, which reuses it without gating again.
 - **Diagnostics**, before any update: `predictive_likelihood` gives
   $L(z)$ and `normalized_innovation_squared` the $d^2$ the gate tests.
 - **Null extension** (`branch_null`): the filter unchanged, for a missed
@@ -396,19 +412,23 @@ from the `lineage_filter` section.
 `tracking::association::region`, built by `PredictedFilter::search_region`.
 To find where a lineage expects its next detection, its filter is predicted
 to the visit epoch and gives one 2-D Gaussian of the sky position,
-$S_\mathrm{search} = HP^-H^\top + R_\mathrm{search}$ (`SkyGaussian`).
+$S_\mathrm{search} = HP^-H^\top + R_\mathrm{search} + \sigma_\mathrm{model}^2 I$
+(`SkyGaussian`, regularised like $S$): the innovation covariance of a
+detection of nominal precision `obs_noise`. The region only sets where
+detections are looked for; each one is then gated and scored on its own
+$S$.
 
 - **Centre**: the predicted sky position $H\mathbf x^-$.
 - **Radius** (`RadiusStrategy`): the semi-major axis of the χ² ellipse,
   $r = \sqrt{\chi^2\thinspace \lambda_\mathrm{max}(S_\mathrm{search})}$,
   either unbounded (`Covariance`) or capped (`Clamped`, 30′ in the reference
   configuration) so that a young or long-coasting lineage does not query
-  most of the visit. $\chi^2$ is `search_region_chi2` (default 400),
-  deliberately looser than the update gate.
+  most of the visit. $\chi^2$ is `search_region_chi2` (default 400), at
+  least the update gate: the cone then covers the gate of every detection
+  no noisier than `obs_noise`.
 
 The visit's HEALPix index is queried with one cone of that radius; the
-candidates it returns are then tested against the Gaussian itself (see
-below).
+candidates it returns are then gated on their own innovation (see below).
 
 ## Night-to-night multi-hypothesis tracking
 
@@ -449,14 +469,17 @@ parallel:
    `prefilter_wide_radius_rad` (default 1°) is tested at every visit.
 2. **Prediction and candidate search**: the lineage's filter is predicted to
    the visit epoch and its search region is built. The visit's HEALPix index
-   is queried with a cone (`tracking::association::candidates`). Candidates pass a
-   two-step gate: Mahalanobis distance within `gate_chi2` of the predicted
-   Gaussian, then predictive likelihood ≥ `likelihood_threshold`.
+   is queried with a cone (`tracking::association::candidates`). For each
+   detection in the cone, the innovation is computed once with the
+   detection's own errors. The detection passes when $d^2 \le$ `gate_chi2`,
+   then when its predictive likelihood $L(z)$ is ≥ `likelihood_threshold`.
+   The same innovation serves the cascade, the LLR and the update.
 3. **Optional candidate filters** (`tracking::association::cascade`): photometric
    consistency, cross-track distance, relative likelihood and top-K by
    combined score. Each filter is off when its parameter is 0.
 4. **Branching**: each candidate spawns a child branch
-   (`Branch::from_observation`: filter update, `n_real_updates += 1`). One
+   (`Branch::from_update` on `branch_with_innovation`: filter update,
+   `n_real_updates += 1`). One
    **null branch** (`Branch::from_null`) is also spawned for the hypothesis
    "the object was not detected in this visit".
 5. **Scoring**: the cumulative LLR is the sum of per-visit increments:
@@ -583,7 +606,7 @@ reads the file and the process environment and calls it:
 | --- | --- | --- |
 | (root) | `EngineConfig` | `version` (1), `log_level`, `storage_path` (`./storage`), `healpix_depth`, `log_retention_days` (5). |
 | `seeding` | `SeedingConfig` | `intra_night` (passes, gates, `min_span`, `prior_file`), `inter_night` (distance bands, disk and tube, `chi_max`), `iod` (error model, `max_normalized_rms`, `lineage_prior`). |
-| `kalman_shared_context` | `KalmanContextConfig` | `ephem_file_name`, `ut1_file_version`, and under `config:` the single-filter tuning: `q0`, `dt_ref`, `solver_type`, `inflation_chi2_threshold`, `max_inflation`, `min_angular_variance_ratio`. |
+| `kalman_shared_context` | `KalmanContextConfig` | `ephem_file_name`, `ut1_file_version`, and under `config:` the single-filter tuning: `q0`, `dt_ref`, `model_noise`, `solver_type`, `inflation_chi2_threshold`, `max_inflation`, `min_angular_variance_ratio`. |
 | `lineage_filter` | `LineageFilterConfig` | `gate_chi2` (association gate), `search_region_chi2` (size of the search region), `slope_parameter_g` (H-G slope of the magnitude estimate). |
 | `advance_params` | `NightAdvanceParams` | Visits, prefilter, search region (`obs_noise`, `radius_strategy`), candidate filters, `branch_cap`, `n_scan`, stale / archive policy, photometric model (`limiting_magnitude`, `completeness_width_mag`, `photometric_sigma_mag`). |
 | `lifecycle` | `LifecycleConfig` | Protected lineages, trashed instead of dropped when stale: `protected_min_real_updates` (6), `protected_min_nights` (2). |
@@ -653,10 +676,11 @@ src/
 │   └── ut1.rs            EOP2 parsing, freshness policy of a kept copy
 ├── kalman/               the topocentric Kalman filter, standalone
 │   ├── filter.rs         KalmanFilter, its snapshot and accessors
-│   ├── config.rs         KalmanConfig (process noise, solver, inflation)
+│   ├── config.rs         KalmanConfig (process noise, model noise, solver, inflation)
 │   ├── init.rs           from_orbit, OrbitPrior
 │   ├── predict.rs        Kepler + light time, STM, SNC noise, inflation
-│   ├── innovation.rs     residual, S, d² — computed once per detection
+│   ├── innovation.rs     residual, S, R_eff, d² — computed once per detection
+│   ├── light_time.rs     light-time fixed point (prediction and init)
 │   ├── update.rs         Joseph update, NIS EMA, angular variance floor
 │   └── attributable.rs, observer.rs, sky.rs, constants.rs
 ├── tracking/             the MHT, in the order the data flows

@@ -216,7 +216,28 @@ impl Branch {
         current_step: usize,
     ) -> Result<Self, Rejection> {
         let filter = predicted.branch_with(model, obs)?;
-        Ok(Self {
+        Ok(Self::from_update(
+            filter,
+            parent,
+            llr_delta,
+            branch_id,
+            current_step,
+        ))
+    }
+
+    /// Spawn the branch of `parent` whose filter, `filter`, has just been
+    /// updated with a real observation (see
+    /// [`PredictedFilter::branch_with_innovation`]): the bookkeeping of
+    /// [`Branch::from_observation`] without the gate, already applied by
+    /// the caller.
+    pub fn from_update(
+        filter: LineageFilter,
+        parent: &Branch,
+        llr_delta: f64,
+        branch_id: u64,
+        current_step: usize,
+    ) -> Self {
+        Self {
             filter,
             cumulative_llr: parent.cumulative_llr + llr_delta,
             lineage_id: parent.lineage_id,
@@ -229,7 +250,7 @@ impl Branch {
             n_nights: parent.n_nights + usize::from(current_step != parent.last_real_update_step),
             reactivated_at: parent.reactivated_at,
             lineage_designation: parent.lineage_designation.clone(),
-        })
+        }
     }
 
     /// Spawn the "null" (missed-detection) branch: `predicted` left
